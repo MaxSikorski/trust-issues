@@ -109,18 +109,68 @@ fn fee_pick_uses_the_nearest_target_that_is_not_slower() {
 
 #[test]
 fn fees_use_median_normally_and_highest_when_urgent_and_are_clamped() {
-    let v = [5.0, 9.0, 40.0];
+    let v = [5.0, 9.0, 16.0];
     assert_eq!(fees::aggregate(&v, 12, 1000.0), Some(9.0));
-    assert_eq!(fees::aggregate(&v, 6, 1000.0), Some(40.0));
-    assert_eq!(fees::aggregate(&v, 2, 30.0), Some(30.0), "ceiling");
+    assert_eq!(fees::aggregate(&v, 6, 1000.0), Some(16.0));
+    assert_eq!(fees::aggregate(&v, 2, 12.0), Some(12.0), "ceiling");
     assert_eq!(fees::aggregate(&[0.2], 12, 1000.0), Some(1.0), "floor");
     assert_eq!(
-        fees::aggregate(&[4.0, 8.0], 12, 1000.0),
-        Some(8.0),
+        fees::aggregate(&[4.0, 9.0], 12, 1000.0),
+        Some(9.0),
         "upper middle"
     );
     assert_eq!(fees::aggregate(&[], 12, 1000.0), None);
     assert_eq!(fees::sat_vb_to_btc_kvb(1.0), 0.00001);
+}
+
+#[test]
+fn one_source_cannot_set_the_fee_alone() {
+    // Seen live on signet, 2026-11-30: one explorer said 1,999 sat/vB while
+    // the others said under 1. The old rule answered 1000 (the ceiling).
+    let live = [0.1, 0.966, 1999.072];
+    assert_eq!(
+        fees::aggregate(&live, 2, 1000.0),
+        Some(1.932),
+        "2x the next"
+    );
+    assert_eq!(
+        fees::aggregate(&live, 12, 1000.0),
+        Some(1.0),
+        "median, floor"
+    );
+    // Two sources: no way to tell who's wrong, so pay the higher one (a low
+    // liar must not drag a justice transaction down to the floor).
+    assert_eq!(fees::aggregate(&[1e-9, 50.0], 2, 1000.0), Some(50.0));
+    assert_eq!(fees::aggregate(&[1e-9, 50.0], 12, 1000.0), Some(50.0));
+    assert_eq!(fees::aggregate(&[1.0, 1999.0], 2, 1000.0), Some(1000.0));
+    // Two liars of three can't drag it below twice their figure.
+    assert_eq!(fees::aggregate(&[1e-9, 1e-9, 50.0], 2, 1000.0), Some(1.0));
+    // A real spike seen first by one source still raises the answer.
+    assert_eq!(
+        fees::aggregate(&[50.0, 60.0, 500.0], 2, 1000.0),
+        Some(120.0)
+    );
+    // A low liar doesn't pull an urgent fee down when two others agree.
+    assert_eq!(fees::aggregate(&[1.0, 50.0, 52.0], 2, 1000.0), Some(52.0));
+    // Two sources that agree on a high fee are believed.
+    assert_eq!(fees::aggregate(&[5.0, 90.0, 100.0], 2, 1000.0), Some(100.0));
+    // The median isn't touched when it isn't the top value.
+    assert_eq!(fees::aggregate(&[1.0, 10.0, 11.0], 12, 1000.0), Some(10.0));
+    // Exactly twice is allowed; the cap still respects the ceiling.
+    assert_eq!(fees::aggregate(&[5.0, 10.0, 20.0], 2, 1000.0), Some(20.0));
+    assert_eq!(
+        fees::aggregate(&[5.0, 600.0, 2000.0], 2, 1000.0),
+        Some(1000.0)
+    );
+    // Four sources: the median isn't capped; urgent is capped against the third.
+    assert_eq!(
+        fees::aggregate(&[1.0, 2.0, 3.0, 50.0], 12, 1000.0),
+        Some(3.0)
+    );
+    assert_eq!(
+        fees::aggregate(&[1.0, 2.0, 3.0, 50.0], 2, 1000.0),
+        Some(6.0)
+    );
 }
 
 #[test]

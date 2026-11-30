@@ -40,8 +40,10 @@ pub const TIP_CRITICAL_SECS: u64 = 3 * 60 * 60;
 /// A source caught lying is ignored for a day.
 pub const BAD_FOR_SECS: u64 = 24 * 60 * 60;
 pub const FEE_REFRESH_SECS: u64 = 5 * 60;
-/// A source's fee quote older than this (three missed refreshes) no longer
-/// counts, so a stale low quote can't cap a fresh one.
+/// A source's fee quote this much older than the newest quote (three missed
+/// refreshes) no longer counts, so a stale low quote can't cap a fresh one.
+/// It's measured against the newest quote, not the clock, so slow polling
+/// ages every quote together instead of leaving LND with no fee at all.
 pub const FEE_MAX_AGE_SECS: u64 = 3 * FEE_REFRESH_SECS;
 /// Broadcast follow-up: first check, later checks, alarm, give up.
 pub const BROADCAST_FIRST_CHECK_SECS: u64 = 60;
@@ -1069,13 +1071,15 @@ impl Node {
 
     /// Ask every usable source for fee estimates; returns how many answered.
     pub async fn refresh_fees(&self) -> usize {
+        // Stamp quotes with when we asked: a slow onion shouldn't make an
+        // answer look newer than it is.
+        let asked_at = self.clock.now();
         let list = self.usable_list();
         let results = join_all(
             list.iter()
                 .map(|&i| self.call(i, |s| async move { s.fee_estimates().await })),
         )
         .await;
-        let now = self.clock.now();
         let mut answered = 0;
         for (i, r) in list.into_iter().zip(results) {
             if let Ok(map) = r
@@ -1083,7 +1087,7 @@ impl Node {
             {
                 let mut st = lock(&self.sources[i].state);
                 st.fees = Some(map);
-                st.fees_at = now;
+                st.fees_at = asked_at;
                 answered += 1;
             }
         }
@@ -1101,20 +1105,35 @@ impl Node {
         } else {
             self.clear_alarm("fee-disagreement");
         }
+        // One quote left can't be cross-checked; say so instead of going quiet.
+        let alone = (1..=fees::URGENT_TARGET).find(|&t| self.fee_values(t).len() == 1);
+        if let Some(target) = alone {
+            self.set_alarm(
+                "fee-single-source",
+                AlarmLevel::Warning,
+                format!("only one source has a recent fee estimate for {target} blocks; it can't be cross-checked"),
+            );
+        } else {
+            self.clear_alarm("fee-single-source");
+        }
         answered
     }
 
     fn fee_values(&self, target: u16) -> Vec<f64> {
         let now = self.clock.now();
-        (0..self.sources.len())
+        let quotes: Vec<(u64, f64)> = (0..self.sources.len())
             .filter(|&i| self.usable(i, now))
             .filter_map(|i| {
                 let st = lock(&self.sources[i].state);
-                if now.saturating_sub(st.fees_at) > FEE_MAX_AGE_SECS {
-                    return None;
-                }
-                st.fees.as_ref().and_then(|m| fees::pick(m, target))
+                let fee = st.fees.as_ref().and_then(|m| fees::pick(m, target))?;
+                Some((st.fees_at, fee))
             })
+            .collect();
+        let newest = quotes.iter().map(|&(at, _)| at).max().unwrap_or(0);
+        quotes
+            .into_iter()
+            .filter(|&(at, _)| newest.saturating_sub(at) <= FEE_MAX_AGE_SECS)
+            .map(|(_, fee)| fee)
             .collect()
     }
 

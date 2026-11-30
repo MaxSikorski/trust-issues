@@ -89,7 +89,7 @@ Two examples are not tests:
 | a_url_that_cannot_be_shown_safely_is_never_echoed | Malformed source URLs with a login (env and file) never appear in the output |
 | a_tor_address_with_a_login_is_refused_and_never_printed | `tor_socks` with `user:pw@` is refused from env and file, never printed |
 
-## adversarial.rs: lying, hiding and failing sources (23)
+## adversarial.rs: lying, hiding and failing sources (24)
 | Test | Checks |
 |---|---|
 | two_honest_sources_mean_synced_at_their_tip | The happy path, no alarms |
@@ -108,7 +108,8 @@ Two examples are not tests:
 | an_unconfirmed_output_is_answered_as_null | Fail closed on unconfirmed funding |
 | fees_combine_across_sources_and_disagreement_raises_an_alarm | Median; a tenfold liar's urgent fee is capped at 2× the others; alarm above 2× |
 | two_sources_agreeing_on_a_high_urgent_fee_are_believed | Two of three saying 200 sat/vB give 200 |
-| stale_fee_quotes_stop_counting | A fee quote older than 15 minutes no longer caps a fresh one |
+| stale_fee_quotes_stop_counting | A fee quote 15 minutes older than the newest no longer caps a fresh one; one quote left raises `fee-single-source` |
+| fee_quotes_dont_expire_when_nobody_refreshed | With no refresh at all (slow polling), quotes age together and still answer; no single-source alarm |
 | a_fee_disagreement_at_the_justice_target_raises_the_alarm | Agreement at 6 blocks but a split at 1–2 blocks (LND's justice target) still raises `fee-disagreement` |
 | a_rate_limited_source_cools_off_while_the_others_carry_on | 429 + Retry-After: no requests while cooling, back afterwards |
 | clean_text_removes_ascii_and_c1_controls | Control characters, escape bytes and U+0085 are dropped |
@@ -171,4 +172,4 @@ Two examples are not tests:
 |---|---|
 | retry_after_on_a_503_is_a_rate_limit | A 503 with `Retry-After` is a slow-down like a 429; a bare 503 stays a server error |
 
-**Total: 125 tests.**
+**Total: 126 tests.**

@@ -396,6 +396,25 @@ async fn stale_fee_quotes_stop_counting() {
         Some(100.0),
         "old quotes no longer cap a fresh one"
     );
+    assert!(
+        has_alarm(&node, "fee-single-source"),
+        "one fee quote left is worth a warning"
+    );
+}
+
+#[tokio::test]
+async fn fee_quotes_dont_expire_when_nobody_refreshed() {
+    // Slow polling (or a quiet spell) ages every quote together; that must not
+    // leave LND with no fee at all.
+    let blocks = build_chain(2, 1);
+    let sources: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|n| FakeSource::honest(n, &blocks))
+        .collect();
+    let (node, clock) = started_node(&sources, &blocks).await;
+    clock.advance(2 * FEE_MAX_AGE_SECS);
+    assert_eq!(node.estimate_fee(2), Some(20.0));
+    assert!(!has_alarm(&node, "fee-single-source"));
 }
 
 #[tokio::test]

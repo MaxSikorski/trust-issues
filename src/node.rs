@@ -40,6 +40,9 @@ pub const TIP_CRITICAL_SECS: u64 = 3 * 60 * 60;
 /// A source caught lying is ignored for a day.
 pub const BAD_FOR_SECS: u64 = 24 * 60 * 60;
 pub const FEE_REFRESH_SECS: u64 = 5 * 60;
+/// A source's fee quote older than this (three missed refreshes) no longer
+/// counts, so a stale low quote can't cap a fresh one.
+pub const FEE_MAX_AGE_SECS: u64 = 3 * FEE_REFRESH_SECS;
 /// Broadcast follow-up: first check, later checks, alarm, give up.
 pub const BROADCAST_FIRST_CHECK_SECS: u64 = 60;
 pub const BROADCAST_RECHECK_SECS: u64 = 10 * 60;
@@ -151,6 +154,7 @@ struct SourceState {
     behind_since: Option<u64>,
     lagging: bool,
     fees: Option<FeeMap>,
+    fees_at: u64,
 }
 
 struct Handle {
@@ -288,6 +292,7 @@ impl Node {
                     behind_since: None,
                     lagging: false,
                     fees: None,
+                    fees_at: 0,
                 }),
             })
             .collect();
@@ -1070,21 +1075,28 @@ impl Node {
                 .map(|&i| self.call(i, |s| async move { s.fee_estimates().await })),
         )
         .await;
+        let now = self.clock.now();
         let mut answered = 0;
         for (i, r) in list.into_iter().zip(results) {
             if let Ok(map) = r
                 && !map.is_empty()
             {
-                lock(&self.sources[i].state).fees = Some(map);
+                let mut st = lock(&self.sources[i].state);
+                st.fees = Some(map);
+                st.fees_at = now;
                 answered += 1;
             }
         }
-        let urgent = self.fee_values(fees::URGENT_TARGET);
-        if fees::disagree(&urgent) {
+        // Check every time-critical target: LND's justice transaction asks for
+        // 2 blocks, its sweeps for their deadline.
+        let split = (1..=fees::URGENT_TARGET)
+            .map(|t| (t, self.fee_values(t)))
+            .find(|(_, v)| fees::disagree(v));
+        if let Some((target, values)) = split {
             self.set_alarm(
                 "fee-disagreement",
                 AlarmLevel::Warning,
-                format!("sources' fee estimates differ by more than 2x: {urgent:?} sat/vB; using the highest for urgent sends"),
+                format!("sources' fee estimates for {target} blocks differ by more than 2x: {values:?} sat/vB; urgent sends use the highest (with 3 or more sources, capped at 2x the next)"),
             );
         } else {
             self.clear_alarm("fee-disagreement");
@@ -1097,10 +1109,11 @@ impl Node {
         (0..self.sources.len())
             .filter(|&i| self.usable(i, now))
             .filter_map(|i| {
-                lock(&self.sources[i].state)
-                    .fees
-                    .as_ref()
-                    .and_then(|m| fees::pick(m, target))
+                let st = lock(&self.sources[i].state);
+                if now.saturating_sub(st.fees_at) > FEE_MAX_AGE_SECS {
+                    return None;
+                }
+                st.fees.as_ref().and_then(|m| fees::pick(m, target))
             })
             .collect()
     }

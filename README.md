@@ -49,7 +49,7 @@ The browser version is the same five scenes, run by the real Rust code compiled 
 - **"Synced":** only when **at least two explorers** are healthy and the tip isn't stale.
 - **Blocks and transactions:** fetched from one explorer at a time and verified (hash, merkle root, witness commitment, txid, merkle proofs against our own headers). An explorer caught serving bad data is ignored for 24 hours, and an alarm goes off.
 - **`gettxout`:** says "unspent" only when two explorers agree *and* the funding transaction is proven confirmed. A proven spend always wins. Anything uncertain answers null, so it fails closed.
-- **Fees:** the median of the explorers for normal targets, and the highest for 6 blocks or sooner, clamped between 1 sat/vB and a ceiling. An alarm goes off if they differ by more than 2×.
+- **Fees:** the median of the explorers for normal targets, and the highest for 6 blocks or sooner, clamped between 1 sat/vB and a ceiling. With three or more explorers, the top figure counts only up to twice the next one, so one broken or lying explorer can push the fee up by at most 2×, and can't pull an urgent fee down either. With only two, it pays the higher one, because an underpaid penalty transaction can cost you the channel. That's one more reason to use at least three. An alarm goes off if they differ by more than 2×.
 - **Broadcasts:** sent to every explorer in parallel, each on a fresh Tor circuit. If one forgets your transaction, we send it again. If fewer than two can see it after 5 minutes, an alarm goes off.
 - **Being polite:** at most 1 request a second per explorer (hard ceiling 2), backing off with jitter on 429 or 5xx, and honouring `Retry-After`. These services are free, so let's not hammer them.
 - **Alarms:**

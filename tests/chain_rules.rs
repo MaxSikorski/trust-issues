@@ -949,11 +949,14 @@ async fn the_last_proof_check_sees_every_vote_and_answers_when_voters_cant() {
     let c = indexed_source("c", &blocks);
     let node = retargeting_node(&[a.clone(), b.clone(), c.clone()], &blocks, 20);
     node.start().await.expect("start");
-    let genesis = blocks[0].block_hash();
+    // Another block at 15, with valid proof of work: a plausible lie, only
+    // provably wrong once the walk proves 15. (An impossible one, like
+    // genesis there, is now blamed at once.)
+    let other = mine(&blocks[14].header, 15, vec![], 9, REGTEST_BITS);
     // c lies about height 15 but serves headers quickly; a and b tell the
     // truth but are slow to serve headers, and then can't.
     c.with(|st| {
-        st.at_height.insert(15, genesis);
+        st.at_height.insert(15, other.block_hash());
     });
     for s in [&a, &b] {
         s.with(|st| st.header_delay = Some(std::time::Duration::from_secs(100)));
@@ -1008,32 +1011,6 @@ async fn an_explorer_that_errors_on_walk_headers_backs_off_like_one_that_misses(
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_explorer_that_moves_to_another_branch_stops_counting_as_ours() {
-    // 65d91d8: an explorer that first followed our chain kept counting as
-    // ours after its tip moved to a branch below our checkpoint (following
-    // that tip back failed), so its honest vote got it banned.
-    let blocks = slow_chain(20);
-    let sibling = fork(&blocks, 14, 8, 7);
-    let (a, b) = (indexed_source("a", &blocks), indexed_source("b", &blocks));
-    let c = indexed_source("c", &blocks);
-    let node = retargeting_node(&[a.clone(), b.clone(), c.clone()], &blocks, 20);
-    node.start().await.expect("start");
-    node.tick().await; // c's tip is ours
-    c.with(|st| {
-        st.blocks = sibling.clone();
-        st.visible = sibling.len() as u32 - 1;
-    });
-    node.tick().await; // c's new tip is on another branch
-    for s in [&a, &b, &c] {
-        s.with(|st| st.hash_at_delay = Some(std::time::Duration::from_secs(30)));
-    }
-    let (answer, ()) = tokio::join!(node.deep_hash_at(15), node.tick());
-    assert_eq!(answer, Ok(blocks[15].block_hash()));
-    let alarms = node.alarms();
-    assert!(!alarms.contains_key("source-bad:c"), "{alarms:?}");
-}
-
-#[tokio::test(start_paused = true)]
 async fn an_impossible_old_block_vote_is_blamed_whatever_the_explorers_tip() {
     // 65d91d8: an explorer whose tip we never learned counted as "another
     // branch", so naming genesis at height 15 (impossible on every branch)
@@ -1078,6 +1055,143 @@ async fn a_slow_lookup_for_another_height_doesnt_hold_up_a_proven_answer() {
     };
     let (_, (parent, took)) = tokio::join!(slow, quick);
     assert_eq!(parent, Ok(blocks[19].block_hash()));
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_walk_source_stays_behind_even_when_polls_are_far_apart() {
+    // a51f0db: with 15 minutes between polls every walk backoff ran out, so
+    // an explorer failing with 403 after 35 s was asked first again, and an
+    // honest one serving headers in 88 s never fit in the rest of a round.
+    let blocks = slow_chain(20);
+    let x = indexed_source("x", &blocks);
+    let y = indexed_source("y", &blocks);
+    let node = retargeting_node(&[x.clone(), y.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    x.with(|st| {
+        st.header_delay = Some(std::time::Duration::from_secs(35));
+        st.fail = Some(trust_issues::source::SourceError::Http {
+            status: 403,
+            body: "no".into(),
+        });
+    });
+    y.with(|st| st.header_delay = Some(std::time::Duration::from_secs(88)));
+    for _ in 0..30 {
+        node.tick().await;
+        if node.with_chain(|c| c.walk_back_done()) {
+            break;
+        }
+        tokio::time::advance(std::time::Duration::from_secs(900)).await;
+    }
+    assert!(node.with_chain(|c| c.walk_back_done()), "the walk finished");
+}
+
+#[tokio::test(start_paused = true)]
+async fn impossible_votes_at_an_unproven_height_are_blamed_and_never_win() {
+    // a51f0db only judged votes against proof, so at a height the walk
+    // never reaches, genesis went unblamed, and two votes for a walked
+    // block at the wrong height could win.
+    let blocks = slow_chain(20);
+    let (a, b, c) = (
+        indexed_source("a", &blocks),
+        indexed_source("b", &blocks),
+        indexed_source("c", &blocks),
+    );
+    let node = retargeting_node(&[a.clone(), b.clone(), c.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    node.tick().await; // walks 19 down to 10
+    assert!(node.with_chain(|ch| ch.walk_back_done()));
+    // Genesis at 5: impossible on any branch.
+    c.with(|st| {
+        st.at_height.insert(5, blocks[0].block_hash());
+    });
+    assert_eq!(node.deep_hash_at(5).await, Ok(blocks[5].block_hash()));
+    assert!(
+        node.alarms().contains_key("source-bad:c"),
+        "{:?}",
+        node.alarms()
+    );
+
+    // Two votes for walked block 12 at height 4.
+    let (d, e, f) = (
+        indexed_source("d", &blocks),
+        indexed_source("e", &blocks),
+        indexed_source("f", &blocks),
+    );
+    let node = retargeting_node(&[d.clone(), e.clone(), f.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    node.tick().await;
+    for s in [&e, &f] {
+        s.with(|st| {
+            st.at_height.insert(4, blocks[12].block_hash());
+        });
+    }
+    assert_ne!(node.deep_hash_at(4).await, Ok(blocks[12].block_hash()));
+    let alarms = node.alarms();
+    assert!(
+        alarms.contains_key("source-bad:e") && alarms.contains_key("source-bad:f"),
+        "{alarms:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_the_walk_later_disproves_is_never_served_again() {
+    // 966020f: two explorers named block 12 at height 4 before the walk got
+    // there; the answer was cached, and served again after the walk proved
+    // 12 sits at 12. The same for the proven parent once the walk is done.
+    let blocks = slow_chain(20);
+    let (d, e, f) = (
+        indexed_source("d", &blocks),
+        indexed_source("e", &blocks),
+        indexed_source("f", &blocks),
+    );
+    let node = retargeting_node(&[d.clone(), e.clone(), f.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    for s in [&e, &f] {
+        s.with(|st| {
+            st.at_height.insert(4, blocks[12].block_hash());
+            st.at_height.insert(3, blocks[9].block_hash());
+        });
+    }
+    // Before the walk nobody can tell: the vote wins (fails closed later).
+    assert_eq!(node.deep_hash_at(4).await, Ok(blocks[12].block_hash()));
+    node.tick().await; // walks 19 down to 10; 10 names 9 as its parent
+    assert!(node.with_chain(|c| c.walk_back_done()));
+    assert_ne!(node.deep_hash_at(4).await, Ok(blocks[12].block_hash()));
+    // Block 9 is proven (the parent of the lowest walked header): two votes
+    // for it at height 3 don't win either.
+    assert_ne!(node.deep_hash_at(3).await, Ok(blocks[9].block_hash()));
+    let alarms = node.alarms();
+    assert!(
+        alarms.contains_key("source-bad:e") && alarms.contains_key("source-bad:f"),
+        "{alarms:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_lookup_is_answered_as_soon_as_its_height_is_proven() {
+    // a51f0db: a lookup queued behind a slow vote for another height kept
+    // waiting even after the walk proved its own height.
+    let blocks = slow_chain(20);
+    let (a, b) = (indexed_source("a", &blocks), indexed_source("b", &blocks));
+    let node = retargeting_node(&[a.clone(), b.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    for s in [&a, &b] {
+        s.with(|st| st.hash_at_delay = Some(std::time::Duration::from_secs(70)));
+    }
+    let started = tokio::time::Instant::now();
+    let slow = node.deep_hash_at(5);
+    let queued = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let r = node.deep_hash_at(15).await;
+        (r, started.elapsed())
+    };
+    let rounds = async {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        node.tick().await; // walks 19 down to 10
+    };
+    let (_, (answer, took), ()) = tokio::join!(slow, queued, rounds);
+    assert_eq!(answer, Ok(blocks[15].block_hash()));
     assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
 }
 

@@ -188,6 +188,10 @@ struct SourceState {
     /// Its latest tip is on our chain or connected to it, so its chain
     /// includes our checkpoint (see [`Node::refuse_votes_against_proof`]).
     follows_us: bool,
+    /// The tip whose headers we last connected for it, even if a retarget
+    /// hold kept the newest ones back: polling the same tip again keeps
+    /// `follows_us`.
+    traced_tip: Option<BlockHash>,
     behind_since: Option<u64>,
     lagging: bool,
     fees: Option<FeeMap>,
@@ -438,6 +442,7 @@ impl Node {
                     last_error: None,
                     tip_height: None,
                     follows_us: false,
+                    traced_tip: None,
                     behind_since: None,
                     lagging: false,
                     fees: None,
@@ -528,17 +533,40 @@ impl Node {
         if let Some(h) = proven {
             return Ok(self.proven_answer(height, h).await);
         }
-        if let Some(h) = lock(&self.deep).hash_at(height) {
+        let cached = lock(&self.deep).hash_at(height);
+        if let Some(h) = cached.filter(|h| !self.impossible_below_checkpoint(height, h)) {
             return Ok(h);
         }
-        let _one_at_a_time = self.deep_lookup.lock().await;
+        // Wait our turn, but answer at once if the walk proves this height
+        // meanwhile (a slow vote for another height may hold the lock).
+        let _one_at_a_time = loop {
+            if !crate::time::has_timer() {
+                break self.deep_lookup.lock().await;
+            }
+            use futures::future::{Either, select};
+            match select(
+                self.deep_lookup.lock(),
+                std::pin::pin!(crate::time::sleep(Duration::from_secs(1))),
+            )
+            .await
+            {
+                Either::Left((guard, _)) => break guard,
+                Either::Right(_) => {
+                    let proven = self.read_chain().proven_hash_below(height);
+                    if let Some(h) = proven {
+                        return Ok(self.proven_answer(height, h).await);
+                    }
+                }
+            }
+        };
         // Someone may have looked it up (or the walk proven it) while we
         // waited.
         let proven = self.read_chain().proven_hash_below(height);
         if let Some(h) = proven {
             return Ok(self.proven_answer(height, h).await);
         }
-        if let Some(h) = lock(&self.deep).hash_at(height) {
+        let cached = lock(&self.deep).hash_at(height);
+        if let Some(h) = cached.filter(|h| !self.impossible_below_checkpoint(height, h)) {
             return Ok(h);
         }
         let order = self.rotated();
@@ -580,6 +608,7 @@ impl Node {
         sort(ask(first.to_vec()).await, &mut answers, &mut missed);
         // A source caught lying (here or by the poller) doesn't vote, and its
         // answer never decides who else is asked.
+        self.drop_impossible_votes(height, &mut answers);
         answers.retain(|&(i, _)| self.usable(i, self.clock.now()));
         let agreed =
             answers.len() == MIN_AGREEING && answers.iter().all(|(_, h)| *h == answers[0].1);
@@ -590,6 +619,7 @@ impl Node {
         // doesn't ask again (2026-11-17). So when there's no winner yet, ask
         // each missed source once more, after its own backoff has run out,
         // never sooner. Still two agreeing answers or nothing.
+        self.drop_impossible_votes(height, &mut answers);
         answers.retain(|&(i, _)| self.usable(i, self.clock.now()));
         if Self::old_block_winner(&answers).is_none() && !missed.is_empty() {
             let now = Instant::now();
@@ -629,6 +659,7 @@ impl Node {
                 while let Some((i, r)) = pending.next().await {
                     if let Ok(h) = r {
                         answers.push((i, h));
+                        self.drop_impossible_votes(height, &mut answers);
                     }
                     out.retain(|&j| j != i);
                     let now = self.clock.now();
@@ -645,6 +676,7 @@ impl Node {
                 }
             }
         }
+        self.drop_impossible_votes(height, &mut answers);
         answers.retain(|&(i, _)| self.usable(i, self.clock.now()));
         // The walk back may have proven this height while we asked: then
         // that answers it, and a vote against it is a provable lie.
@@ -716,6 +748,14 @@ impl Node {
             // we fetch.
             if let Some(h) = self.refuse_votes_against_proof(height, &answers) {
                 return Ok(self.proven_answer(height, h).await);
+            }
+            if self.impossible_below_checkpoint(height, &hash) {
+                let mut answers = answers;
+                self.drop_impossible_votes(height, &mut answers);
+                return Err(RpcError::new(
+                    RPC_MISC_ERROR,
+                    "the walk back proved the agreed block sits at another height",
+                ));
             }
             lock(&self.deep).insert(height, hash, header);
             return Ok(hash);
@@ -800,10 +840,27 @@ impl Node {
             return height != 0;
         }
         let chain = self.read_chain();
-        if chain.contains(hash) {
-            return true;
+        if let Some(at) = chain.proven_height_of(hash) {
+            return at != height;
         }
-        chain.walked_header(hash).is_some_and(|(h, _)| h != height)
+        // Any other block we hold (a side branch above the checkpoint).
+        chain.contains(hash)
+    }
+
+    /// Mark bad and drop every answer that no branch could give.
+    fn drop_impossible_votes(&self, height: u32, answers: &mut Vec<(usize, BlockHash)>) {
+        answers.retain(|&(i, h)| {
+            if !self.impossible_below_checkpoint(height, &h) {
+                return true;
+            }
+            if self.usable(i, self.clock.now()) {
+                self.mark_bad(
+                    i,
+                    format!("named block {h} at height {height}, which no chain can have there"),
+                );
+            }
+            false
+        });
     }
 
     /// Answer an old-block lookup with `hash`, proven to be at `height`.
@@ -1290,8 +1347,12 @@ impl Node {
             return;
         }
         // Its tip isn't on our chain (yet): it counts as ours again only once
-        // the tip connects below.
-        lock(&self.sources[i].state).follows_us = false;
+        // the tip connects below, unless it's the very tip we already traced
+        // to our chain (held back by a retarget, say).
+        {
+            let mut st = lock(&self.sources[i].state);
+            st.follows_us = st.traced_tip == Some(tip);
+        }
         // Held just below a retarget until the walk back proves its
         // period's first header: nothing past it can be followed yet, so
         // fetching headers up to it would only spend the source's budget.
@@ -1303,9 +1364,11 @@ impl Node {
         if waiting {
             return;
         }
+        let mut from_tip = true;
         let mut headers = match self.headers_to_our_chain(i, tip).await {
             Ok(Some(h)) => h,
             Ok(None) => {
+                from_tip = false;
                 // More than one walk behind (we were held, or down, for a
                 // long time): follow the source's chain in steps instead,
                 // from the block a little less than one walk above our
@@ -1408,6 +1471,7 @@ impl Node {
                     let mut st = lock(&self.sources[i].state);
                     st.tip_height = h;
                     st.follows_us = true;
+                    st.traced_tip = from_tip.then_some(tip);
                 }
                 self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
             }
@@ -1514,9 +1578,13 @@ impl Node {
             WALK_BACK_ROUND_LIMIT
         } else if proved == 0 {
             (limit * 2).min(WALK_BACK_ROUND_LIMIT_MAX)
+        } else if proved == 1 {
+            // Just enough time for one header: keep it, or a steady slow
+            // source would lose every other round.
+            limit
         } else {
-            // Progress, but out of time: come back down, so fees and
-            // broadcasts don't keep waiting once the sources are quick again.
+            // Headers flow but the round ran out: come back down, so fees
+            // and broadcasts don't keep waiting once the sources are quick.
             (limit / 2).max(WALK_BACK_ROUND_LIMIT)
         };
     }
@@ -1538,7 +1606,13 @@ impl Node {
             })
             .collect();
         // Not asked yet counts as fastest, so every source gets measured.
-        order.sort_by_key(|&i| lock(&self.sources[i].state).walk_took.unwrap_or_default());
+        // Sources that failed walk headers lately go last, however quickly
+        // they failed (a backoff may have run out between far-apart polls);
+        // then the fastest first.
+        order.sort_by_key(|&i| {
+            let st = lock(&self.sources[i].state);
+            (st.walk_misses, st.walk_took.unwrap_or_default())
+        });
         for i in order {
             let started = Instant::now();
             let left = deadline.saturating_duration_since(started);
@@ -1574,7 +1648,10 @@ impl Node {
                 ms => Duration::from_millis(ms),
             };
             let mut st = lock(&self.sources[i].state);
-            st.walk_took = Some(took);
+            // A local cooldown sent nothing, so it measured nothing.
+            if !matches!(answer, Some(Err(SourceError::Cooling))) {
+                st.walk_took = Some(took);
+            }
             match answer {
                 // Out of time for this round; the next one goes on.
                 None => return None,
@@ -1596,6 +1673,8 @@ impl Node {
                 // be missing old headers, or be down), but not first in line
                 // again until a backoff runs out, so a quick failure can't
                 // keep pushing a slow honest source past the round's limit.
+                // Nothing was sent: not a miss.
+                Some(Err(SourceError::Cooling)) => {}
                 Some(Err(_)) => {
                     st.walk_misses += 1;
                     let wait = backoff(st.walk_misses, (self.settings.jitter)());

@@ -98,6 +98,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | merkle_branch_checks_every_position_and_rejects_tampering | Electrum-style proofs at every position; flipped bits and edited nodes fail |
 | fee_pick_uses_the_nearest_target_that_is_not_slower | Choosing a source's estimate for a target |
 | fees_use_median_normally_and_highest_when_urgent_and_are_clamped | Median, max for 6 blocks or sooner, floor and ceiling |
+| one_source_cannot_set_the_fee_alone | With 3+ sources the top figure counts only up to 2× the next (the live 1,999 sat/vB outlier answers 1.93); with 2, the higher one (a low liar can't reach the floor); spikes, agreement, ceiling, four sources |
 | fee_disagreement_is_more_than_double | The 2× alarm threshold |
 | token_bucket_allows_a_burst_then_the_rate | Burst then rate; asking for more than 2/s is clamped |
 | backoff_doubles_from_five_seconds_to_a_ten_minute_cap | 5, 10, 20 … 600 s, plus jitter |
@@ -144,7 +145,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_url_that_cannot_be_shown_safely_is_never_echoed | Malformed source URLs with a login (env and file) never appear in the output |
 | a_tor_address_with_a_login_is_refused_and_never_printed | `tor_socks` with `user:pw@` is refused from env and file, never printed |
 
-## adversarial.rs: lying, hiding and failing sources (20)
+## adversarial.rs: lying, hiding and failing sources (27)
 | Test | Checks |
 |---|---|
 | two_honest_sources_mean_synced_at_their_tip | The happy path, no alarms |
@@ -161,7 +162,14 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_proven_spend_beats_any_number_of_unspent_claims | One proven spend outweighs two liars |
 | a_false_spent_claim_marks_the_liar_bad | A made-up spender is caught |
 | an_unconfirmed_output_is_answered_as_null | Fail closed on unconfirmed funding |
-| fees_combine_across_sources_and_disagreement_raises_an_alarm | Median, max when urgent, alarm above 2× |
+| fees_combine_across_sources_and_disagreement_raises_an_alarm | Median; a tenfold liar's urgent fee is capped at 2× the others; alarm above 2× |
+| two_sources_agreeing_on_a_high_urgent_fee_are_believed | Two of three saying 200 sat/vB give 200 |
+| stale_fee_quotes_stop_counting | A fee quote more than 15 minutes older than the newest no longer caps a fresh one; one quote left raises `fee-single-source` |
+| fee_quotes_dont_expire_when_nobody_refreshed | With no refresh at all (slow polling), quotes age together and still answer; no single-source alarm |
+| a_quarantined_source_doesnt_bring_back_stale_quotes | Setting aside the only fresh source doesn't make older quotes count again |
+| fee_quotes_that_stop_coming_raise_an_alarm | No source answering with fees for 15 minutes raises `fee-stale` (the last figures are still served); it clears when they come back |
+| a_zero_fee_quote_isnt_a_second_opinion | A source answering 0 doesn't count, so `fee-single-source` fires |
+| a_fee_disagreement_at_the_justice_target_raises_the_alarm | Agreement at 6 blocks but a split at 1–2 blocks (LND's justice target) still raises `fee-disagreement` |
 | a_rate_limited_source_cools_off_while_the_others_carry_on | 429 + Retry-After: no requests while cooling, back afterwards |
 | clean_text_removes_ascii_and_c1_controls | Control characters, escape bytes and U+0085 are dropped |
 | clean_text_removes_unicode_line_and_paragraph_separators | U+2028 and U+2029 are dropped |
@@ -230,4 +238,4 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 173 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 181 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use bitcoin::{Block, OutPoint};
 use common::*;
-use trust_issues::node::{LAG_SECS, ManualClock, Node, TIP_CRITICAL_SECS, TIP_WARN_SECS};
+use trust_issues::node::{
+    FEE_MAX_AGE_SECS, FEE_REFRESH_SECS, LAG_SECS, ManualClock, Node, TIP_CRITICAL_SECS,
+    TIP_WARN_SECS,
+};
 use trust_issues::source::{Outspend, Source, SourceError};
 
 fn has_alarm(node: &Node, prefix: &str) -> bool {
@@ -330,6 +333,7 @@ async fn an_unconfirmed_output_is_answered_as_null() {
 
 #[tokio::test]
 async fn fees_combine_across_sources_and_disagreement_raises_an_alarm() {
+    // c inflates its fees tenfold; a and b say 20 (1 block) and 10 (6 blocks).
     let blocks = build_chain(2, 1);
     let a = FakeSource::honest("a", &blocks);
     let b = FakeSource::honest("b", &blocks);
@@ -340,8 +344,169 @@ async fn fees_combine_across_sources_and_disagreement_raises_an_alarm() {
     });
     let (node, _) = started_node(&[a, b, c], &blocks).await;
     assert_eq!(node.estimate_fee(12), Some(10.0), "median for normal sends");
-    assert_eq!(node.estimate_fee(2), Some(200.0), "highest for urgent ones");
+    assert_eq!(
+        node.estimate_fee(2),
+        Some(40.0),
+        "urgent: the highest, but never more than twice the next source"
+    );
     assert!(has_alarm(&node, "fee-disagreement"));
+}
+
+#[tokio::test]
+async fn two_sources_agreeing_on_a_high_urgent_fee_are_believed() {
+    let blocks = build_chain(2, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    for s in [&b, &c] {
+        s.with(|s| {
+            s.fees.insert(1, 200.0);
+        });
+    }
+    let (node, _) = started_node(&[a, b, c], &blocks).await;
+    assert_eq!(node.estimate_fee(2), Some(200.0));
+}
+
+#[tokio::test]
+async fn stale_fee_quotes_stop_counting() {
+    // All three say 20 sat/vB for 1 block. Then a's and b's fee answers go
+    // empty (kept from before) while c sees a spike to 100.
+    let blocks = build_chain(2, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone(), c.clone()], &blocks).await;
+    for s in [&a, &b] {
+        s.with(|s| s.fees.clear());
+    }
+    c.with(|s| {
+        s.fees.insert(1, 100.0);
+    });
+    clock.advance(FEE_REFRESH_SECS);
+    node.refresh_fees().await;
+    assert_eq!(
+        node.estimate_fee(2),
+        Some(40.0),
+        "recent quotes still count"
+    );
+    clock.advance(FEE_MAX_AGE_SECS);
+    node.refresh_fees().await;
+    assert_eq!(
+        node.estimate_fee(2),
+        Some(100.0),
+        "old quotes no longer cap a fresh one"
+    );
+    assert!(
+        has_alarm(&node, "fee-single-source"),
+        "one fee quote left is worth a warning"
+    );
+}
+
+#[tokio::test]
+async fn fee_quotes_dont_expire_when_nobody_refreshed() {
+    // Slow polling (or a quiet spell) ages every quote together; that must not
+    // leave LND with no fee at all.
+    let blocks = build_chain(2, 1);
+    let sources: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|n| FakeSource::honest(n, &blocks))
+        .collect();
+    let (node, clock) = started_node(&sources, &blocks).await;
+    clock.advance(2 * FEE_MAX_AGE_SECS);
+    assert_eq!(node.estimate_fee(2), Some(20.0));
+    assert!(!has_alarm(&node, "fee-single-source"));
+}
+
+#[tokio::test]
+async fn a_fee_disagreement_at_the_justice_target_raises_the_alarm() {
+    // They agree at 6 blocks (10) but c says 100 for 1 block, which is what
+    // LND's justice transaction (2 blocks) gets.
+    let blocks = build_chain(2, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    c.with(|s| {
+        s.fees.insert(1, 100.0);
+    });
+    let (node, _) = started_node(&[a, b, c], &blocks).await;
+    assert_eq!(node.estimate_fee(6), Some(10.0));
+    assert_eq!(node.estimate_fee(2), Some(40.0));
+    assert!(has_alarm(&node, "fee-disagreement"));
+}
+
+#[tokio::test]
+async fn a_quarantined_source_doesnt_bring_back_stale_quotes() {
+    // a and b quoted 20 long ago; only c kept quoting (100). When c is caught
+    // lying and set aside, a's and b's old quotes must stay expired.
+    let blocks = build_chain(5, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone(), c.clone()], &blocks).await;
+    for s in [&a, &b] {
+        s.with(|s| s.fees.clear());
+    }
+    c.with(|s| {
+        s.fees.insert(1, 100.0);
+        s.tamper_blocks = true;
+    });
+    clock.advance(FEE_MAX_AGE_SECS + FEE_REFRESH_SECS);
+    node.refresh_fees().await;
+    assert_eq!(node.estimate_fee(2), Some(100.0));
+    // Asking starts at a rotating source (and blocks are cached), so asking
+    // for four different blocks reaches c first at least once.
+    for b in &blocks[1..5] {
+        let _ = node.get_block(b.block_hash()).await;
+    }
+    assert!(has_alarm(&node, "source-bad:c"));
+    assert_eq!(
+        node.estimate_fee(2),
+        None,
+        "a's and b's quotes stay expired"
+    );
+}
+
+#[tokio::test]
+async fn fee_quotes_that_stop_coming_raise_an_alarm() {
+    let blocks = build_chain(2, 1);
+    let sources: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|n| FakeSource::honest(n, &blocks))
+        .collect();
+    let (node, clock) = started_node(&sources, &blocks).await;
+    for s in &sources {
+        s.with(|s| s.fees.clear());
+    }
+    clock.advance(FEE_MAX_AGE_SECS + 1);
+    node.refresh_fees().await;
+    assert!(has_alarm(&node, "fee-stale"));
+    assert_eq!(
+        node.estimate_fee(2),
+        Some(20.0),
+        "last figures, with a warning"
+    );
+    for s in &sources {
+        s.with(|s| {
+            s.fees.insert(1, 20.0);
+        });
+    }
+    node.refresh_fees().await;
+    assert!(!has_alarm(&node, "fee-stale"));
+}
+
+#[tokio::test]
+async fn a_zero_fee_quote_isnt_a_second_opinion() {
+    let blocks = build_chain(2, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    b.with(|s| {
+        for v in s.fees.values_mut() {
+            *v = 0.0;
+        }
+    });
+    let (node, _) = started_node(&[a, b], &blocks).await;
+    assert_eq!(node.estimate_fee(2), Some(20.0));
+    assert!(has_alarm(&node, "fee-single-source"));
 }
 
 #[tokio::test(start_paused = true)]

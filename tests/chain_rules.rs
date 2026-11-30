@@ -761,6 +761,28 @@ async fn catching_up_more_than_one_walk_works_across_a_fork_below_our_tip() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn many_lookups_of_the_checkpoints_parent_fetch_its_header_once() {
+    // 95a01d5: a lookup of a proven height skipped the one-at-a-time lock,
+    // so 100 calls at once for the checkpoint's parent each fetched its
+    // header and booked the sources' request budget far ahead of tip polls.
+    let blocks = slow_chain(20);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks);
+    let node = retargeting_node(&[a.clone(), b.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    for s in [&a, &b] {
+        // Slow enough (like Tor) that the calls overlap.
+        s.with(|st| st.header_delay = Some(std::time::Duration::from_secs(1)));
+    }
+    let before = a.with(|st| st.header_calls) + b.with(|st| st.header_calls);
+    let parent = blocks[19].block_hash();
+    let answers = futures::future::join_all((0..100).map(|_| node.deep_hash_at(19))).await;
+    assert!(answers.iter().all(|a| *a == Ok(parent)));
+    let fetched = a.with(|st| st.header_calls) + b.with(|st| st.header_calls) - before;
+    assert_eq!(fetched, 1, "{fetched} header fetches");
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_walk_finishes_even_when_every_explorer_is_slower_than_a_round() {
     // 95a01d5 cut every request off at the 20 s round limit and asked again
     // next round, so explorers that always take 21 s never got one header

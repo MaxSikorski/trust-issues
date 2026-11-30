@@ -517,11 +517,15 @@ impl Node {
         // of the lowest header we hold): never voted on.
         let proven = self.read_chain().proven_hash_below(height);
         if let Some(h) = proven {
-            return Ok(self.proven_answer(height, h).await);
-        }
-        if let Some(h) = lock(&self.deep).hash_at(height) {
+            if self.deep_header(&h).is_some() || height == 0 {
+                return Ok(h);
+            }
+        } else if let Some(h) = lock(&self.deep).hash_at(height) {
             return Ok(h);
         }
+        // One lookup at a time, proven ones too: fetching a proven height's
+        // header still books a request, and many callers at once mustn't
+        // each book one.
         let _one_at_a_time = self.deep_lookup.lock().await;
         // Someone may have looked it up (or the walk proven it) while we
         // waited.
@@ -761,7 +765,7 @@ impl Node {
     /// Wallets ask for the header next, so when we don't hold it (only the
     /// one just below the lowest header we hold), it's fetched by hash
     /// from the first source that has it and proven by hashing it. The
-    /// hash is the answer either way.
+    /// hash is the answer either way. Called with the lookup lock held.
     async fn proven_answer(&self, height: u32, hash: BlockHash) -> BlockHash {
         if self.deep_header(&hash).is_some() || height == 0 {
             return hash;

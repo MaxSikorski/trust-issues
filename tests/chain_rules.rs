@@ -912,6 +912,31 @@ async fn an_old_block_vote_is_checked_against_headers_walked_while_it_waited() {
     assert_eq!(node.deep_header(&other.block_hash()), None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_explorer_on_another_branch_isnt_banned_for_naming_its_own_block() {
+    // 95a01d5 marked bad any explorer naming a block the walk proved wrong,
+    // even one whose chain doesn't include our checkpoint at all: that's
+    // another branch, not a lie. Explorers following our chain still are
+    // (an_old_block_vote_is_checked_against_headers_walked_while_it_waited).
+    let blocks = slow_chain(20);
+    let sibling = fork(&blocks, 14, 8, 7); // its own blocks from 15 on
+    let (a, b) = (indexed_source("a", &blocks), indexed_source("b", &blocks));
+    let c = FakeSource::honest("c", &sibling);
+    let node = retargeting_node(&[a.clone(), b.clone(), c.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    for s in [&a, &b, &c] {
+        s.with(|st| st.hash_at_delay = Some(std::time::Duration::from_secs(30)));
+    }
+    let (answer, ()) = tokio::join!(node.deep_hash_at(15), node.tick());
+    assert_eq!(answer, Ok(blocks[15].block_hash()));
+    let alarms = node.alarms();
+    assert!(!alarms.contains_key("source-bad:c"), "{alarms:?}");
+    assert!(
+        alarms.contains_key("old-block-other-branch:c"),
+        "{alarms:?}"
+    );
+}
+
 #[test]
 fn the_median_time_rule_uses_the_headers_walked_below_the_checkpoint() {
     let blocks = slow_chain(30);

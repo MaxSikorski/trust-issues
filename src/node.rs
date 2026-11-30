@@ -184,6 +184,9 @@ struct SourceState {
     last_ok: Option<u64>,
     last_error: Option<String>,
     tip_height: Option<u32>,
+    /// Its latest tip is on our chain or connected to it, so its chain
+    /// includes our checkpoint (see [`Node::refuse_votes_against_proof`]).
+    follows_us: bool,
     behind_since: Option<u64>,
     lagging: bool,
     fees: Option<FeeMap>,
@@ -430,6 +433,7 @@ impl Node {
                     last_ok: None,
                     last_error: None,
                     tip_height: None,
+                    follows_us: false,
                     behind_since: None,
                     lagging: false,
                     fees: None,
@@ -739,9 +743,11 @@ impl Node {
     }
 
     /// If `height` is proven now (see [`HeaderChain::proven_hash_below`]),
-    /// its hash, after marking bad every source in `answers` that named
-    /// another: our checkpoint's own ancestry says otherwise, so that's a
-    /// provable lie.
+    /// its hash; the proven hash wins over any vote. A source that named
+    /// another block there while its own chain includes our checkpoint
+    /// contradicts itself, which is a provable lie: it's marked bad. One
+    /// whose chain doesn't reach our checkpoint is on another branch, and
+    /// naming that branch's block is honest: it's reported, not blamed.
     fn refuse_votes_against_proof(
         &self,
         height: u32,
@@ -749,11 +755,24 @@ impl Node {
     ) -> Option<BlockHash> {
         let proven = self.read_chain().proven_hash_below(height)?;
         for &(i, h) in answers {
-            if h != proven && self.usable(i, self.clock.now()) {
+            if h == proven || !self.usable(i, self.clock.now()) {
+                continue;
+            }
+            let follows_us = lock(&self.sources[i].state).follows_us;
+            if follows_us {
                 self.mark_bad(
                     i,
                     format!(
                         "named block {h} at height {height}, but our checkpoint's ancestry proves {proven}"
+                    ),
+                );
+            } else {
+                let name = self.name(i);
+                self.set_alarm(
+                    &format!("old-block-other-branch:{name}"),
+                    AlarmLevel::Warning,
+                    format!(
+                        "{name} named block {h} at height {height}; our checkpoint's ancestry proves {proven}, and its chain doesn't reach our checkpoint (another branch)"
                     ),
                 );
             }
@@ -1230,7 +1249,12 @@ impl Node {
             return;
         };
         if let Some(h) = self.read_chain().height_of(&tip) {
-            lock(&self.sources[i].state).tip_height = Some(h);
+            {
+                let mut st = lock(&self.sources[i].state);
+                st.tip_height = Some(h);
+                st.follows_us = true;
+            }
+            self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
             return;
         }
         // Held just below a retarget until the walk back proves its
@@ -1266,9 +1290,11 @@ impl Node {
                 match self.headers_to_our_chain(i, step).await {
                     Ok(Some(h)) => h,
                     Ok(None) => {
-                        lock(&self.sources[i].state).last_error = Some(format!(
+                        let mut st = lock(&self.sources[i].state);
+                        st.last_error = Some(format!(
                             "its chain doesn't connect to ours within {MAX_WALK} headers"
                         ));
+                        st.follows_us = false;
                         return;
                     }
                     Err(()) => return,
@@ -1343,7 +1369,12 @@ impl Node {
                     }
                 }
                 let h = self.read_chain().height_of(&tip);
-                lock(&self.sources[i].state).tip_height = h;
+                {
+                    let mut st = lock(&self.sources[i].state);
+                    st.tip_height = h;
+                    st.follows_us = true;
+                }
+                self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
             }
             Err(e) => self.mark_bad(i, e.to_string()),
         }

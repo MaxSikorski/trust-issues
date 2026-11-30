@@ -28,6 +28,11 @@ use crate::source::{FeeMap, Source, SourceError};
 
 /// How deep below the agreed tip a bootstrap checkpoint is taken.
 pub const BOOTSTRAP_DEPTH: u32 = 6;
+/// A saved chain whose tip is older than this gives a restart no head start
+/// worth keeping: with no pinned checkpoint we bootstrap afresh, and with
+/// one we keep only the checkpoint and the walk below it (see
+/// [`Node::load_state`]).
+pub const SAVED_STALE_SECS: u64 = 2 * 24 * 60 * 60;
 /// How far back we follow a source's tip looking for our chain.
 pub const MAX_WALK: usize = 2016;
 /// How many headers below the checkpoint each round's walk back proves at
@@ -284,6 +289,11 @@ pub struct Node {
     ready: AtomicBool,
     blocks: Mutex<BlockCache>,
     pending: Mutex<BTreeMap<Txid, Pending>>,
+    /// State loaded from disk, used by the next [`Node::start`].
+    saved: Mutex<Option<crate::state::SavedState>>,
+    /// We resumed from a saved state: not "synced" until two sources' tips
+    /// are seen on (or connected to) our chain.
+    restored: AtomicBool,
     alarms: Mutex<BTreeMap<String, Alarm>>,
     last_fee_refresh: Mutex<Option<u64>>,
     rotation: AtomicUsize,
@@ -374,6 +384,20 @@ pub const UNSUPPORTED_RPC_MAX: usize = 64;
 const UNJUDGED_MAX: usize = 1024;
 
 /// What fetching a block from one source came to.
+/// Why a saved state wasn't resumed.
+enum Restore {
+    /// Too few sources answered to prove it; try again next round.
+    TryLater(Box<crate::state::SavedState>, String),
+    /// It doesn't hold up; start fresh.
+    Discard(String),
+}
+
+/// Why a saved checkpoint couldn't be proven again.
+enum Reprove {
+    TooFew(String),
+    Refused(String),
+}
+
 enum Fetched {
     /// Proven to be the block (and on signet, signed); now in the cache.
     Verified(Arc<Vec<u8>>),
@@ -462,6 +486,8 @@ impl Node {
             ready: AtomicBool::new(false),
             blocks: Mutex::new(BlockCache::default()),
             pending: Mutex::new(BTreeMap::new()),
+            saved: Mutex::new(None),
+            restored: AtomicBool::new(false),
             alarms: Mutex::new(BTreeMap::new()),
             last_fee_refresh: Mutex::new(None),
             rotation: AtomicUsize::new(0),
@@ -1122,6 +1148,302 @@ impl Node {
         }
     }
 
+    /// Take a saved state (see [`crate::state`]) for the next
+    /// [`Node::start`] to resume from. A file that isn't a whole state for
+    /// our network is refused here, with a `saved-state-discarded` warning;
+    /// the headers in one that is are checked at start.
+    pub fn load_state(&self, bytes: &[u8]) -> Result<(), String> {
+        let decoded = crate::state::decode(bytes).and_then(|s| {
+            if s.network == self.settings.network {
+                Ok(s)
+            } else {
+                Err(format!(
+                    "saved for {}, not {}",
+                    s.network, self.settings.network
+                ))
+            }
+        });
+        match decoded {
+            Ok(s) => {
+                *lock(&self.saved) = Some(s);
+                Ok(())
+            }
+            Err(why) => {
+                self.discard_saved_state(&why);
+                Err(why)
+            }
+        }
+    }
+
+    fn discard_saved_state(&self, why: &str) {
+        warn!(reason = why, "saved state not used; starting fresh");
+        self.set_alarm(
+            "saved-state-discarded",
+            AlarmLevel::Warning,
+            format!("the saved state wasn't used ({why}); started fresh from the checkpoint"),
+        );
+    }
+
+    /// Our state to save (see [`crate::state`]), once started.
+    pub fn save_state(&self) -> Option<Vec<u8>> {
+        if !self.is_ready() {
+            return None;
+        }
+        let (base_height, base, walked, best) = {
+            let c = self.read_chain();
+            (
+                c.base_height(),
+                c.base_header(),
+                c.walked_headers().to_vec(),
+                c.best_headers(),
+            )
+        };
+        let pending = lock(&self.pending)
+            .iter()
+            .filter_map(|(txid, p)| {
+                Some(crate::state::SavedBroadcast {
+                    txid: *txid,
+                    raw: Vec::<u8>::from_hex(&p.hex).ok()?,
+                    first_sent: p.first_sent,
+                    last_check: p.last_check,
+                    checks: p.checks,
+                })
+            })
+            .collect();
+        Some(crate::state::encode(&crate::state::SavedState {
+            network: self.settings.network,
+            base_height,
+            base,
+            walked,
+            best,
+            pending,
+        }))
+    }
+
+    /// Numbers that change whenever there's something new to save: the
+    /// first for the chain (tip and walk), the second for our broadcasts
+    /// (and their follow-ups). Take them before [`Node::save_state`]: a
+    /// change in between only means one more save.
+    pub fn state_fingerprints(&self) -> (u64, u64) {
+        use std::hash::{Hash, Hasher};
+        let mut c = std::collections::hash_map::DefaultHasher::new();
+        {
+            let chain = self.read_chain();
+            chain.tip_hash().hash(&mut c);
+            chain.walked_len().hash(&mut c);
+        }
+        let mut b = std::collections::hash_map::DefaultHasher::new();
+        for (txid, p) in lock(&self.pending).iter() {
+            txid.hash(&mut b);
+            p.hex.hash(&mut b);
+            p.checks.hash(&mut b);
+            p.last_check.hash(&mut b);
+        }
+        (c.finish(), b.finish())
+    }
+
+    /// The saved state was written: a warning about an earlier file that
+    /// wasn't used no longer applies.
+    pub fn state_saved(&self) {
+        self.clear_alarm("saved-state-discarded");
+    }
+
+    /// Resume from a saved state, proving it as far as a fresh start would:
+    /// - with a pinned checkpoint, the saved one must be it; with none, the
+    ///   saved checkpoint is proven again exactly like a fresh bootstrap
+    ///   (two sources name it at its height, its proof of work, and on
+    ///   signet its block, signature and BIP34 height);
+    /// - a saved chain more than [`SAVED_STALE_SECS`] old isn't kept: with
+    ///   no pin that's a fresh bootstrap, with one only the checkpoint and
+    ///   the walk are kept;
+    /// - every header is checked again (see [`Node::restore_chain`]), and
+    ///   the best chain is kept only if its tip's block is proven against
+    ///   its header (and on signet signed): the signer never builds on a
+    ///   forged block, so a signed tip vouches for every header below it;
+    /// - our broadcasts come back first, whatever happens to the chain;
+    /// - until two sources' tips are seen on our chain we don't report
+    ///   "synced", so a saved branch they've left can't pass for current.
+    async fn restore(&self, s: crate::state::SavedState) -> Result<(), Restore> {
+        let discard = |why: String| Err(Restore::Discard(why));
+        if let Some((h, hash)) = self.settings.checkpoint {
+            if s.base_height != h || s.base.block_hash() != hash {
+                return discard(format!(
+                    "saved from checkpoint {} at {}, but the checkpoint is now {hash} at {h}",
+                    s.base.block_hash(),
+                    s.base_height
+                ));
+            }
+            let genesis = bitcoin::constants::genesis_block(self.settings.network).block_hash();
+            if (h == 0) != (hash == genesis) {
+                return discard("the saved checkpoint breaks the genesis rule".into());
+            }
+        }
+        // Our broadcasts first, before anything else can fail: they matter
+        // most (a force close, a justice transaction) and don't depend on
+        // the chain. Only a file from another pinned checkpoint is skipped.
+        self.restore_broadcasts(&s);
+        if self.settings.checkpoint.is_none() {
+            match self.reprove_saved_base(&s).await {
+                Ok(()) => {}
+                Err(Reprove::TooFew(why)) => return Err(Restore::TryLater(Box::new(s), why)),
+                Err(Reprove::Refused(why)) => return discard(why),
+            }
+        }
+        let mut s = s;
+        let now = self.clock.now();
+        let tip_time = s.best.last().unwrap_or(&s.base).time;
+        if now.saturating_sub(u64::from(tip_time)) > SAVED_STALE_SECS {
+            if self.settings.checkpoint.is_none() {
+                return discard(format!(
+                    "the saved tip is {} days old; bootstrapping afresh",
+                    now.saturating_sub(u64::from(tip_time)) / 86_400
+                ));
+            }
+            s.best.clear();
+        }
+        let mut chain = self.restore_chain(&s).map_err(Restore::Discard)?;
+        if !s.best.is_empty() && !self.saved_tip_proven(chain.tip_hash()).await {
+            warn!(
+                "the saved tip's block couldn't be proven; keeping only the checkpoint and the walk"
+            );
+            s.best.clear();
+            chain = self.restore_chain(&s).map_err(Restore::Discard)?;
+        }
+        let (height, tip) = (chain.tip_height(), chain.tip_hash());
+        *self.chain.write().unwrap_or_else(|e| e.into_inner()) = chain;
+        self.restored.store(true, Ordering::SeqCst);
+        self.ready.store(true, Ordering::SeqCst);
+        self.clear_alarm("starting");
+        info!(height, hash = %tip, base = s.base_height, "resumed from the saved state");
+        Ok(())
+    }
+
+    /// With no pinned checkpoint, the saved one is proven again like a
+    /// fresh bootstrap's (see [`Node::bootstrap_checkpoint`]).
+    async fn reprove_saved_base(&self, s: &crate::state::SavedState) -> Result<(), Reprove> {
+        let (height, hash) = (s.base_height, s.base.block_hash());
+        let list = self.usable_list();
+        let tips: Vec<u32> = join_all(
+            list.iter()
+                .map(|&i| self.call(i, |src| async move { src.tip_height().await })),
+        )
+        .await
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect();
+        if tips.len() < MIN_AGREEING {
+            return Err(Reprove::TooFew(
+                "fewer than two sources answered to prove the saved checkpoint".into(),
+            ));
+        }
+        // As deep as a fresh automatic checkpoint, so a reorg near the tip
+        // can't strand it.
+        let lowest_tip = tips.iter().copied().min().unwrap_or(0);
+        if height.saturating_add(BOOTSTRAP_DEPTH) > lowest_tip {
+            return Err(Reprove::Refused(format!(
+                "the saved checkpoint at {height} is less than {BOOTSTRAP_DEPTH} blocks below the sources' tips"
+            )));
+        }
+        let named: Vec<BlockHash> = join_all(
+            list.iter()
+                .map(|&i| self.call(i, move |src| async move { src.block_hash_at(height).await })),
+        )
+        .await
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect();
+        if named.len() < MIN_AGREEING {
+            return Err(Reprove::TooFew(
+                "fewer than two sources named a block at the saved checkpoint's height".into(),
+            ));
+        }
+        if named.iter().any(|h| *h != hash) {
+            return Err(Reprove::Refused(format!(
+                "the sources don't agree the saved checkpoint {hash} is at height {height}"
+            )));
+        }
+        let header = self
+            .fetch_checkpoint_header(height, hash)
+            .await
+            .map_err(Reprove::Refused)?;
+        if header != s.base {
+            return Err(Reprove::Refused(
+                "the saved checkpoint header isn't the one the sources serve".into(),
+            ));
+        }
+        if self.settings.network == Network::Signet && height > 0 {
+            self.prove_bootstrap_block(height, hash)
+                .await
+                .map_err(Reprove::Refused)?;
+        }
+        Ok(())
+    }
+
+    /// Whether some source gives the block of the saved tip, proven against
+    /// its header (and on signet signed).
+    async fn saved_tip_proven(&self, hash: BlockHash) -> bool {
+        for i in self.rotated() {
+            match self.fetch_block_from(i, hash).await {
+                Fetched::Verified(_) => return true,
+                // That copy was false (the source is marked bad): another
+                // source may have the real one.
+                Fetched::Lied | Fetched::Missing => {}
+                Fetched::Unjudged(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// The chain in a saved state, if it fits our settings and every header
+    /// checks out again: walked ones by hash, the best chain by the full
+    /// rules (links, proof of work, exact difficulty, median time). Signet
+    /// signatures can't be checked again without the blocks; only headers
+    /// that passed them were ever saved, and the file is ours (0600).
+    fn restore_chain(&self, s: &crate::state::SavedState) -> Result<HeaderChain, String> {
+        let params = bitcoin::params::Params::new(self.settings.network);
+        if !derive_target(s.base.bits, &params).is_some_and(|t| s.base.validate_pow(t).is_ok()) {
+            return Err("the saved checkpoint fails its proof of work".into());
+        }
+        let mut chain = match &self.chain_params {
+            Some(p) => HeaderChain::with_params(p.clone(), s.base_height, s.base),
+            None => HeaderChain::new(self.settings.network, s.base_height, s.base),
+        };
+        let expected = u32::try_from(s.best.len())
+            .ok()
+            .and_then(|n| s.base_height.checked_add(n))
+            .ok_or_else(|| "the saved chain runs past the largest height".to_string())?;
+        for w in &s.walked {
+            chain.add_walked(*w)?;
+        }
+        if !s.best.is_empty() {
+            let now = self.clock.now();
+            chain.check(&s.best, now).map_err(|e| e.to_string())?;
+            chain.connect(&s.best, now).map_err(|e| e.to_string())?;
+        }
+        if chain.tip_height() != expected {
+            return Err("the saved best chain doesn't connect end to end".into());
+        }
+        Ok(chain)
+    }
+
+    /// Resume our broadcasts from a saved state; each must match its txid.
+    fn restore_broadcasts(&self, s: &crate::state::SavedState) {
+        let mut pending = lock(&self.pending);
+        for b in &s.pending {
+            let ok = bitcoin::consensus::deserialize::<bitcoin::Transaction>(&b.raw)
+                .is_ok_and(|tx| tx.compute_txid() == b.txid);
+            if !ok {
+                continue;
+            }
+            pending.entry(b.txid).or_insert(Pending {
+                hex: b.raw.to_lower_hex_string(),
+                first_sent: b.first_sent,
+                last_check: b.last_check,
+                checks: b.checks,
+            });
+        }
+    }
+
     /// Check every source's network, then settle on a checkpoint. Safe to
     /// call again until it succeeds.
     ///
@@ -1138,6 +1460,20 @@ impl Node {
             .filter(|&i| lock(&self.sources[i].state).genesis_ok.is_none())
             .collect();
         join_all(unchecked.into_iter().map(|i| self.check_genesis(i))).await;
+
+        let saved = lock(&self.saved).take();
+        if let Some(s) = saved {
+            match self.restore(s).await {
+                Ok(()) => return Ok(()),
+                Err(Restore::TryLater(s, why)) => {
+                    // Too few sources answered to prove it: keep it for the
+                    // next round rather than throw it away.
+                    *lock(&self.saved) = Some(*s);
+                    return Err(why);
+                }
+                Err(Restore::Discard(why)) => self.discard_saved_state(&why),
+            }
+        }
 
         let (height, header) = match self.settings.checkpoint {
             Some((h, hash)) => (h, self.fetch_checkpoint_header(h, hash).await?),
@@ -1943,6 +2279,15 @@ impl Node {
         self.is_ready()
             && self.healthy_count() >= MIN_AGREEING
             && self.tip_age() < TIP_CRITICAL_SECS
+            && (!self.restored.load(Ordering::SeqCst) || self.following_us() >= MIN_AGREEING)
+    }
+
+    /// How many usable sources' latest tips are on or connect to our chain.
+    fn following_us(&self) -> usize {
+        let now = self.clock.now();
+        (0..self.sources.len())
+            .filter(|&i| self.usable(i, now) && lock(&self.sources[i].state).follows_us)
+            .count()
     }
 
     fn update_alarms(&self, now: u64) {

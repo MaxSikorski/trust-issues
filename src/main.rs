@@ -306,9 +306,17 @@ fn random_hex(n: usize) -> Result<String> {
 
 /// Write `__cookie__:<random>` readable only by us, like bitcoind's `.cookie`.
 fn write_cookie(dir: &std::path::Path, password: &str) -> Result<std::path::PathBuf> {
+    write_private(dir, ".cookie", format!("__cookie__:{password}").as_bytes())
+}
+
+/// Write `bytes` to `dir/name`, readable only by us, replacing any old copy
+/// in one step: written to `name.tmp`, synced, then renamed over it.
+fn write_private(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(".cookie");
-    let tmp = dir.join(".cookie.tmp");
+    let path = dir.join(name);
+    // Our own process id in the name, so two processes sharing a data dir
+    // by mistake can never rename each other's half-written file.
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
     // Created at 0600, never readable by others even for a moment (the data
     // dir may be a shared bind mount). A leftover .tmp from a crash, or
     // anything planted there, is removed and never written through.
@@ -316,6 +324,18 @@ fn write_cookie(dir: &std::path::Path, password: &str) -> Result<std::path::Path
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("removing {}", tmp.display())),
+    }
+    // Leftovers from earlier processes that died mid-write (another pid in
+    // the name) hold old bytes, maybe raw transactions: remove them too.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let prefix = format!("{name}.");
+        for e in entries.flatten() {
+            let f = e.file_name();
+            let f = f.to_string_lossy();
+            if f.starts_with(&prefix) && f.ends_with(".tmp") && e.path() != tmp {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -329,11 +349,85 @@ fn write_cookie(dir: &std::path::Path, password: &str) -> Result<std::path::Path
         let mut f = opts
             .open(&tmp)
             .with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(format!("__cookie__:{password}").as_bytes())?;
+        f.write_all(bytes)?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
+    // Sync the folder too, so the rename itself survives a power cut.
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(path)
+}
+
+/// Where the node's saved state lives (see `trust_issues::state`).
+const STATE_FILE: &str = "state.bin";
+/// A saved state bigger than this isn't read at all: decades of headers
+/// fit in a few megabytes, and nothing should make us read gigabytes.
+const STATE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// How often the saver looks for something new to save.
+const SAVE_CHECK: Duration = Duration::from_secs(5);
+/// The chain alone is saved at most this often (it's rewritten whole, and
+/// SD cards wear); a new or changed broadcast is saved within seconds.
+const CHAIN_SAVE_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// What's on disk: the fingerprints saved last, and when the chain was.
+#[derive(Default)]
+struct OnDisk {
+    fingerprints: Option<(u64, u64)>,
+    chain_saved_at: Option<std::time::Instant>,
+}
+
+/// Save the node's state if there's something new (see [`SAVE_CHECK`]), or
+/// always when `force`. The write runs off the async workers. Returns an
+/// error only when a save was due and failed.
+async fn save_if_due(
+    node: &Node,
+    dir: &std::path::Path,
+    on_disk: &mut OnDisk,
+    force: bool,
+) -> Result<()> {
+    let (chain, broadcasts) = node.state_fingerprints();
+    let broadcasts_changed = on_disk.fingerprints.is_none_or(|(_, b)| b != broadcasts);
+    let chain_due = on_disk.fingerprints.is_none_or(|(c, _)| c != chain)
+        && on_disk
+            .chain_saved_at
+            .is_none_or(|t| t.elapsed() >= CHAIN_SAVE_EVERY);
+    if !(force || broadcasts_changed || chain_due) {
+        return Ok(());
+    }
+    let Some(bytes) = node.save_state() else {
+        return Ok(());
+    };
+    if bytes.len() as u64 > STATE_MAX_BYTES {
+        bail!(
+            "the state is {} bytes, more than the {STATE_MAX_BYTES} we'd read back; not saved",
+            bytes.len()
+        );
+    }
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || write_private(&dir, STATE_FILE, &bytes))
+        .await
+        .context("the save task failed")??;
+    node.state_saved();
+    on_disk.fingerprints = Some((chain, broadcasts));
+    on_disk.chain_saved_at = Some(std::time::Instant::now());
+    Ok(())
+}
+
+/// Read the saved state, at most [`STATE_MAX_BYTES`] of it.
+fn read_state(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    f.take(STATE_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > STATE_MAX_BYTES {
+        return Err(std::io::Error::other("far too big to be ours"));
+    }
+    Ok(Some(bytes))
 }
 
 #[tokio::main]
@@ -398,6 +492,16 @@ async fn main() -> Result<()> {
     let cookie_path = write_cookie(&cfg.data_dir, &cookie_password)?;
     info!(cookie = %cookie_path.display(), "RPC cookie written");
 
+    // Resume from the saved state if there is one; the node checks it.
+    match read_state(&cfg.data_dir.join(STATE_FILE)) {
+        Ok(Some(bytes)) => match node.load_state(&bytes) {
+            Ok(()) => info!("saved state found; checking it at start"),
+            Err(e) => warn!(error = %e, "saved state not used"),
+        },
+        Ok(None) => {}
+        Err(e) => warn!(error = %e, "couldn't read the saved state; not used"),
+    }
+
     let poller = node.clone();
     let interval = Duration::from_secs(cfg.poll_interval_secs);
     tokio::spawn(async move {
@@ -405,6 +509,22 @@ async fn main() -> Result<()> {
             poller.tick().await;
             systemd::status(&status_line(&poller));
             tokio::time::sleep(interval).await;
+        }
+    });
+
+    // One saver, apart from the polling round: a broadcast is on disk within
+    // seconds of being accepted, whatever the round is doing.
+    let saver = node.clone();
+    let state_dir = cfg.data_dir.clone();
+    let on_disk = Arc::new(tokio::sync::Mutex::new(OnDisk::default()));
+    let saver_state = on_disk.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SAVE_CHECK).await;
+            let mut st = saver_state.lock().await;
+            if let Err(e) = save_if_due(&saver, &state_dir, &mut st, false).await {
+                warn!(error = %e, "couldn't save the state");
+            }
         }
     });
 
@@ -453,6 +573,14 @@ async fn main() -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    // A last save on the way out, so nothing accepted is lost; if it fails
+    // we exit with an error, so the operator (or systemd) sees it.
+    {
+        let mut st = on_disk.lock().await;
+        save_if_due(&node, &cfg.data_dir, &mut st, true)
+            .await
+            .context("the last save before stopping failed")?;
+    }
     let _ = std::fs::remove_file(&cookie_path);
     info!("stopped");
     Ok(())
@@ -460,7 +588,7 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_cookie;
+    use super::{STATE_FILE, write_cookie, write_private};
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -479,10 +607,11 @@ mod tests {
     fn the_cookie_is_private_from_the_start_and_replaces_a_stale_tmp() {
         let dir = scratch("stale");
         // A leftover from a crash, readable by everyone.
-        std::fs::write(dir.join(".cookie.tmp"), "stale").unwrap();
+        let tmp = dir.join(format!(".cookie.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, "stale").unwrap();
         let path = write_cookie(&dir, "abc123").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "__cookie__:abc123");
-        assert!(!dir.join(".cookie.tmp").exists());
+        assert!(!tmp.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -505,7 +634,8 @@ mod tests {
         std::fs::write(&outside, "precious").unwrap();
         let data = dir.join("data");
         std::fs::create_dir_all(&data).unwrap();
-        std::os::unix::fs::symlink(&outside, data.join(".cookie.tmp")).unwrap();
+        let tmp = data.join(format!(".cookie.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&outside, &tmp).unwrap();
         let path = write_cookie(&data, "abc123").unwrap();
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "precious");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "__cookie__:abc123");
@@ -515,6 +645,25 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_state_file_is_private_and_replaced_in_one_step() {
+        let dir = scratch("state");
+        let tmp = dir.join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, "half-written").unwrap();
+        let path = write_private(&dir, STATE_FILE, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert!(!tmp.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        write_private(&dir, STATE_FILE, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

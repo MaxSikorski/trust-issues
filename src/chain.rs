@@ -384,6 +384,24 @@ impl HeaderChain {
         (lowest.prev_blockhash == *hash && lowest_height > 0).then(|| lowest_height - 1)
     }
 
+    /// The checkpoint header.
+    pub fn base_header(&self) -> Header {
+        self.entries[&self.base_hash].header
+    }
+
+    /// The headers the walk back proved, the checkpoint's parent first.
+    pub fn walked_headers(&self) -> &[Header] {
+        &self.walked
+    }
+
+    /// The best chain above the checkpoint, oldest first.
+    pub fn best_headers(&self) -> Vec<Header> {
+        self.best[1..]
+            .iter()
+            .map(|h| self.entries[h].header)
+            .collect()
+    }
+
     /// How many headers below the checkpoint the walk has proven.
     pub fn walked_len(&self) -> usize {
         self.walked.len()

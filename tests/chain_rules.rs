@@ -937,6 +937,49 @@ async fn an_explorer_on_another_branch_isnt_banned_for_naming_its_own_block() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_last_proof_check_sees_every_vote_and_answers_when_voters_cant() {
+    // 95a01d5's last check, made while fetching the winner's header, only
+    // looked at the winner's voters: a minority vote the walk had just
+    // proven wrong went unblamed. And when the winner's voters couldn't
+    // serve the header, the call failed although the height was proven.
+    let blocks = slow_chain(20);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks);
+    let c = indexed_source("c", &blocks);
+    let node = retargeting_node(&[a.clone(), b.clone(), c.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    let genesis = blocks[0].block_hash();
+    // c lies about height 15 but serves headers quickly; a and b tell the
+    // truth but are slow to serve headers, and then can't.
+    c.with(|st| {
+        st.at_height.insert(15, genesis);
+    });
+    for s in [&a, &b] {
+        s.with(|st| st.header_delay = Some(std::time::Duration::from_secs(100)));
+    }
+    let lookup = node.deep_hash_at(15);
+    let rounds = async {
+        // Once the lookup has its votes, a's and b's header fetches will
+        // come back "not found".
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        for s in [&a, &b] {
+            s.with(|st| st.fail = Some(trust_issues::source::SourceError::NotFound));
+        }
+        for _ in 0..4 {
+            node.tick().await;
+        }
+    };
+    let (answer, ()) = tokio::join!(lookup, rounds);
+    assert!(node.with_chain(|c| c.walk_back_done()));
+    assert!(c.with(|st| st.calls) > 0);
+    assert_eq!(answer, Ok(blocks[15].block_hash()));
+    let alarms = node.alarms();
+    assert!(alarms.contains_key("source-bad:c"), "{alarms:?}");
+    assert!(!alarms.contains_key("source-bad:a"), "{alarms:?}");
+    assert!(!alarms.contains_key("source-bad:b"), "{alarms:?}");
+}
+
 #[test]
 fn the_median_time_rule_uses_the_headers_walked_below_the_checkpoint() {
     let blocks = slow_chain(30);

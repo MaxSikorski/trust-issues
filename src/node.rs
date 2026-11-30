@@ -690,10 +690,15 @@ impl Node {
             ));
         }
         let hash = winner;
-        let answers: Vec<(usize, BlockHash)> =
-            answers.into_iter().filter(|(_, h)| *h == hash).collect();
+        // Every vote stays in `answers` for the proof checks below: a
+        // minority vote the walk proves wrong meanwhile is still blamed.
+        let voters: Vec<usize> = answers
+            .iter()
+            .filter(|(_, h)| *h == hash)
+            .map(|&(i, _)| i)
+            .collect();
         let params = bitcoin::params::Params::new(self.settings.network);
-        for &(i, _) in &answers {
+        for i in voters {
             let Ok(header) = self
                 .call(i, move |s| async move { s.header(hash).await })
                 .await
@@ -713,6 +718,11 @@ impl Node {
             }
             lock(&self.deep).insert(height, hash, header);
             return Ok(hash);
+        }
+        // The voters couldn't serve the header, but the walk may have
+        // proven the height meanwhile: then that answers it.
+        if let Some(h) = self.refuse_votes_against_proof(height, &answers) {
+            return Ok(self.proven_answer(height, h).await);
         }
         Err(RpcError::new(
             RPC_MISC_ERROR,

@@ -22,7 +22,7 @@ Two examples are not tests:
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
 
-## chain_rules.rs: the header chain (26)
+## chain_rules.rs: the header chain (30)
 | Test | Checks |
 |---|---|
 | valid_chain_extends_from_checkpoint | A valid run of headers extends the chain; heights, confirmations, next block |
@@ -49,6 +49,10 @@ Two examples are not tests:
 | a_slow_explorer_doesnt_hold_up_the_round_and_the_walk_prefers_the_fast_one | Paused time: one explorer takes 89 s per header: every round ends within the 20 s walk limit plus a second, the walk finishes from the fast one, and the slow one is asked at most twice (c8b7481 held a round for minutes) |
 | an_explorer_without_the_old_headers_is_asked_for_them_less_and_less | Paused time: two explorers answer "not found" for every walk header: over 30 rounds a minute apart each is asked at most 10 times, nobody blamed (c8b7481: 30 each) |
 | an_old_block_vote_is_checked_against_headers_walked_while_it_waited | Paused time: two explorers slowly name another block at 15 while a round walks back past it: the proven block is answered and both are marked bad (c8b7481 took the vote) |
+| the_walk_finishes_even_when_every_explorer_is_slower_than_a_round | Paused time: two explorers take 21 s per old header: the round limit doubles after a round that proves nothing (at most 120 s), and the walk finishes (95a01d5 never did) |
+| many_lookups_of_the_checkpoints_parent_fetch_its_header_once | Paused time: 100 lookups at once of the checkpoint's parent, 1 s explorers: one header fetch (95a01d5: 100) |
+| an_explorer_on_another_branch_isnt_banned_for_naming_its_own_block | Paused time: an explorer whose chain forks below our checkpoint names its own block at 15 while the walk proves ours: warned (`old-block-other-branch`), not marked bad (95a01d5 banned it) |
+| the_last_proof_check_sees_every_vote_and_answers_when_voters_cant | Paused time: a minority vote for genesis at 15 is blamed when the walk proves 15 during the header fetch, and the proven block is answered although its voters can't serve the header (95a01d5: unblamed, then an error) |
 | the_median_time_rule_uses_the_headers_walked_below_the_checkpoint | A header at the median time of the 11 ending at the checkpoint passes while only the checkpoint is known and is refused once the 10 below are walked; the reported median time counts them too (c8b7481 didn't) |
 | the_median_time_at_a_real_checkpoint_counts_the_walked_headers | Real 330623 with its period walked: median time 1794546305, as getblockheader and getblockchaininfo report it (c8b7481 gave 330623's own time) |
 
@@ -238,4 +242,4 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 181 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 185 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

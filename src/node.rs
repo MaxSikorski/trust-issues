@@ -1071,25 +1071,40 @@ impl Node {
 
     /// Ask every usable source for fee estimates; returns how many answered.
     pub async fn refresh_fees(&self) -> usize {
-        // Stamp quotes with when we asked: a slow onion shouldn't make an
-        // answer look newer than it is.
-        let asked_at = self.clock.now();
         let list = self.usable_list();
-        let results = join_all(
-            list.iter()
-                .map(|&i| self.call(i, |s| async move { s.fee_estimates().await })),
-        )
+        // Each quote is stamped when its own answer arrived, not when the
+        // whole batch (or the slowest onion) finished.
+        let results = join_all(list.iter().map(|&i| async move {
+            let r = self
+                .call(i, |s| async move { s.fee_estimates().await })
+                .await;
+            (r, self.clock.now())
+        }))
         .await;
         let mut answered = 0;
-        for (i, r) in list.into_iter().zip(results) {
+        for (i, (r, at)) in list.into_iter().zip(results) {
             if let Ok(map) = r
                 && !map.is_empty()
             {
                 let mut st = lock(&self.sources[i].state);
                 st.fees = Some(map);
-                st.fees_at = asked_at;
+                st.fees_at = at;
                 answered += 1;
             }
+        }
+        // Nobody answered and what we have is old: keep serving it (better
+        // than no fee at all), but say so.
+        let now = self.clock.now();
+        let newest = self.newest_fee_quote();
+        if answered == 0 && newest.is_none_or(|at| now.saturating_sub(at) > FEE_MAX_AGE_SECS) {
+            self.set_alarm(
+                "fee-stale",
+                AlarmLevel::Warning,
+                "no source has given a fee estimate recently; serving the last figures we had"
+                    .into(),
+            );
+        } else if answered > 0 {
+            self.clear_alarm("fee-stale");
         }
         // Check every time-critical target: LND's justice transaction asks for
         // 2 blocks, its sweeps for their deadline.
@@ -1119,21 +1134,34 @@ impl Node {
         answered
     }
 
+    /// When the newest fee quote from any source arrived, usable or not: a
+    /// source set aside doesn't make older quotes fresh again.
+    fn newest_fee_quote(&self) -> Option<u64> {
+        self.sources
+            .iter()
+            .filter_map(|h| {
+                let st = lock(&h.state);
+                st.fees.as_ref().map(|_| st.fees_at)
+            })
+            .max()
+    }
+
     fn fee_values(&self, target: u16) -> Vec<f64> {
         let now = self.clock.now();
-        let quotes: Vec<(u64, f64)> = (0..self.sources.len())
+        let Some(newest) = self.newest_fee_quote() else {
+            return Vec::new();
+        };
+        (0..self.sources.len())
             .filter(|&i| self.usable(i, now))
             .filter_map(|i| {
                 let st = lock(&self.sources[i].state);
-                let fee = st.fees.as_ref().and_then(|m| fees::pick(m, target))?;
-                Some((st.fees_at, fee))
+                if newest.saturating_sub(st.fees_at) > FEE_MAX_AGE_SECS {
+                    return None;
+                }
+                st.fees.as_ref().and_then(|m| fees::pick(m, target))
             })
-            .collect();
-        let newest = quotes.iter().map(|&(at, _)| at).max().unwrap_or(0);
-        quotes
-            .into_iter()
-            .filter(|&(at, _)| newest.saturating_sub(at) <= FEE_MAX_AGE_SECS)
-            .map(|(_, fee)| fee)
+            // A zero or broken figure isn't an opinion (and isn't a second one).
+            .filter(|f| f.is_finite() && *f > 0.0)
             .collect()
     }
 

@@ -434,6 +434,81 @@ async fn a_fee_disagreement_at_the_justice_target_raises_the_alarm() {
     assert!(has_alarm(&node, "fee-disagreement"));
 }
 
+#[tokio::test]
+async fn a_quarantined_source_doesnt_bring_back_stale_quotes() {
+    // a and b quoted 20 long ago; only c kept quoting (100). When c is caught
+    // lying and set aside, a's and b's old quotes must stay expired.
+    let blocks = build_chain(5, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone(), c.clone()], &blocks).await;
+    for s in [&a, &b] {
+        s.with(|s| s.fees.clear());
+    }
+    c.with(|s| {
+        s.fees.insert(1, 100.0);
+        s.tamper_blocks = true;
+    });
+    clock.advance(FEE_MAX_AGE_SECS + FEE_REFRESH_SECS);
+    node.refresh_fees().await;
+    assert_eq!(node.estimate_fee(2), Some(100.0));
+    // Asking starts at a rotating source (and blocks are cached), so asking
+    // for four different blocks reaches c first at least once.
+    for b in &blocks[1..5] {
+        let _ = node.get_block(b.block_hash()).await;
+    }
+    assert!(has_alarm(&node, "source-bad:c"));
+    assert_eq!(
+        node.estimate_fee(2),
+        None,
+        "a's and b's quotes stay expired"
+    );
+}
+
+#[tokio::test]
+async fn fee_quotes_that_stop_coming_raise_an_alarm() {
+    let blocks = build_chain(2, 1);
+    let sources: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|n| FakeSource::honest(n, &blocks))
+        .collect();
+    let (node, clock) = started_node(&sources, &blocks).await;
+    for s in &sources {
+        s.with(|s| s.fees.clear());
+    }
+    clock.advance(FEE_MAX_AGE_SECS + 1);
+    node.refresh_fees().await;
+    assert!(has_alarm(&node, "fee-stale"));
+    assert_eq!(
+        node.estimate_fee(2),
+        Some(20.0),
+        "last figures, with a warning"
+    );
+    for s in &sources {
+        s.with(|s| {
+            s.fees.insert(1, 20.0);
+        });
+    }
+    node.refresh_fees().await;
+    assert!(!has_alarm(&node, "fee-stale"));
+}
+
+#[tokio::test]
+async fn a_zero_fee_quote_isnt_a_second_opinion() {
+    let blocks = build_chain(2, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    b.with(|s| {
+        for v in s.fees.values_mut() {
+            *v = 0.0;
+        }
+    });
+    let (node, _) = started_node(&[a, b], &blocks).await;
+    assert_eq!(node.estimate_fee(2), Some(20.0));
+    assert!(has_alarm(&node, "fee-single-source"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_rate_limited_source_cools_off_while_the_others_carry_on() {
     let blocks = build_chain(3, 1);

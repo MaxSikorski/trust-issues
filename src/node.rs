@@ -40,6 +40,13 @@ pub const WALK_BACK_PER_TICK: usize = 64;
 /// headers from a working explorer over Tor; the rest wait for the next
 /// round (see [`Node::walk_back`]).
 pub const WALK_BACK_ROUND_LIMIT: Duration = Duration::from_secs(20);
+/// The most one round's walk back may take. When a round runs out of time
+/// without proving a header (every source slower than the limit), the next
+/// round gets twice as long, up to this; a round that ends in time sets it
+/// back to [`WALK_BACK_ROUND_LIMIT`]. So a slow but working explorer always
+/// gets a header through, and fees and broadcasts wait at most this long,
+/// only while every source is that slow.
+pub const WALK_BACK_ROUND_LIMIT_MAX: Duration = Duration::from_secs(120);
 /// When we're more than one walk behind, how deep below our tip the
 /// source's chain may have forked from ours for a catch-up step to still
 /// connect (see [`Node::poll_tip`]). Each step starts this many blocks
@@ -305,6 +312,9 @@ pub struct Node {
     /// One walk back from the checkpoint at a time (see [`Node::walk_back`]).
     #[cfg_attr(not(feature = "signet-check"), allow(dead_code))]
     walk_lock: futures::lock::Mutex<()>,
+    /// This round's walk-back time limit (see [`WALK_BACK_ROUND_LIMIT_MAX`]).
+    #[cfg_attr(not(feature = "signet-check"), allow(dead_code))]
+    walk_limit: Mutex<Duration>,
 }
 
 /// One caller's share of a block's download slot. Dropping it (normally or
@@ -453,6 +463,7 @@ impl Node {
             retarget_hold: Mutex::new(None),
             chain_params: None,
             walk_lock: futures::lock::Mutex::new(()),
+            walk_limit: Mutex::new(WALK_BACK_ROUND_LIMIT),
         }
     }
 
@@ -1399,16 +1410,18 @@ impl Node {
         let Some(_one_walk) = self.walk_lock.try_lock() else {
             return;
         };
-        let deadline = Instant::now() + WALK_BACK_ROUND_LIMIT;
+        let limit = *lock(&self.walk_limit);
+        let deadline = Instant::now() + limit;
+        let mut proved = 0;
         for _ in 0..max {
             let Some((height, hash)) = self.read_chain().walk_back_next() else {
-                return;
+                break;
             };
             let header = if height == 0 {
                 bitcoin::constants::genesis_block(self.settings.network).header
             } else {
                 let Some(h) = self.walk_header(height, hash, deadline).await else {
-                    return;
+                    break;
                 };
                 h
             };
@@ -1421,8 +1434,16 @@ impl Node {
                 .add_walked(header);
             if let Err(why) = added {
                 warn!(height, error = %why, "walk back from the checkpoint stopped");
-                return;
+                break;
             }
+            proved += 1;
+        }
+        let timed_out = Instant::now() >= deadline;
+        let mut next = lock(&self.walk_limit);
+        if !timed_out {
+            *next = WALK_BACK_ROUND_LIMIT;
+        } else if proved == 0 {
+            *next = (limit * 2).min(WALK_BACK_ROUND_LIMIT_MAX);
         }
     }
 

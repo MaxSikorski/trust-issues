@@ -761,6 +761,36 @@ async fn catching_up_more_than_one_walk_works_across_a_fork_below_our_tip() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_walk_finishes_even_when_every_explorer_is_slower_than_a_round() {
+    // 95a01d5 cut every request off at the 20 s round limit and asked again
+    // next round, so explorers that always take 21 s never got one header
+    // through and the walk (and the next retarget) never finished.
+    let blocks = slow_chain(20);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks);
+    let node = retargeting_node(&[a.clone(), b.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    for s in [&a, &b] {
+        s.with(|st| st.header_delay = Some(std::time::Duration::from_secs(21)));
+    }
+    for _ in 0..20 {
+        let started = tokio::time::Instant::now();
+        node.tick().await;
+        let took = started.elapsed();
+        assert!(
+            took <= trust_issues::node::WALK_BACK_ROUND_LIMIT_MAX
+                + std::time::Duration::from_secs(1),
+            "a round took {took:?}"
+        );
+        if node.with_chain(|c| c.walk_back_done()) {
+            break;
+        }
+    }
+    assert!(node.with_chain(|c| c.walk_back_done()), "the walk finished");
+    assert!(!node.alarms().keys().any(|k| k.starts_with("source-bad:")));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_explorer_doesnt_hold_up_the_round_and_the_walk_prefers_the_fast_one() {
     let blocks = slow_chain(20);
     let slow = indexed_source("slow", &blocks);

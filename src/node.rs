@@ -291,6 +291,9 @@ pub struct Node {
     pending: Mutex<BTreeMap<Txid, Pending>>,
     /// State loaded from disk, used by the next [`Node::start`].
     saved: Mutex<Option<crate::state::SavedState>>,
+    /// We resumed from a saved state: not "synced" until two sources' tips
+    /// are seen on (or connected to) our chain.
+    restored: AtomicBool,
     alarms: Mutex<BTreeMap<String, Alarm>>,
     last_fee_refresh: Mutex<Option<u64>>,
     rotation: AtomicUsize,
@@ -381,6 +384,20 @@ pub const UNSUPPORTED_RPC_MAX: usize = 64;
 const UNJUDGED_MAX: usize = 1024;
 
 /// What fetching a block from one source came to.
+/// Why a saved state wasn't resumed.
+enum Restore {
+    /// Too few sources answered to prove it; try again next round.
+    TryLater(Box<crate::state::SavedState>, String),
+    /// It doesn't hold up; start fresh.
+    Discard(String),
+}
+
+/// Why a saved checkpoint couldn't be proven again.
+enum Reprove {
+    TooFew(String),
+    Refused(String),
+}
+
 enum Fetched {
     /// Proven to be the block (and on signet, signed); now in the cache.
     Verified(Arc<Vec<u8>>),
@@ -470,6 +487,7 @@ impl Node {
             blocks: Mutex::new(BlockCache::default()),
             pending: Mutex::new(BTreeMap::new()),
             saved: Mutex::new(None),
+            restored: AtomicBool::new(false),
             alarms: Mutex::new(BTreeMap::new()),
             last_fee_refresh: Mutex::new(None),
             rotation: AtomicUsize::new(0),
@@ -1242,47 +1260,58 @@ impl Node {
     ///   the best chain is kept only if its tip's block is proven against
     ///   its header (and on signet signed): the signer never builds on a
     ///   forged block, so a signed tip vouches for every header below it;
-    /// - the sources' tips are polled once before we say we're ready, so a
-    ///   saved branch they've left can't report "synced".
-    async fn restore(&self, s: crate::state::SavedState) -> Result<(), String> {
-        match self.settings.checkpoint {
-            Some((h, hash)) => {
-                if s.base_height != h || s.base.block_hash() != hash {
-                    return Err(format!(
-                        "saved from checkpoint {} at {}, but the checkpoint is now {hash} at {h}",
-                        s.base.block_hash(),
-                        s.base_height
-                    ));
-                }
+    /// - our broadcasts come back first, whatever happens to the chain;
+    /// - until two sources' tips are seen on our chain we don't report
+    ///   "synced", so a saved branch they've left can't pass for current.
+    async fn restore(&self, s: crate::state::SavedState) -> Result<(), Restore> {
+        let discard = |why: String| Err(Restore::Discard(why));
+        if let Some((h, hash)) = self.settings.checkpoint {
+            if s.base_height != h || s.base.block_hash() != hash {
+                return discard(format!(
+                    "saved from checkpoint {} at {}, but the checkpoint is now {hash} at {h}",
+                    s.base.block_hash(),
+                    s.base_height
+                ));
             }
-            None => self.reprove_saved_base(&s).await?,
+            let genesis = bitcoin::constants::genesis_block(self.settings.network).block_hash();
+            if (h == 0) != (hash == genesis) {
+                return discard("the saved checkpoint breaks the genesis rule".into());
+            }
+        }
+        // Our broadcasts first, before anything else can fail: they matter
+        // most (a force close, a justice transaction) and don't depend on
+        // the chain. Only a file from another pinned checkpoint is skipped.
+        self.restore_broadcasts(&s);
+        if self.settings.checkpoint.is_none() {
+            match self.reprove_saved_base(&s).await {
+                Ok(()) => {}
+                Err(Reprove::TooFew(why)) => return Err(Restore::TryLater(Box::new(s), why)),
+                Err(Reprove::Refused(why)) => return discard(why),
+            }
         }
         let mut s = s;
         let now = self.clock.now();
         let tip_time = s.best.last().unwrap_or(&s.base).time;
         if now.saturating_sub(u64::from(tip_time)) > SAVED_STALE_SECS {
             if self.settings.checkpoint.is_none() {
-                self.restore_broadcasts(&s);
-                return Err(format!(
+                return discard(format!(
                     "the saved tip is {} days old; bootstrapping afresh",
                     now.saturating_sub(u64::from(tip_time)) / 86_400
                 ));
             }
             s.best.clear();
         }
-        self.restore_broadcasts(&s);
-        let mut chain = self.restore_chain(&s)?;
+        let mut chain = self.restore_chain(&s).map_err(Restore::Discard)?;
         if !s.best.is_empty() && !self.saved_tip_proven(chain.tip_hash()).await {
             warn!(
                 "the saved tip's block couldn't be proven; keeping only the checkpoint and the walk"
             );
             s.best.clear();
-            chain = self.restore_chain(&s)?;
+            chain = self.restore_chain(&s).map_err(Restore::Discard)?;
         }
         let (height, tip) = (chain.tip_height(), chain.tip_hash());
         *self.chain.write().unwrap_or_else(|e| e.into_inner()) = chain;
-        let list = self.usable_list();
-        join_all(list.into_iter().map(|i| self.poll_tip(i))).await;
+        self.restored.store(true, Ordering::SeqCst);
         self.ready.store(true, Ordering::SeqCst);
         self.clear_alarm("starting");
         info!(height, hash = %tip, base = s.base_height, "resumed from the saved state");
@@ -1291,9 +1320,30 @@ impl Node {
 
     /// With no pinned checkpoint, the saved one is proven again like a
     /// fresh bootstrap's (see [`Node::bootstrap_checkpoint`]).
-    async fn reprove_saved_base(&self, s: &crate::state::SavedState) -> Result<(), String> {
+    async fn reprove_saved_base(&self, s: &crate::state::SavedState) -> Result<(), Reprove> {
         let (height, hash) = (s.base_height, s.base.block_hash());
         let list = self.usable_list();
+        let tips: Vec<u32> = join_all(
+            list.iter()
+                .map(|&i| self.call(i, |src| async move { src.tip_height().await })),
+        )
+        .await
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect();
+        if tips.len() < MIN_AGREEING {
+            return Err(Reprove::TooFew(
+                "fewer than two sources answered to prove the saved checkpoint".into(),
+            ));
+        }
+        // As deep as a fresh automatic checkpoint, so a reorg near the tip
+        // can't strand it.
+        let lowest_tip = tips.iter().copied().min().unwrap_or(0);
+        if height.saturating_add(BOOTSTRAP_DEPTH) > lowest_tip {
+            return Err(Reprove::Refused(format!(
+                "the saved checkpoint at {height} is less than {BOOTSTRAP_DEPTH} blocks below the sources' tips"
+            )));
+        }
         let named: Vec<BlockHash> = join_all(
             list.iter()
                 .map(|&i| self.call(i, move |src| async move { src.block_hash_at(height).await })),
@@ -1302,17 +1352,29 @@ impl Node {
         .into_iter()
         .filter_map(Result::ok)
         .collect();
-        if named.len() < MIN_AGREEING || named.iter().any(|h| *h != hash) {
-            return Err(format!(
-                "the sources don't agree the saved checkpoint {hash} is at height {height}"
+        if named.len() < MIN_AGREEING {
+            return Err(Reprove::TooFew(
+                "fewer than two sources named a block at the saved checkpoint's height".into(),
             ));
         }
-        let header = self.fetch_checkpoint_header(height, hash).await?;
+        if named.iter().any(|h| *h != hash) {
+            return Err(Reprove::Refused(format!(
+                "the sources don't agree the saved checkpoint {hash} is at height {height}"
+            )));
+        }
+        let header = self
+            .fetch_checkpoint_header(height, hash)
+            .await
+            .map_err(Reprove::Refused)?;
         if header != s.base {
-            return Err("the saved checkpoint header isn't the one the sources serve".into());
+            return Err(Reprove::Refused(
+                "the saved checkpoint header isn't the one the sources serve".into(),
+            ));
         }
         if self.settings.network == Network::Signet && height > 0 {
-            self.prove_bootstrap_block(height, hash).await?;
+            self.prove_bootstrap_block(height, hash)
+                .await
+                .map_err(Reprove::Refused)?;
         }
         Ok(())
     }
@@ -1323,8 +1385,10 @@ impl Node {
         for i in self.rotated() {
             match self.fetch_block_from(i, hash).await {
                 Fetched::Verified(_) => return true,
-                Fetched::Lied | Fetched::Unjudged(_) => return false,
-                Fetched::Missing => {}
+                // That copy was false (the source is marked bad): another
+                // source may have the real one.
+                Fetched::Lied | Fetched::Missing => {}
+                Fetched::Unjudged(_) => return false,
             }
         }
         false
@@ -1344,6 +1408,10 @@ impl Node {
             Some(p) => HeaderChain::with_params(p.clone(), s.base_height, s.base),
             None => HeaderChain::new(self.settings.network, s.base_height, s.base),
         };
+        let expected = u32::try_from(s.best.len())
+            .ok()
+            .and_then(|n| s.base_height.checked_add(n))
+            .ok_or_else(|| "the saved chain runs past the largest height".to_string())?;
         for w in &s.walked {
             chain.add_walked(*w)?;
         }
@@ -1352,10 +1420,7 @@ impl Node {
             chain.check(&s.best, now).map_err(|e| e.to_string())?;
             chain.connect(&s.best, now).map_err(|e| e.to_string())?;
         }
-        let expected = u32::try_from(s.best.len())
-            .ok()
-            .and_then(|n| s.base_height.checked_add(n));
-        if Some(chain.tip_height()) != expected {
+        if chain.tip_height() != expected {
             return Err("the saved best chain doesn't connect end to end".into());
         }
         Ok(chain)
@@ -1400,7 +1465,13 @@ impl Node {
         if let Some(s) = saved {
             match self.restore(s).await {
                 Ok(()) => return Ok(()),
-                Err(why) => self.discard_saved_state(&why),
+                Err(Restore::TryLater(s, why)) => {
+                    // Too few sources answered to prove it: keep it for the
+                    // next round rather than throw it away.
+                    *lock(&self.saved) = Some(*s);
+                    return Err(why);
+                }
+                Err(Restore::Discard(why)) => self.discard_saved_state(&why),
             }
         }
 
@@ -2208,6 +2279,15 @@ impl Node {
         self.is_ready()
             && self.healthy_count() >= MIN_AGREEING
             && self.tip_age() < TIP_CRITICAL_SECS
+            && (!self.restored.load(Ordering::SeqCst) || self.following_us() >= MIN_AGREEING)
+    }
+
+    /// How many usable sources' latest tips are on or connect to our chain.
+    fn following_us(&self) -> usize {
+        let now = self.clock.now();
+        (0..self.sources.len())
+            .filter(|&i| self.usable(i, now) && lock(&self.sources[i].state).follows_us)
+            .count()
     }
 
     fn update_alarms(&self, now: u64) {

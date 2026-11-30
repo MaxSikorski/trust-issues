@@ -244,8 +244,14 @@ async fn a_forged_saved_chain_whose_tip_cant_be_proven_is_dropped() {
     n.start().await.expect("start");
     assert_eq!(
         n.with_chain(|c| c.tip_hash()),
+        blocks[20].block_hash(),
+        "the forged headers aren't kept, only the checkpoint and the walk"
+    );
+    n.tick().await;
+    assert_eq!(
+        n.with_chain(|c| c.tip_hash()),
         blocks[30].block_hash(),
-        "the forged tip isn't kept; the explorers' chain is followed"
+        "then the explorers' chain is followed"
     );
 }
 
@@ -300,6 +306,12 @@ async fn a_saved_chain_days_old_gives_no_head_start() {
     let before = header_calls(&[&a, &b]);
     n.start().await.expect("start");
     assert!(n.with_chain(|c| c.walked_len()) > 0, "the walk is kept");
+    assert_eq!(
+        n.with_chain(|c| c.tip_height()),
+        20,
+        "but not the old best chain"
+    );
+    n.tick().await;
     assert!(
         header_calls(&[&a, &b]) > before,
         "the chain is followed again from the explorers"
@@ -314,4 +326,66 @@ async fn a_saved_chain_days_old_gives_no_head_start() {
         "{:?}",
         m.alarms()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn too_few_answers_keep_the_saved_state_for_the_next_round() {
+    // 427a364 threw a saved state away (pending broadcasts and all) when
+    // only one source answered to prove its checkpoint.
+    let blocks = slow_chain(30);
+    let (a, b) = (source("a", &blocks), source("b", &blocks));
+    let (saved, txid) = {
+        let (n, _) = bootstrapping_node(&[a.clone(), b.clone()], &blocks);
+        n.start().await.expect("start");
+        n.tick().await;
+        let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+        let txid = n.broadcast(&tx_hex(&tx)).await.unwrap();
+        (n.save_state().unwrap(), txid)
+    };
+    b.with(|st| st.fail = Some(trust_issues::source::SourceError::Transport("down".into())));
+    let (n, _) = bootstrapping_node(&[a.clone(), b.clone()], &blocks);
+    n.load_state(&saved).unwrap();
+    assert!(n.start().await.is_err(), "can't prove it yet");
+    assert_eq!(n.our_mempool().len(), 1, "the broadcast is back at once");
+    assert_eq!(n.our_mempool()[0].0, txid);
+    assert!(!n.alarms().contains_key("saved-state-discarded"));
+    b.with(|st| st.fail = None);
+    // (Past the backoff b's failure earned.)
+    tokio::time::advance(trust_issues::limits::BACKOFF_CAP * 2).await;
+    n.tick().await; // tries again
+    assert!(n.is_ready());
+    assert!(
+        !n.alarms().contains_key("saved-state-discarded"),
+        "{:?}",
+        n.alarms()
+    );
+    assert_eq!(n.with_chain(|c| c.tip_height()), 30);
+}
+
+#[tokio::test]
+async fn a_restored_node_isnt_synced_until_two_tips_connect() {
+    let blocks = slow_chain(30);
+    let (a, b) = (source("a", &blocks), source("b", &blocks));
+    let saved = ran_once(&blocks, &a, &b).await;
+    let (n, _) = node_over(&[a.clone(), b.clone()], &blocks, 20);
+    n.load_state(&saved).unwrap();
+    n.start().await.expect("start");
+    assert!(
+        !n.is_synced(),
+        "not before the sources' tips are seen on our chain"
+    );
+    n.tick().await;
+    assert!(n.is_synced());
+}
+
+#[tokio::test]
+async fn the_saved_tip_is_proven_by_another_source_when_one_lies() {
+    let blocks = slow_chain(30);
+    let (a, b) = (source("a", &blocks), source("b", &blocks));
+    let saved = ran_once(&blocks, &a, &b).await;
+    a.with(|st| st.tamper_blocks = true);
+    let (n, _) = node_over(&[a.clone(), b.clone()], &blocks, 20);
+    n.load_state(&saved).unwrap();
+    n.start().await.expect("start");
+    assert_eq!(n.with_chain(|c| c.tip_height()), 30, "b's copy proves it");
 }

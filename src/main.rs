@@ -325,6 +325,18 @@ fn write_private(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<std:
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("removing {}", tmp.display())),
     }
+    // Leftovers from earlier processes that died mid-write (another pid in
+    // the name) hold old bytes, maybe raw transactions: remove them too.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let prefix = format!("{name}.");
+        for e in entries.flatten() {
+            let f = e.file_name();
+            let f = f.to_string_lossy();
+            if f.starts_with(&prefix) && f.ends_with(".tmp") && e.path() != tmp {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -358,34 +370,64 @@ const SAVE_CHECK: Duration = Duration::from_secs(5);
 /// SD cards wear); a new or changed broadcast is saved within seconds.
 const CHAIN_SAVE_EVERY: Duration = Duration::from_secs(30 * 60);
 
-/// Save the node's state if there's something new (see [`SAVE_CHECK`]).
-/// Returns the fingerprints now on disk.
-fn save_if_due(
+/// What's on disk: the fingerprints saved last, and when the chain was.
+#[derive(Default)]
+struct OnDisk {
+    fingerprints: Option<(u64, u64)>,
+    chain_saved_at: Option<std::time::Instant>,
+}
+
+/// Save the node's state if there's something new (see [`SAVE_CHECK`]), or
+/// always when `force`. The write runs off the async workers. Returns an
+/// error only when a save was due and failed.
+async fn save_if_due(
     node: &Node,
     dir: &std::path::Path,
-    on_disk: Option<(u64, u64)>,
-    chain_saved_at: &mut Option<std::time::Instant>,
+    on_disk: &mut OnDisk,
     force: bool,
-) -> Option<(u64, u64)> {
+) -> Result<()> {
     let (chain, broadcasts) = node.state_fingerprints();
-    let broadcasts_changed = on_disk.is_none_or(|(_, b)| b != broadcasts);
-    let chain_due = on_disk.is_none_or(|(c, _)| c != chain)
-        && chain_saved_at.is_none_or(|t| t.elapsed() >= CHAIN_SAVE_EVERY);
+    let broadcasts_changed = on_disk.fingerprints.is_none_or(|(_, b)| b != broadcasts);
+    let chain_due = on_disk.fingerprints.is_none_or(|(c, _)| c != chain)
+        && on_disk
+            .chain_saved_at
+            .is_none_or(|t| t.elapsed() >= CHAIN_SAVE_EVERY);
     if !(force || broadcasts_changed || chain_due) {
-        return on_disk;
+        return Ok(());
     }
-    let bytes = node.save_state()?;
-    match write_private(dir, STATE_FILE, &bytes) {
-        Ok(_) => {
-            node.state_saved();
-            *chain_saved_at = Some(std::time::Instant::now());
-            Some((chain, broadcasts))
-        }
-        Err(e) => {
-            warn!(error = %e, "couldn't save the state");
-            on_disk
-        }
+    let Some(bytes) = node.save_state() else {
+        return Ok(());
+    };
+    if bytes.len() as u64 > STATE_MAX_BYTES {
+        bail!(
+            "the state is {} bytes, more than the {STATE_MAX_BYTES} we'd read back; not saved",
+            bytes.len()
+        );
     }
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || write_private(&dir, STATE_FILE, &bytes))
+        .await
+        .context("the save task failed")??;
+    node.state_saved();
+    on_disk.fingerprints = Some((chain, broadcasts));
+    on_disk.chain_saved_at = Some(std::time::Instant::now());
+    Ok(())
+}
+
+/// Read the saved state, at most [`STATE_MAX_BYTES`] of it.
+fn read_state(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    f.take(STATE_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > STATE_MAX_BYTES {
+        return Err(std::io::Error::other("far too big to be ours"));
+    }
+    Ok(Some(bytes))
 }
 
 #[tokio::main]
@@ -451,23 +493,13 @@ async fn main() -> Result<()> {
     info!(cookie = %cookie_path.display(), "RPC cookie written");
 
     // Resume from the saved state if there is one; the node checks it.
-    let state_path = cfg.data_dir.join(STATE_FILE);
-    match std::fs::metadata(&state_path) {
-        Ok(m) if m.len() > STATE_MAX_BYTES => {
-            warn!(
-                bytes = m.len(),
-                "the saved state is far too big to be ours; not reading it"
-            );
-        }
-        Ok(_) => match std::fs::read(&state_path) {
-            Ok(bytes) => match node.load_state(&bytes) {
-                Ok(()) => info!("saved state found; checking it at start"),
-                Err(e) => warn!(error = %e, "saved state not used"),
-            },
-            Err(e) => warn!(error = %e, "couldn't read the saved state"),
+    match read_state(&cfg.data_dir.join(STATE_FILE)) {
+        Ok(Some(bytes)) => match node.load_state(&bytes) {
+            Ok(()) => info!("saved state found; checking it at start"),
+            Err(e) => warn!(error = %e, "saved state not used"),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => warn!(error = %e, "couldn't read the saved state"),
+        Ok(None) => {}
+        Err(e) => warn!(error = %e, "couldn't read the saved state; not used"),
     }
 
     let poller = node.clone();
@@ -484,15 +516,15 @@ async fn main() -> Result<()> {
     // seconds of being accepted, whatever the round is doing.
     let saver = node.clone();
     let state_dir = cfg.data_dir.clone();
-    let on_disk = Arc::new(std::sync::Mutex::new((None, None)));
+    let on_disk = Arc::new(tokio::sync::Mutex::new(OnDisk::default()));
     let saver_state = on_disk.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(SAVE_CHECK).await;
-            let mut st = saver_state.lock().unwrap_or_else(|e| e.into_inner());
-            let (fp, mut at) = *st;
-            let fp = save_if_due(&saver, &state_dir, fp, &mut at, false);
-            *st = (fp, at);
+            let mut st = saver_state.lock().await;
+            if let Err(e) = save_if_due(&saver, &state_dir, &mut st, false).await {
+                warn!(error = %e, "couldn't save the state");
+            }
         }
     });
 
@@ -541,11 +573,13 @@ async fn main() -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
-    // A last save on the way out, so nothing accepted is lost.
+    // A last save on the way out, so nothing accepted is lost; if it fails
+    // we exit with an error, so the operator (or systemd) sees it.
     {
-        let mut st = on_disk.lock().unwrap_or_else(|e| e.into_inner());
-        let (fp, mut at) = *st;
-        *st = (save_if_due(&node, &cfg.data_dir, fp, &mut at, true), at);
+        let mut st = on_disk.lock().await;
+        save_if_due(&node, &cfg.data_dir, &mut st, true)
+            .await
+            .context("the last save before stopping failed")?;
     }
     let _ = std::fs::remove_file(&cookie_path);
     info!("stopped");

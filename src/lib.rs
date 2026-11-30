@@ -12,6 +12,7 @@ pub mod node;
 pub mod proof;
 pub mod signet;
 pub mod source;
+pub mod state;
 pub mod time;
 
 #[cfg(feature = "server")]

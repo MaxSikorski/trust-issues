@@ -306,9 +306,15 @@ fn random_hex(n: usize) -> Result<String> {
 
 /// Write `__cookie__:<random>` readable only by us, like bitcoind's `.cookie`.
 fn write_cookie(dir: &std::path::Path, password: &str) -> Result<std::path::PathBuf> {
+    write_private(dir, ".cookie", format!("__cookie__:{password}").as_bytes())
+}
+
+/// Write `bytes` to `dir/name`, readable only by us, replacing any old copy
+/// in one step: written to `name.tmp`, synced, then renamed over it.
+fn write_private(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(".cookie");
-    let tmp = dir.join(".cookie.tmp");
+    let path = dir.join(name);
+    let tmp = dir.join(format!("{name}.tmp"));
     // Created at 0600, never readable by others even for a moment (the data
     // dir may be a shared bind mount). A leftover .tmp from a crash, or
     // anything planted there, is removed and never written through.
@@ -329,12 +335,15 @@ fn write_cookie(dir: &std::path::Path, password: &str) -> Result<std::path::Path
         let mut f = opts
             .open(&tmp)
             .with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(format!("__cookie__:{password}").as_bytes())?;
+        f.write_all(bytes)?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
     Ok(path)
 }
+
+/// Where the node's saved state lives (see `trust_issues::state`).
+const STATE_FILE: &str = "state.bin";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -398,12 +407,34 @@ async fn main() -> Result<()> {
     let cookie_path = write_cookie(&cfg.data_dir, &cookie_password)?;
     info!(cookie = %cookie_path.display(), "RPC cookie written");
 
+    // Resume from the saved state if there is one; the node checks it.
+    match std::fs::read(cfg.data_dir.join(STATE_FILE)) {
+        Ok(bytes) => match node.load_state(&bytes) {
+            Ok(()) => info!("saved state found; checking it at start"),
+            Err(e) => warn!(error = %e, "saved state not used"),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!(error = %e, "couldn't read the saved state"),
+    }
+
     let poller = node.clone();
     let interval = Duration::from_secs(cfg.poll_interval_secs);
+    let state_dir = cfg.data_dir.clone();
     tokio::spawn(async move {
+        let mut saved = None;
         loop {
             poller.tick().await;
             systemd::status(&status_line(&poller));
+            // Save after any round that changed the chain or our broadcasts.
+            let now = poller.state_fingerprint();
+            if saved != Some(now)
+                && let Some(bytes) = poller.save_state()
+            {
+                match write_private(&state_dir, STATE_FILE, &bytes) {
+                    Ok(_) => saved = Some(now),
+                    Err(e) => warn!(error = %e, "couldn't save the state"),
+                }
+            }
             tokio::time::sleep(interval).await;
         }
     });
@@ -460,7 +491,7 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_cookie;
+    use super::{STATE_FILE, write_cookie, write_private};
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -515,6 +546,24 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_state_file_is_private_and_replaced_in_one_step() {
+        let dir = scratch("state");
+        std::fs::write(dir.join(format!("{STATE_FILE}.tmp")), "half-written").unwrap();
+        let path = write_private(&dir, STATE_FILE, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert!(!dir.join(format!("{STATE_FILE}.tmp")).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        write_private(&dir, STATE_FILE, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

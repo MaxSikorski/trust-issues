@@ -284,6 +284,8 @@ pub struct Node {
     ready: AtomicBool,
     blocks: Mutex<BlockCache>,
     pending: Mutex<BTreeMap<Txid, Pending>>,
+    /// State loaded from disk, used by the next [`Node::start`].
+    saved: Mutex<Option<crate::state::SavedState>>,
     alarms: Mutex<BTreeMap<String, Alarm>>,
     last_fee_refresh: Mutex<Option<u64>>,
     rotation: AtomicUsize,
@@ -462,6 +464,7 @@ impl Node {
             ready: AtomicBool::new(false),
             blocks: Mutex::new(BlockCache::default()),
             pending: Mutex::new(BTreeMap::new()),
+            saved: Mutex::new(None),
             alarms: Mutex::new(BTreeMap::new()),
             last_fee_refresh: Mutex::new(None),
             rotation: AtomicUsize::new(0),
@@ -1128,6 +1131,147 @@ impl Node {
     /// A build without the `signet-check` feature (the browser demo) has no
     /// signet signature checker, so it refuses to start on signet at all
     /// rather than follow headers it can't check: it never becomes ready.
+    /// Take a saved state (see [`crate::state`]) for the next
+    /// [`Node::start`] to resume from. A file that isn't a whole state for
+    /// our network is refused here, with a `saved-state-discarded` warning;
+    /// the headers in one that is are checked at start.
+    pub fn load_state(&self, bytes: &[u8]) -> Result<(), String> {
+        let decoded = crate::state::decode(bytes).and_then(|s| {
+            if s.network == self.settings.network {
+                Ok(s)
+            } else {
+                Err(format!(
+                    "saved for {}, not {}",
+                    s.network, self.settings.network
+                ))
+            }
+        });
+        match decoded {
+            Ok(s) => {
+                *lock(&self.saved) = Some(s);
+                Ok(())
+            }
+            Err(why) => {
+                self.discard_saved_state(&why);
+                Err(why)
+            }
+        }
+    }
+
+    fn discard_saved_state(&self, why: &str) {
+        warn!(reason = why, "saved state not used; starting fresh");
+        self.set_alarm(
+            "saved-state-discarded",
+            AlarmLevel::Warning,
+            format!("the saved state wasn't used ({why}); started fresh from the checkpoint"),
+        );
+    }
+
+    /// Our state to save (see [`crate::state`]), once started.
+    pub fn save_state(&self) -> Option<Vec<u8>> {
+        if !self.is_ready() {
+            return None;
+        }
+        let (base_height, base, walked, best) = {
+            let c = self.read_chain();
+            (
+                c.base_height(),
+                c.base_header(),
+                c.walked_headers().to_vec(),
+                c.best_headers(),
+            )
+        };
+        let pending = lock(&self.pending)
+            .iter()
+            .filter_map(|(txid, p)| {
+                Some(crate::state::SavedBroadcast {
+                    txid: *txid,
+                    raw: Vec::<u8>::from_hex(&p.hex).ok()?,
+                    first_sent: p.first_sent,
+                    last_check: p.last_check,
+                    checks: p.checks,
+                })
+            })
+            .collect();
+        Some(crate::state::encode(&crate::state::SavedState {
+            network: self.settings.network,
+            base_height,
+            base,
+            walked,
+            best,
+            pending,
+        }))
+    }
+
+    /// A number that changes whenever there's something new to save: the
+    /// tip, the walk, or the broadcasts and their follow-ups.
+    pub fn state_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        {
+            let c = self.read_chain();
+            c.tip_hash().hash(&mut h);
+            c.walked_len().hash(&mut h);
+        }
+        for (txid, p) in lock(&self.pending).iter() {
+            txid.hash(&mut h);
+            p.checks.hash(&mut h);
+            p.last_check.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// The chain in a saved state, if it fits our settings and every header
+    /// checks out again: walked ones by hash, the best chain by the full
+    /// rules (links, proof of work, exact difficulty, median time). Signet
+    /// signatures can't be checked again without the blocks; only headers
+    /// that passed them were ever saved, and the file is ours (0600).
+    fn restore_chain(&self, s: &crate::state::SavedState) -> Result<HeaderChain, String> {
+        if let Some((h, hash)) = self.settings.checkpoint
+            && (s.base_height != h || s.base.block_hash() != hash)
+        {
+            return Err(format!(
+                "saved from checkpoint {} at {}, but the checkpoint is now {hash} at {h}",
+                s.base.block_hash(),
+                s.base_height
+            ));
+        }
+        let mut chain = match &self.chain_params {
+            Some(p) => HeaderChain::with_params(p.clone(), s.base_height, s.base),
+            None => HeaderChain::new(self.settings.network, s.base_height, s.base),
+        };
+        for w in &s.walked {
+            chain.add_walked(*w)?;
+        }
+        if !s.best.is_empty() {
+            let now = self.clock.now();
+            chain.check(&s.best, now).map_err(|e| e.to_string())?;
+            chain.connect(&s.best, now).map_err(|e| e.to_string())?;
+        }
+        if chain.tip_height() != s.base_height + s.best.len() as u32 {
+            return Err("the saved best chain doesn't connect end to end".into());
+        }
+        Ok(chain)
+    }
+
+    /// Resume our broadcasts from a saved state; each must match its txid.
+    fn restore_broadcasts(&self, s: &crate::state::SavedState) {
+        let mut pending = lock(&self.pending);
+        for b in &s.pending {
+            let ok = bitcoin::consensus::deserialize::<bitcoin::Transaction>(&b.raw)
+                .is_ok_and(|tx| tx.compute_txid() == b.txid);
+            if !ok {
+                continue;
+            }
+            pending.entry(b.txid).or_insert(Pending {
+                hex: b.raw.to_lower_hex_string(),
+                first_sent: b.first_sent,
+                last_check: b.last_check,
+                checks: b.checks,
+            });
+        }
+    }
+
     pub async fn start(&self) -> Result<(), String> {
         if self.settings.network == Network::Signet && !cfg!(feature = "signet-check") {
             let why = "this build can't check signet block signatures (no `signet-check` feature); refusing to run on signet";
@@ -1138,6 +1282,22 @@ impl Node {
             .filter(|&i| lock(&self.sources[i].state).genesis_ok.is_none())
             .collect();
         join_all(unchecked.into_iter().map(|i| self.check_genesis(i))).await;
+
+        let saved = lock(&self.saved).take();
+        if let Some(s) = saved {
+            self.restore_broadcasts(&s);
+            match self.restore_chain(&s) {
+                Ok(chain) => {
+                    let (height, tip) = (chain.tip_height(), chain.tip_hash());
+                    *self.chain.write().unwrap_or_else(|e| e.into_inner()) = chain;
+                    self.ready.store(true, Ordering::SeqCst);
+                    self.clear_alarm("starting");
+                    info!(height, hash = %tip, base = s.base_height, "resumed from the saved state");
+                    return Ok(());
+                }
+                Err(why) => self.discard_saved_state(&why),
+            }
+        }
 
         let (height, header) = match self.settings.checkpoint {
             Some((h, hash)) => (h, self.fetch_checkpoint_header(h, hash).await?),

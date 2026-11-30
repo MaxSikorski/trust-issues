@@ -231,11 +231,23 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | an_unauthenticated_unknown_method_gets_401_and_is_not_listed | Over HTTP, no or wrong login gets 401 and the name isn't listed; a good login lists it |
 | every_supported_method_is_known_to_the_dispatcher | Every name in `SUPPORTED` is dispatched (never -32601) |
 
-## src/main.rs: the program itself (2)
+## saved_state.rs: restarts (5)
+A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
+
+| Test | Checks |
+|---|---|
+| a_restarted_node_resumes_from_its_saved_state | Saved after following to 30 and walking back; a new node loading it starts at tip 30 with the same walked headers, fetching no headers at all |
+| a_pending_broadcast_survives_a_restart | A broadcast saved before the restart is in our mempool after it, and is re-sent to an explorer that never had it at the first follow-up |
+| a_tampered_saved_chain_is_discarded_and_the_node_starts_fresh | One header's time changed (checksum fixed up): the checks at start catch it, the whole state is dropped with `saved-state-discarded`, and the node follows the chain anyway |
+| a_corrupted_or_cut_off_file_is_refused | A flipped byte, a cut-off file and junk are refused at load with the warning; the node starts from its checkpoint |
+| saved_state_for_another_checkpoint_or_network_is_ignored | Saved from checkpoint 20 but now pinned at 22: ignored; saved for signet but running regtest: refused |
+
+## src/main.rs: the program itself (3)
 | Test | Checks |
 |---|---|
 | the_cookie_is_private_from_the_start_and_replaces_a_stale_tmp | The RPC cookie is created at 0600 (never readable by others, even for a moment) and a leftover `.cookie.tmp` is replaced; cleans up after itself |
 | a_planted_symlink_at_the_tmp_name_is_never_written_through | A symlink planted at `.cookie.tmp` is replaced and the file it points at stays untouched |
+| the_state_file_is_private_and_replaced_in_one_step | `state.bin` is written at 0600 through `state.bin.tmp` (a leftover is replaced) and swapped in whole |
 
 ## src/esplora.rs: unit tests (2)
 | Test | Checks |
@@ -249,4 +261,4 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 192 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 198 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -42,8 +42,9 @@ pub const WALK_BACK_PER_TICK: usize = 64;
 pub const WALK_BACK_ROUND_LIMIT: Duration = Duration::from_secs(20);
 /// The most one round's walk back may take. When a round runs out of time
 /// without proving a header (every source slower than the limit), the next
-/// round gets twice as long, up to this; a round that ends in time sets it
-/// back to [`WALK_BACK_ROUND_LIMIT`]. So a slow but working explorer always
+/// round gets twice as long, up to this; a round that proves some but runs
+/// out of time halves it, and one that ends in time sets it back to
+/// [`WALK_BACK_ROUND_LIMIT`]. So a slow but working explorer always
 /// gets a header through, and fees and broadcasts wait at most this long,
 /// only while every source is that slow.
 pub const WALK_BACK_ROUND_LIMIT_MAX: Duration = Duration::from_secs(120);
@@ -293,6 +294,9 @@ pub struct Node {
     deep: Mutex<DeepHeaders>,
     /// One old-block lookup at a time (see [`Node::deep_hash_at`]).
     deep_lookup: futures::lock::Mutex<()>,
+    /// Fetches of a proven height's header, one at a time, apart from the
+    /// voted lookups so a slow vote can't hold up a proven answer.
+    proven_fetch: futures::lock::Mutex<()>,
     /// Cleaned names of RPC methods clients asked for that we don't support
     /// (at most [`UNSUPPORTED_RPC_MAX`]); shown on `/status`.
     unsupported_rpc: Mutex<BTreeSet<String>>,
@@ -460,6 +464,7 @@ impl Node {
             last_progress: AtomicU64::new(started_at),
             deep: Mutex::new(DeepHeaders::default()),
             deep_lookup: futures::lock::Mutex::new(()),
+            proven_fetch: futures::lock::Mutex::new(()),
             unsupported_rpc: Mutex::new(BTreeSet::new()),
             in_flight: Mutex::new(HashMap::new()),
             unjudged: Mutex::new(HashMap::new()),
@@ -521,15 +526,11 @@ impl Node {
         // of the lowest header we hold): never voted on.
         let proven = self.read_chain().proven_hash_below(height);
         if let Some(h) = proven {
-            if self.deep_header(&h).is_some() || height == 0 {
-                return Ok(h);
-            }
-        } else if let Some(h) = lock(&self.deep).hash_at(height) {
+            return Ok(self.proven_answer(height, h).await);
+        }
+        if let Some(h) = lock(&self.deep).hash_at(height) {
             return Ok(h);
         }
-        // One lookup at a time, proven ones too: fetching a proven height's
-        // header still books a request, and many callers at once mustn't
-        // each book one.
         let _one_at_a_time = self.deep_lookup.lock().await;
         // Someone may have looked it up (or the walk proven it) while we
         // waited.
@@ -769,7 +770,7 @@ impl Node {
                 continue;
             }
             let follows_us = lock(&self.sources[i].state).follows_us;
-            if follows_us {
+            if follows_us || self.impossible_below_checkpoint(height, &h) {
                 self.mark_bad(
                     i,
                     format!(
@@ -790,13 +791,34 @@ impl Node {
         Some(proven)
     }
 
+    /// True if no branch at all can have block `hash` at `height` (below our
+    /// checkpoint): genesis anywhere but 0, a block of our chain above the
+    /// checkpoint, or a walked header that sits at another height.
+    fn impossible_below_checkpoint(&self, height: u32, hash: &BlockHash) -> bool {
+        let genesis = bitcoin::constants::genesis_block(self.settings.network).block_hash();
+        if *hash == genesis {
+            return height != 0;
+        }
+        let chain = self.read_chain();
+        if chain.contains(hash) {
+            return true;
+        }
+        chain.walked_header(hash).is_some_and(|(h, _)| h != height)
+    }
+
     /// Answer an old-block lookup with `hash`, proven to be at `height`.
     /// Wallets ask for the header next, so when we don't hold it (only the
     /// one just below the lowest header we hold), it's fetched by hash
     /// from the first source that has it and proven by hashing it. The
-    /// hash is the answer either way. Called with the lookup lock held.
+    /// hash is the answer either way. One fetch at a time (on its own lock,
+    /// taken after the lookup lock when both are held), so many callers at
+    /// once book one request, not one each.
     async fn proven_answer(&self, height: u32, hash: BlockHash) -> BlockHash {
         if self.deep_header(&hash).is_some() || height == 0 {
+            return hash;
+        }
+        let _one_fetch = self.proven_fetch.lock().await;
+        if self.deep_header(&hash).is_some() {
             return hash;
         }
         for i in self.rotated() {
@@ -1267,6 +1289,9 @@ impl Node {
             self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
             return;
         }
+        // Its tip isn't on our chain (yet): it counts as ours again only once
+        // the tip connects below.
+        lock(&self.sources[i].state).follows_us = false;
         // Held just below a retarget until the walk back proves its
         // period's first header: nothing past it can be followed yet, so
         // fetching headers up to it would only spend the source's budget.
@@ -1485,11 +1510,15 @@ impl Node {
         }
         let timed_out = Instant::now() >= deadline;
         let mut next = lock(&self.walk_limit);
-        if !timed_out {
-            *next = WALK_BACK_ROUND_LIMIT;
+        *next = if !timed_out {
+            WALK_BACK_ROUND_LIMIT
         } else if proved == 0 {
-            *next = (limit * 2).min(WALK_BACK_ROUND_LIMIT_MAX);
-        }
+            (limit * 2).min(WALK_BACK_ROUND_LIMIT_MAX)
+        } else {
+            // Progress, but out of time: come back down, so fees and
+            // broadcasts don't keep waiting once the sources are quick again.
+            (limit / 2).max(WALK_BACK_ROUND_LIMIT)
+        };
     }
 
     /// The walk-back header at `height`, which must hash to `hash`, from
@@ -1563,12 +1592,15 @@ impl Node {
                         ),
                     );
                 }
-                Some(Err(SourceError::NotFound)) => {
+                // Not found, or any other failure: no blame (explorers can
+                // be missing old headers, or be down), but not first in line
+                // again until a backoff runs out, so a quick failure can't
+                // keep pushing a slow honest source past the round's limit.
+                Some(Err(_)) => {
                     st.walk_misses += 1;
                     let wait = backoff(st.walk_misses, (self.settings.jitter)());
                     st.walk_retry_at = Some(Instant::now() + wait);
                 }
-                Some(Err(_)) => {}
             }
         }
         None

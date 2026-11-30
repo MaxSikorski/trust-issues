@@ -980,6 +980,107 @@ async fn the_last_proof_check_sees_every_vote_and_answers_when_voters_cant() {
     assert!(!alarms.contains_key("source-bad:b"), "{alarms:?}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_explorer_that_errors_on_walk_headers_backs_off_like_one_that_misses() {
+    // 65d91d8: an explorer answering 403 after 50 s got no backoff and was
+    // timed faster than an honest one taking 85 s (cut off at the limit),
+    // so it stayed first in line and the walk stalled.
+    let blocks = slow_chain(20);
+    let x = indexed_source("x", &blocks);
+    let y = indexed_source("y", &blocks);
+    let node = retargeting_node(&[x.clone(), y.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    x.with(|st| {
+        st.header_delay = Some(std::time::Duration::from_secs(50));
+        st.fail = Some(trust_issues::source::SourceError::Http {
+            status: 403,
+            body: "no".into(),
+        });
+    });
+    y.with(|st| st.header_delay = Some(std::time::Duration::from_secs(85)));
+    for _ in 0..30 {
+        node.tick().await;
+        if node.with_chain(|c| c.walk_back_done()) {
+            break;
+        }
+    }
+    assert!(node.with_chain(|c| c.walk_back_done()), "the walk finished");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explorer_that_moves_to_another_branch_stops_counting_as_ours() {
+    // 65d91d8: an explorer that first followed our chain kept counting as
+    // ours after its tip moved to a branch below our checkpoint (following
+    // that tip back failed), so its honest vote got it banned.
+    let blocks = slow_chain(20);
+    let sibling = fork(&blocks, 14, 8, 7);
+    let (a, b) = (indexed_source("a", &blocks), indexed_source("b", &blocks));
+    let c = indexed_source("c", &blocks);
+    let node = retargeting_node(&[a.clone(), b.clone(), c.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    node.tick().await; // c's tip is ours
+    c.with(|st| {
+        st.blocks = sibling.clone();
+        st.visible = sibling.len() as u32 - 1;
+    });
+    node.tick().await; // c's new tip is on another branch
+    for s in [&a, &b, &c] {
+        s.with(|st| st.hash_at_delay = Some(std::time::Duration::from_secs(30)));
+    }
+    let (answer, ()) = tokio::join!(node.deep_hash_at(15), node.tick());
+    assert_eq!(answer, Ok(blocks[15].block_hash()));
+    let alarms = node.alarms();
+    assert!(!alarms.contains_key("source-bad:c"), "{alarms:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_impossible_old_block_vote_is_blamed_whatever_the_explorers_tip() {
+    // 65d91d8: an explorer whose tip we never learned counted as "another
+    // branch", so naming genesis at height 15 (impossible on every branch)
+    // only got a warning.
+    let blocks = slow_chain(20);
+    let (a, b) = (indexed_source("a", &blocks), indexed_source("b", &blocks));
+    let c = indexed_source("c", &blocks);
+    let node = retargeting_node(&[a.clone(), b.clone(), c.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    c.with(|st| {
+        st.at_height.insert(15, blocks[0].block_hash());
+        // A tip nobody has: we never learn where it is.
+        st.tip_lie = Some(<bitcoin::BlockHash as bitcoin::hashes::Hash>::from_byte_array([7; 32]));
+    });
+    for s in [&a, &b, &c] {
+        s.with(|st| st.hash_at_delay = Some(std::time::Duration::from_secs(30)));
+    }
+    let (answer, ()) = tokio::join!(node.deep_hash_at(15), node.tick());
+    assert_eq!(answer, Ok(blocks[15].block_hash()));
+    let alarms = node.alarms();
+    assert!(alarms.contains_key("source-bad:c"), "{alarms:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_lookup_for_another_height_doesnt_hold_up_a_proven_answer() {
+    // 65d91d8: proven answers shared the one-at-a-time lock with voted
+    // lookups, so a 70 s vote for height 5 held up the checkpoint's parent
+    // past a wallet's 60 s timeout.
+    let blocks = slow_chain(20);
+    let (a, b) = (indexed_source("a", &blocks), indexed_source("b", &blocks));
+    let node = retargeting_node(&[a.clone(), b.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    for s in [&a, &b] {
+        s.with(|st| st.hash_at_delay = Some(std::time::Duration::from_secs(70)));
+    }
+    let started = tokio::time::Instant::now();
+    let slow = node.deep_hash_at(5);
+    let quick = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let r = node.deep_hash_at(19).await;
+        (r, started.elapsed())
+    };
+    let (_, (parent, took)) = tokio::join!(slow, quick);
+    assert_eq!(parent, Ok(blocks[19].block_hash()));
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+}
+
 #[test]
 fn the_median_time_rule_uses_the_headers_walked_below_the_checkpoint() {
     let blocks = slow_chain(30);

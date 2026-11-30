@@ -231,7 +231,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | an_unauthenticated_unknown_method_gets_401_and_is_not_listed | Over HTTP, no or wrong login gets 401 and the name isn't listed; a good login lists it |
 | every_supported_method_is_known_to_the_dispatcher | Every name in `SUPPORTED` is dispatched (never -32601) |
 
-## saved_state.rs: restarts (5)
+## saved_state.rs: restarts (8)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
 
 | Test | Checks |
@@ -241,6 +241,9 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_tampered_saved_chain_is_discarded_and_the_node_starts_fresh | One header's time changed (checksum fixed up): the checks at start catch it, the whole state is dropped with `saved-state-discarded`, and the node follows the chain anyway |
 | a_corrupted_or_cut_off_file_is_refused | A flipped byte, a cut-off file and junk are refused at load with the warning; the node starts from its checkpoint |
 | saved_state_for_another_checkpoint_or_network_is_ignored | Saved from checkpoint 20 but now pinned at 22: ignored; saved for signet but running regtest: refused |
+| a_forged_saved_chain_whose_tip_cant_be_proven_is_dropped | Four headers with valid links and proof of work but no block anywhere, added to a saved chain: not kept; the explorers' chain is followed (b4a0aa0 kept the forged tip) |
+| without_a_pin_the_saved_checkpoint_is_proven_again | With no pinned checkpoint the saved one is proven like a fresh bootstrap: as saved it's used; a real block saved at the wrong height is dropped and the node bootstraps afresh (b4a0aa0 trusted it) |
+| a_saved_chain_days_old_gives_no_head_start | A saved tip more than two days old: pinned, the checkpoint and walk are kept and the chain is followed again; not pinned, a fresh bootstrap |
 
 ## src/main.rs: the program itself (3)
 | Test | Checks |
@@ -261,4 +264,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 198 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 201 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

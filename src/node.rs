@@ -28,6 +28,11 @@ use crate::source::{FeeMap, Source, SourceError};
 
 /// How deep below the agreed tip a bootstrap checkpoint is taken.
 pub const BOOTSTRAP_DEPTH: u32 = 6;
+/// A saved chain whose tip is older than this gives a restart no head start
+/// worth keeping: with no pinned checkpoint we bootstrap afresh, and with
+/// one we keep only the checkpoint and the walk below it (see
+/// [`Node::load_state`]).
+pub const SAVED_STALE_SECS: u64 = 2 * 24 * 60 * 60;
 /// How far back we follow a source's tip looking for our chain.
 pub const MAX_WALK: usize = 2016;
 /// How many headers below the checkpoint each round's walk back proves at
@@ -1125,12 +1130,6 @@ impl Node {
         }
     }
 
-    /// Check every source's network, then settle on a checkpoint. Safe to
-    /// call again until it succeeds.
-    ///
-    /// A build without the `signet-check` feature (the browser demo) has no
-    /// signet signature checker, so it refuses to start on signet at all
-    /// rather than follow headers it can't check: it never becomes ready.
     /// Take a saved state (see [`crate::state`]) for the next
     /// [`Node::start`] to resume from. A file that isn't a whole state for
     /// our network is refused here, with a `saved-state-discarded` warning;
@@ -1203,22 +1202,132 @@ impl Node {
         }))
     }
 
-    /// A number that changes whenever there's something new to save: the
-    /// tip, the walk, or the broadcasts and their follow-ups.
-    pub fn state_fingerprint(&self) -> u64 {
+    /// Numbers that change whenever there's something new to save: the
+    /// first for the chain (tip and walk), the second for our broadcasts
+    /// (and their follow-ups). Take them before [`Node::save_state`]: a
+    /// change in between only means one more save.
+    pub fn state_fingerprints(&self) -> (u64, u64) {
         use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut c = std::collections::hash_map::DefaultHasher::new();
         {
-            let c = self.read_chain();
-            c.tip_hash().hash(&mut h);
-            c.walked_len().hash(&mut h);
+            let chain = self.read_chain();
+            chain.tip_hash().hash(&mut c);
+            chain.walked_len().hash(&mut c);
         }
+        let mut b = std::collections::hash_map::DefaultHasher::new();
         for (txid, p) in lock(&self.pending).iter() {
-            txid.hash(&mut h);
-            p.checks.hash(&mut h);
-            p.last_check.hash(&mut h);
+            txid.hash(&mut b);
+            p.hex.hash(&mut b);
+            p.checks.hash(&mut b);
+            p.last_check.hash(&mut b);
         }
-        h.finish()
+        (c.finish(), b.finish())
+    }
+
+    /// The saved state was written: a warning about an earlier file that
+    /// wasn't used no longer applies.
+    pub fn state_saved(&self) {
+        self.clear_alarm("saved-state-discarded");
+    }
+
+    /// Resume from a saved state, proving it as far as a fresh start would:
+    /// - with a pinned checkpoint, the saved one must be it; with none, the
+    ///   saved checkpoint is proven again exactly like a fresh bootstrap
+    ///   (two sources name it at its height, its proof of work, and on
+    ///   signet its block, signature and BIP34 height);
+    /// - a saved chain more than [`SAVED_STALE_SECS`] old isn't kept: with
+    ///   no pin that's a fresh bootstrap, with one only the checkpoint and
+    ///   the walk are kept;
+    /// - every header is checked again (see [`Node::restore_chain`]), and
+    ///   the best chain is kept only if its tip's block is proven against
+    ///   its header (and on signet signed): the signer never builds on a
+    ///   forged block, so a signed tip vouches for every header below it;
+    /// - the sources' tips are polled once before we say we're ready, so a
+    ///   saved branch they've left can't report "synced".
+    async fn restore(&self, s: crate::state::SavedState) -> Result<(), String> {
+        match self.settings.checkpoint {
+            Some((h, hash)) => {
+                if s.base_height != h || s.base.block_hash() != hash {
+                    return Err(format!(
+                        "saved from checkpoint {} at {}, but the checkpoint is now {hash} at {h}",
+                        s.base.block_hash(),
+                        s.base_height
+                    ));
+                }
+            }
+            None => self.reprove_saved_base(&s).await?,
+        }
+        let mut s = s;
+        let now = self.clock.now();
+        let tip_time = s.best.last().unwrap_or(&s.base).time;
+        if now.saturating_sub(u64::from(tip_time)) > SAVED_STALE_SECS {
+            if self.settings.checkpoint.is_none() {
+                self.restore_broadcasts(&s);
+                return Err(format!(
+                    "the saved tip is {} days old; bootstrapping afresh",
+                    now.saturating_sub(u64::from(tip_time)) / 86_400
+                ));
+            }
+            s.best.clear();
+        }
+        self.restore_broadcasts(&s);
+        let mut chain = self.restore_chain(&s)?;
+        if !s.best.is_empty() && !self.saved_tip_proven(chain.tip_hash()).await {
+            warn!(
+                "the saved tip's block couldn't be proven; keeping only the checkpoint and the walk"
+            );
+            s.best.clear();
+            chain = self.restore_chain(&s)?;
+        }
+        let (height, tip) = (chain.tip_height(), chain.tip_hash());
+        *self.chain.write().unwrap_or_else(|e| e.into_inner()) = chain;
+        let list = self.usable_list();
+        join_all(list.into_iter().map(|i| self.poll_tip(i))).await;
+        self.ready.store(true, Ordering::SeqCst);
+        self.clear_alarm("starting");
+        info!(height, hash = %tip, base = s.base_height, "resumed from the saved state");
+        Ok(())
+    }
+
+    /// With no pinned checkpoint, the saved one is proven again like a
+    /// fresh bootstrap's (see [`Node::bootstrap_checkpoint`]).
+    async fn reprove_saved_base(&self, s: &crate::state::SavedState) -> Result<(), String> {
+        let (height, hash) = (s.base_height, s.base.block_hash());
+        let list = self.usable_list();
+        let named: Vec<BlockHash> = join_all(
+            list.iter()
+                .map(|&i| self.call(i, move |src| async move { src.block_hash_at(height).await })),
+        )
+        .await
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect();
+        if named.len() < MIN_AGREEING || named.iter().any(|h| *h != hash) {
+            return Err(format!(
+                "the sources don't agree the saved checkpoint {hash} is at height {height}"
+            ));
+        }
+        let header = self.fetch_checkpoint_header(height, hash).await?;
+        if header != s.base {
+            return Err("the saved checkpoint header isn't the one the sources serve".into());
+        }
+        if self.settings.network == Network::Signet && height > 0 {
+            self.prove_bootstrap_block(height, hash).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether some source gives the block of the saved tip, proven against
+    /// its header (and on signet signed).
+    async fn saved_tip_proven(&self, hash: BlockHash) -> bool {
+        for i in self.rotated() {
+            match self.fetch_block_from(i, hash).await {
+                Fetched::Verified(_) => return true,
+                Fetched::Lied | Fetched::Unjudged(_) => return false,
+                Fetched::Missing => {}
+            }
+        }
+        false
     }
 
     /// The chain in a saved state, if it fits our settings and every header
@@ -1227,14 +1336,9 @@ impl Node {
     /// signatures can't be checked again without the blocks; only headers
     /// that passed them were ever saved, and the file is ours (0600).
     fn restore_chain(&self, s: &crate::state::SavedState) -> Result<HeaderChain, String> {
-        if let Some((h, hash)) = self.settings.checkpoint
-            && (s.base_height != h || s.base.block_hash() != hash)
-        {
-            return Err(format!(
-                "saved from checkpoint {} at {}, but the checkpoint is now {hash} at {h}",
-                s.base.block_hash(),
-                s.base_height
-            ));
+        let params = bitcoin::params::Params::new(self.settings.network);
+        if !derive_target(s.base.bits, &params).is_some_and(|t| s.base.validate_pow(t).is_ok()) {
+            return Err("the saved checkpoint fails its proof of work".into());
         }
         let mut chain = match &self.chain_params {
             Some(p) => HeaderChain::with_params(p.clone(), s.base_height, s.base),
@@ -1248,7 +1352,10 @@ impl Node {
             chain.check(&s.best, now).map_err(|e| e.to_string())?;
             chain.connect(&s.best, now).map_err(|e| e.to_string())?;
         }
-        if chain.tip_height() != s.base_height + s.best.len() as u32 {
+        let expected = u32::try_from(s.best.len())
+            .ok()
+            .and_then(|n| s.base_height.checked_add(n));
+        if Some(chain.tip_height()) != expected {
             return Err("the saved best chain doesn't connect end to end".into());
         }
         Ok(chain)
@@ -1272,6 +1379,12 @@ impl Node {
         }
     }
 
+    /// Check every source's network, then settle on a checkpoint. Safe to
+    /// call again until it succeeds.
+    ///
+    /// A build without the `signet-check` feature (the browser demo) has no
+    /// signet signature checker, so it refuses to start on signet at all
+    /// rather than follow headers it can't check: it never becomes ready.
     pub async fn start(&self) -> Result<(), String> {
         if self.settings.network == Network::Signet && !cfg!(feature = "signet-check") {
             let why = "this build can't check signet block signatures (no `signet-check` feature); refusing to run on signet";
@@ -1285,16 +1398,8 @@ impl Node {
 
         let saved = lock(&self.saved).take();
         if let Some(s) = saved {
-            self.restore_broadcasts(&s);
-            match self.restore_chain(&s) {
-                Ok(chain) => {
-                    let (height, tip) = (chain.tip_height(), chain.tip_hash());
-                    *self.chain.write().unwrap_or_else(|e| e.into_inner()) = chain;
-                    self.ready.store(true, Ordering::SeqCst);
-                    self.clear_alarm("starting");
-                    info!(height, hash = %tip, base = s.base_height, "resumed from the saved state");
-                    return Ok(());
-                }
+            match self.restore(s).await {
+                Ok(()) => return Ok(()),
                 Err(why) => self.discard_saved_state(&why),
             }
         }

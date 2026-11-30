@@ -314,7 +314,9 @@ fn write_cookie(dir: &std::path::Path, password: &str) -> Result<std::path::Path
 fn write_private(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(name);
-    let tmp = dir.join(format!("{name}.tmp"));
+    // Our own process id in the name, so two processes sharing a data dir
+    // by mistake can never rename each other's half-written file.
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
     // Created at 0600, never readable by others even for a moment (the data
     // dir may be a shared bind mount). A leftover .tmp from a crash, or
     // anything planted there, is removed and never written through.
@@ -339,11 +341,52 @@ fn write_private(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<std:
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
+    // Sync the folder too, so the rename itself survives a power cut.
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(path)
 }
 
 /// Where the node's saved state lives (see `trust_issues::state`).
 const STATE_FILE: &str = "state.bin";
+/// A saved state bigger than this isn't read at all: decades of headers
+/// fit in a few megabytes, and nothing should make us read gigabytes.
+const STATE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// How often the saver looks for something new to save.
+const SAVE_CHECK: Duration = Duration::from_secs(5);
+/// The chain alone is saved at most this often (it's rewritten whole, and
+/// SD cards wear); a new or changed broadcast is saved within seconds.
+const CHAIN_SAVE_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// Save the node's state if there's something new (see [`SAVE_CHECK`]).
+/// Returns the fingerprints now on disk.
+fn save_if_due(
+    node: &Node,
+    dir: &std::path::Path,
+    on_disk: Option<(u64, u64)>,
+    chain_saved_at: &mut Option<std::time::Instant>,
+    force: bool,
+) -> Option<(u64, u64)> {
+    let (chain, broadcasts) = node.state_fingerprints();
+    let broadcasts_changed = on_disk.is_none_or(|(_, b)| b != broadcasts);
+    let chain_due = on_disk.is_none_or(|(c, _)| c != chain)
+        && chain_saved_at.is_none_or(|t| t.elapsed() >= CHAIN_SAVE_EVERY);
+    if !(force || broadcasts_changed || chain_due) {
+        return on_disk;
+    }
+    let bytes = node.save_state()?;
+    match write_private(dir, STATE_FILE, &bytes) {
+        Ok(_) => {
+            node.state_saved();
+            *chain_saved_at = Some(std::time::Instant::now());
+            Some((chain, broadcasts))
+        }
+        Err(e) => {
+            warn!(error = %e, "couldn't save the state");
+            on_disk
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -408,10 +451,20 @@ async fn main() -> Result<()> {
     info!(cookie = %cookie_path.display(), "RPC cookie written");
 
     // Resume from the saved state if there is one; the node checks it.
-    match std::fs::read(cfg.data_dir.join(STATE_FILE)) {
-        Ok(bytes) => match node.load_state(&bytes) {
-            Ok(()) => info!("saved state found; checking it at start"),
-            Err(e) => warn!(error = %e, "saved state not used"),
+    let state_path = cfg.data_dir.join(STATE_FILE);
+    match std::fs::metadata(&state_path) {
+        Ok(m) if m.len() > STATE_MAX_BYTES => {
+            warn!(
+                bytes = m.len(),
+                "the saved state is far too big to be ours; not reading it"
+            );
+        }
+        Ok(_) => match std::fs::read(&state_path) {
+            Ok(bytes) => match node.load_state(&bytes) {
+                Ok(()) => info!("saved state found; checking it at start"),
+                Err(e) => warn!(error = %e, "saved state not used"),
+            },
+            Err(e) => warn!(error = %e, "couldn't read the saved state"),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!(error = %e, "couldn't read the saved state"),
@@ -419,23 +472,27 @@ async fn main() -> Result<()> {
 
     let poller = node.clone();
     let interval = Duration::from_secs(cfg.poll_interval_secs);
-    let state_dir = cfg.data_dir.clone();
     tokio::spawn(async move {
-        let mut saved = None;
         loop {
             poller.tick().await;
             systemd::status(&status_line(&poller));
-            // Save after any round that changed the chain or our broadcasts.
-            let now = poller.state_fingerprint();
-            if saved != Some(now)
-                && let Some(bytes) = poller.save_state()
-            {
-                match write_private(&state_dir, STATE_FILE, &bytes) {
-                    Ok(_) => saved = Some(now),
-                    Err(e) => warn!(error = %e, "couldn't save the state"),
-                }
-            }
             tokio::time::sleep(interval).await;
+        }
+    });
+
+    // One saver, apart from the polling round: a broadcast is on disk within
+    // seconds of being accepted, whatever the round is doing.
+    let saver = node.clone();
+    let state_dir = cfg.data_dir.clone();
+    let on_disk = Arc::new(std::sync::Mutex::new((None, None)));
+    let saver_state = on_disk.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SAVE_CHECK).await;
+            let mut st = saver_state.lock().unwrap_or_else(|e| e.into_inner());
+            let (fp, mut at) = *st;
+            let fp = save_if_due(&saver, &state_dir, fp, &mut at, false);
+            *st = (fp, at);
         }
     });
 
@@ -484,6 +541,12 @@ async fn main() -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    // A last save on the way out, so nothing accepted is lost.
+    {
+        let mut st = on_disk.lock().unwrap_or_else(|e| e.into_inner());
+        let (fp, mut at) = *st;
+        *st = (save_if_due(&node, &cfg.data_dir, fp, &mut at, true), at);
+    }
     let _ = std::fs::remove_file(&cookie_path);
     info!("stopped");
     Ok(())
@@ -510,10 +573,11 @@ mod tests {
     fn the_cookie_is_private_from_the_start_and_replaces_a_stale_tmp() {
         let dir = scratch("stale");
         // A leftover from a crash, readable by everyone.
-        std::fs::write(dir.join(".cookie.tmp"), "stale").unwrap();
+        let tmp = dir.join(format!(".cookie.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, "stale").unwrap();
         let path = write_cookie(&dir, "abc123").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "__cookie__:abc123");
-        assert!(!dir.join(".cookie.tmp").exists());
+        assert!(!tmp.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -536,7 +600,8 @@ mod tests {
         std::fs::write(&outside, "precious").unwrap();
         let data = dir.join("data");
         std::fs::create_dir_all(&data).unwrap();
-        std::os::unix::fs::symlink(&outside, data.join(".cookie.tmp")).unwrap();
+        let tmp = data.join(format!(".cookie.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&outside, &tmp).unwrap();
         let path = write_cookie(&data, "abc123").unwrap();
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "precious");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "__cookie__:abc123");
@@ -552,10 +617,11 @@ mod tests {
     #[test]
     fn the_state_file_is_private_and_replaced_in_one_step() {
         let dir = scratch("state");
-        std::fs::write(dir.join(format!("{STATE_FILE}.tmp")), "half-written").unwrap();
+        let tmp = dir.join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, "half-written").unwrap();
         let path = write_private(&dir, STATE_FILE, b"first").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"first");
-        assert!(!dir.join(format!("{STATE_FILE}.tmp")).exists());
+        assert!(!tmp.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -199,3 +199,119 @@ async fn saved_state_for_another_checkpoint_or_network_is_ignored() {
     let (m, _) = node_over(&[a.clone(), b.clone()], &blocks, 20);
     assert!(m.load_state(&state::encode(&s)).is_err());
 }
+
+/// A node over these fakes with no pinned checkpoint (it bootstraps), not started.
+fn bootstrapping_node(
+    sources: &[Arc<FakeSource>],
+    blocks: &[Block],
+) -> (Arc<Node>, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(
+        u64::from(blocks.last().unwrap().header.time) + 60,
+    ));
+    let dyns: Vec<Arc<dyn Source>> = sources
+        .iter()
+        .map(|s| s.clone() as Arc<dyn Source>)
+        .collect();
+    let node = Arc::new(
+        Node::new(settings(None), dyns, clock.clone()).with_chain_params(retargeting_regtest()),
+    );
+    (node, clock)
+}
+
+#[tokio::test]
+async fn a_forged_saved_chain_whose_tip_cant_be_proven_is_dropped() {
+    // Someone who can write the data folder adds headers with valid links
+    // and proof of work that no explorer has a block for (on signet they
+    // wouldn't be signed). b4a0aa0 made that the best chain at once.
+    let blocks = slow_chain(30);
+    let (a, b) = (source("a", &blocks), source("b", &blocks));
+    let saved = ran_once(&blocks, &a, &b).await;
+    let mut s = state::decode(&saved).unwrap();
+    let mut forged = blocks.clone();
+    for h in 31..=34 {
+        let prev = forged.last().unwrap().header;
+        let mut blk = mine(&prev, h, vec![], 9, REGTEST_BITS);
+        blk.header.time = prev.time + 800;
+        blk.header.nonce = 0;
+        while blk.header.validate_pow(blk.header.target()).is_err() {
+            blk.header.nonce += 1;
+        }
+        forged.push(blk);
+    }
+    s.best = forged[21..].iter().map(|b| b.header).collect();
+    let (n, _) = node_over(&[a.clone(), b.clone()], &forged, 20);
+    n.load_state(&state::encode(&s)).expect("decodes");
+    n.start().await.expect("start");
+    assert_eq!(
+        n.with_chain(|c| c.tip_hash()),
+        blocks[30].block_hash(),
+        "the forged tip isn't kept; the explorers' chain is followed"
+    );
+}
+
+#[tokio::test]
+async fn without_a_pin_the_saved_checkpoint_is_proven_again() {
+    // b4a0aa0 trusted a saved checkpoint as written when none is pinned,
+    // which a fresh bootstrap would never accept.
+    let blocks = slow_chain(30);
+    let (a, b) = (source("a", &blocks), source("b", &blocks));
+    let saved = {
+        let (n, _) = bootstrapping_node(&[a.clone(), b.clone()], &blocks);
+        n.start().await.expect("start");
+        n.tick().await;
+        n.save_state().unwrap()
+    };
+    // As saved: proven again, and used.
+    let (n, _) = bootstrapping_node(&[a.clone(), b.clone()], &blocks);
+    n.load_state(&saved).unwrap();
+    n.start().await.expect("start");
+    assert!(
+        !n.alarms().contains_key("saved-state-discarded"),
+        "{:?}",
+        n.alarms()
+    );
+    // A real block saved at the wrong height: the sources name another one
+    // there, so it's dropped and the node bootstraps afresh.
+    let mut s = state::decode(&saved).unwrap();
+    let at = s.base_height as usize;
+    s.base = blocks[at - 3].header;
+    s.walked.clear();
+    s.best.clear();
+    let (m, _) = bootstrapping_node(&[a.clone(), b.clone()], &blocks);
+    m.load_state(&state::encode(&s)).unwrap();
+    m.start().await.expect("starts fresh");
+    assert!(
+        m.alarms().contains_key("saved-state-discarded"),
+        "{:?}",
+        m.alarms()
+    );
+    assert_eq!(m.with_chain(|c| c.base_header()), blocks[at].header);
+}
+
+#[tokio::test]
+async fn a_saved_chain_days_old_gives_no_head_start() {
+    let blocks = slow_chain(30);
+    let (a, b) = (source("a", &blocks), source("b", &blocks));
+    let saved = ran_once(&blocks, &a, &b).await;
+    // Pinned: the checkpoint and the walk are kept, the old best chain isn't.
+    let (n, clock) = node_over(&[a.clone(), b.clone()], &blocks, 20);
+    clock.advance(trust_issues::node::SAVED_STALE_SECS + 1);
+    n.load_state(&saved).unwrap();
+    let before = header_calls(&[&a, &b]);
+    n.start().await.expect("start");
+    assert!(n.with_chain(|c| c.walked_len()) > 0, "the walk is kept");
+    assert!(
+        header_calls(&[&a, &b]) > before,
+        "the chain is followed again from the explorers"
+    );
+    // No pin: a fresh bootstrap.
+    let (m, clock) = bootstrapping_node(&[a.clone(), b.clone()], &blocks);
+    clock.advance(trust_issues::node::SAVED_STALE_SECS + 1);
+    m.load_state(&saved).unwrap();
+    m.start().await.expect("start");
+    assert!(
+        m.alarms().contains_key("saved-state-discarded"),
+        "{:?}",
+        m.alarms()
+    );
+}

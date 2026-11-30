@@ -533,7 +533,8 @@ impl Node {
         if let Some(h) = proven {
             return Ok(self.proven_answer(height, h).await);
         }
-        if let Some(h) = lock(&self.deep).hash_at(height) {
+        let cached = lock(&self.deep).hash_at(height);
+        if let Some(h) = cached.filter(|h| !self.impossible_below_checkpoint(height, h)) {
             return Ok(h);
         }
         // Wait our turn, but answer at once if the walk proves this height
@@ -564,7 +565,8 @@ impl Node {
         if let Some(h) = proven {
             return Ok(self.proven_answer(height, h).await);
         }
-        if let Some(h) = lock(&self.deep).hash_at(height) {
+        let cached = lock(&self.deep).hash_at(height);
+        if let Some(h) = cached.filter(|h| !self.impossible_below_checkpoint(height, h)) {
             return Ok(h);
         }
         let order = self.rotated();
@@ -657,6 +659,7 @@ impl Node {
                 while let Some((i, r)) = pending.next().await {
                     if let Ok(h) = r {
                         answers.push((i, h));
+                        self.drop_impossible_votes(height, &mut answers);
                     }
                     out.retain(|&j| j != i);
                     let now = self.clock.now();
@@ -746,6 +749,14 @@ impl Node {
             if let Some(h) = self.refuse_votes_against_proof(height, &answers) {
                 return Ok(self.proven_answer(height, h).await);
             }
+            if self.impossible_below_checkpoint(height, &hash) {
+                let mut answers = answers;
+                self.drop_impossible_votes(height, &mut answers);
+                return Err(RpcError::new(
+                    RPC_MISC_ERROR,
+                    "the walk back proved the agreed block sits at another height",
+                ));
+            }
             lock(&self.deep).insert(height, hash, header);
             return Ok(hash);
         }
@@ -829,16 +840,11 @@ impl Node {
             return height != 0;
         }
         let chain = self.read_chain();
-        if chain.contains(hash) {
-            return true;
+        if let Some(at) = chain.proven_height_of(hash) {
+            return at != height;
         }
-        if chain.walked_header(hash).is_some_and(|(h, _)| h != height) {
-            return true;
-        }
-        // The parent of the lowest header we hold is proven too.
-        chain
-            .walk_back_next()
-            .is_some_and(|(h, next)| next == *hash && h != height)
+        // Any other block we hold (a side branch above the checkpoint).
+        chain.contains(hash)
     }
 
     /// Mark bad and drop every answer that no branch could give.
@@ -1345,9 +1351,7 @@ impl Node {
         // to our chain (held back by a retarget, say).
         {
             let mut st = lock(&self.sources[i].state);
-            if st.traced_tip != Some(tip) {
-                st.follows_us = false;
-            }
+            st.follows_us = st.traced_tip == Some(tip);
         }
         // Held just below a retarget until the walk back proves its
         // period's first header: nothing past it can be followed yet, so
@@ -1360,9 +1364,11 @@ impl Node {
         if waiting {
             return;
         }
+        let mut from_tip = true;
         let mut headers = match self.headers_to_our_chain(i, tip).await {
             Ok(Some(h)) => h,
             Ok(None) => {
+                from_tip = false;
                 // More than one walk behind (we were held, or down, for a
                 // long time): follow the source's chain in steps instead,
                 // from the block a little less than one walk above our
@@ -1465,7 +1471,7 @@ impl Node {
                     let mut st = lock(&self.sources[i].state);
                     st.tip_height = h;
                     st.follows_us = true;
-                    st.traced_tip = Some(tip);
+                    st.traced_tip = from_tip.then_some(tip);
                 }
                 self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
             }
@@ -1642,7 +1648,10 @@ impl Node {
                 ms => Duration::from_millis(ms),
             };
             let mut st = lock(&self.sources[i].state);
-            st.walk_took = Some(took);
+            // A local cooldown sent nothing, so it measured nothing.
+            if !matches!(answer, Some(Err(SourceError::Cooling))) {
+                st.walk_took = Some(took);
+            }
             match answer {
                 // Out of time for this round; the next one goes on.
                 None => return None,

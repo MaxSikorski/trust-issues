@@ -1135,6 +1135,40 @@ async fn impossible_votes_at_an_unproven_height_are_blamed_and_never_win() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_answer_the_walk_later_disproves_is_never_served_again() {
+    // 966020f: two explorers named block 12 at height 4 before the walk got
+    // there; the answer was cached, and served again after the walk proved
+    // 12 sits at 12. The same for the proven parent once the walk is done.
+    let blocks = slow_chain(20);
+    let (d, e, f) = (
+        indexed_source("d", &blocks),
+        indexed_source("e", &blocks),
+        indexed_source("f", &blocks),
+    );
+    let node = retargeting_node(&[d.clone(), e.clone(), f.clone()], &blocks, 20);
+    node.start().await.expect("start");
+    for s in [&e, &f] {
+        s.with(|st| {
+            st.at_height.insert(4, blocks[12].block_hash());
+            st.at_height.insert(3, blocks[9].block_hash());
+        });
+    }
+    // Before the walk nobody can tell: the vote wins (fails closed later).
+    assert_eq!(node.deep_hash_at(4).await, Ok(blocks[12].block_hash()));
+    node.tick().await; // walks 19 down to 10; 10 names 9 as its parent
+    assert!(node.with_chain(|c| c.walk_back_done()));
+    assert_ne!(node.deep_hash_at(4).await, Ok(blocks[12].block_hash()));
+    // Block 9 is proven (the parent of the lowest walked header): two votes
+    // for it at height 3 don't win either.
+    assert_ne!(node.deep_hash_at(3).await, Ok(blocks[9].block_hash()));
+    let alarms = node.alarms();
+    assert!(
+        alarms.contains_key("source-bad:e") && alarms.contains_key("source-bad:f"),
+        "{alarms:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_queued_lookup_is_answered_as_soon_as_its_height_is_proven() {
     // a51f0db: a lookup queued behind a slow vote for another height kept
     // waiting even after the walk proved its own height.

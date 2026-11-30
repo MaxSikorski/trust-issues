@@ -367,6 +367,23 @@ impl HeaderChain {
         (height + 1 == lowest_height).then_some(lowest.prev_blockhash)
     }
 
+    /// The height at which `hash` is proven, if it is: on our chain, walked
+    /// below the checkpoint, or the parent the lowest header we hold names.
+    pub fn proven_height_of(&self, hash: &BlockHash) -> Option<u32> {
+        if let Some(h) = self.height_of(hash) {
+            return Some(h);
+        }
+        if let Some((h, _)) = self.walked_header(hash) {
+            return Some(h);
+        }
+        let lowest = self
+            .walked
+            .last()
+            .unwrap_or(&self.entries[&self.base_hash].header);
+        let lowest_height = self.base_height - self.walked.len() as u32;
+        (lowest.prev_blockhash == *hash && lowest_height > 0).then(|| lowest_height - 1)
+    }
+
     /// How many headers below the checkpoint the walk has proven.
     pub fn walked_len(&self) -> usize {
         self.walked.len()

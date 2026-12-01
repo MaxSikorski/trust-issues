@@ -622,6 +622,38 @@ async fn a_checkpoint_just_below_the_first_retarget_needs_no_vote_on_genesis() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_retarget_proceeds_while_the_deep_walk_is_still_in_progress() {
+    use std::sync::Arc;
+    use trust_issues::node::{ManualClock, Node};
+
+    let blocks = slow_chain(160);
+    let mut cfg = settings(Some((159, blocks[159].block_hash())));
+    cfg.electrum_headers_from = Some(0);
+    let node = Node::new(
+        cfg,
+        vec![indexed_source("a", &blocks), indexed_source("b", &blocks)],
+        Arc::new(ManualClock::new(now_after(&blocks))),
+    )
+    .with_chain_params(retargeting_regtest());
+
+    node.tick().await;
+    assert!(node.alarms().contains_key("retarget-held"));
+    let first = node.with_chain(|chain| {
+        assert_eq!(chain.tip_height(), 159);
+        assert!(chain.walk_back_done());
+        chain.walked_len()
+    });
+    node.tick().await;
+    node.with_chain(|chain| {
+        // The retarget is followed although the wallet-only walk goes on.
+        assert_eq!(chain.tip_hash(), blocks[160].block_hash());
+        assert!(chain.walked_len() > first);
+        assert!(!chain.deep_walk_done());
+    });
+    assert!(!node.alarms().contains_key("retarget-held"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn catching_up_more_than_2016_blocks_after_explorers_come_back() {
     let blocks = slow_chain(2100);
     let a = indexed_source("a", &blocks);
@@ -664,6 +696,45 @@ fn walk(chain: &mut HeaderChain, newest_first: &[bitcoin::block::Header]) {
 }
 
 #[test]
+fn a_deeper_floor_keeps_proven_headers_and_the_required_stop() {
+    let blocks = slow_chain(31);
+    let mut chain = HeaderChain::with_params(retargeting_regtest(), 31, blocks[31].header);
+    chain.set_walk_floor(u32::MAX);
+    assert_eq!(chain.walk_floor(), 16);
+    chain.set_walk_floor(5);
+    for h in (16..31).rev() {
+        assert!(!chain.walk_back_done());
+        assert_eq!(chain.walk_back_next(), chain.walk_back_next_deep());
+        chain.add_walked(blocks[h].header).unwrap();
+    }
+    assert!(chain.walk_back_done());
+    assert_eq!(chain.walk_back_next(), None);
+    assert_eq!(
+        chain.walk_back_next_deep(),
+        Some((15, blocks[15].block_hash()))
+    );
+    assert!(chain.add_walked(blocks[14].header).is_err());
+    for h in (5..16).rev() {
+        chain.add_walked(blocks[h].header).unwrap();
+    }
+    assert!(chain.deep_walk_done());
+    assert_eq!(chain.walk_back_next_deep(), None);
+    assert!(chain.add_walked(blocks[4].header).is_err());
+    chain.set_walk_floor(1);
+    chain.set_walk_floor(3);
+    assert_eq!(chain.walk_floor(), 3);
+    chain.set_walk_floor(30);
+    assert_eq!(chain.walk_floor(), 5);
+    assert!(chain.deep_walk_done());
+    assert_eq!(chain.walked_hash_at(5), Some(blocks[5].block_hash()));
+    assert_eq!(
+        chain.walked_header(&blocks[5].block_hash()),
+        Some((5, blocks[5].header))
+    );
+    assert_eq!(chain.walked_hash_at(4), None);
+}
+
+#[test]
 fn the_walk_back_is_bounded_by_what_the_rules_need() {
     let period: Vec<bitcoin::block::Header> =
         include_bytes!("fixtures/signet-328608-to-330623-headers.bin")
@@ -672,7 +743,7 @@ fn the_walk_back_is_bounded_by_what_the_rules_need() {
             .collect();
     let newest_first = |n: usize| period[..n].iter().rev().copied().collect::<Vec<_>>();
     // The last block of a period: 2015 headers back to its first, the
-    // most the walk ever keeps (80 bytes each).
+    // most the consensus rules require (80 bytes each).
     let mut last = HeaderChain::new(Network::Signet, 330_623, period[2015]);
     walk(&mut last, &newest_first(2015));
     assert!(last.walk_back_done());

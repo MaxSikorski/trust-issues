@@ -774,3 +774,74 @@ fn electrum_is_opt_in_and_uses_flag_env_file_precedence() {
         out(&o)
     );
 }
+
+#[test]
+fn electrum_header_floor_defaults_only_for_a_signet_listener() {
+    for (network, listen, expected) in [
+        ("signet", true, "318528"),
+        ("signet", false, "none"),
+        ("regtest", true, "none"),
+        ("regtest", false, "none"),
+    ] {
+        let mut cmd = bin();
+        base_env(&mut cmd)
+            .arg("check-config")
+            .env("TRUST_ISSUES_NETWORK", network)
+            .env(
+                "TRUST_ISSUES_SOURCES",
+                "a=http://127.0.0.1:3001,b=http://127.0.0.1:3002",
+            );
+        if listen {
+            cmd.env("TRUST_ISSUES_ELECTRUM_BIND", "127.0.0.1:50001");
+        }
+        let o = cmd.output().unwrap();
+        assert!(o.status.success(), "{}", out(&o));
+        assert!(
+            out(&o).contains(&format!("electrum_headers_from: {expected}")),
+            "{}",
+            out(&o)
+        );
+    }
+}
+
+#[test]
+fn electrum_header_floor_accepts_genesis_and_requires_a_block_height() {
+    let config = file("headers-from", "electrum_headers_from = 1234\n");
+    for (env, expected) in [
+        (None, Some("1234")),
+        (Some("0"), Some("0")),
+        (Some("4294967295"), Some("4294967295")),
+        (Some("invalid"), None),
+        (Some("-1"), None),
+        (Some("4294967296"), None),
+    ] {
+        let mut cmd = bin();
+        base_env(&mut cmd)
+            .args(["check-config", "--config"])
+            .arg(&config);
+        if let Some(value) = env {
+            cmd.env("TRUST_ISSUES_ELECTRUM_HEADERS_FROM", value);
+        }
+        let o = cmd.output().unwrap();
+        assert_eq!(o.status.success(), expected.is_some(), "{}", out(&o));
+        assert!(out(&o).contains("electrum_headers_from"), "{}", out(&o));
+        if let Some(expected) = expected {
+            assert!(
+                out(&o).contains(&format!("electrum_headers_from: {expected}")),
+                "{}",
+                out(&o)
+            );
+        }
+    }
+    let bad = file("bad-headers-from", "electrum_headers_from = 'invalid'\n");
+    let o = base_env(&mut bin())
+        .args(["check-config", "--config"])
+        .arg(&bad)
+        .output()
+        .unwrap();
+    assert!(
+        !o.status.success() && out(&o).contains("electrum_headers_from"),
+        "{}",
+        out(&o)
+    );
+}

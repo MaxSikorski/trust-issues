@@ -73,6 +73,12 @@ pub const WALK_BACK_ROUND_LIMIT: Duration = Duration::from_secs(20);
 /// gets a header through, and fees wait at most this long,
 /// only while every source is that slow.
 pub const WALK_BACK_ROUND_LIMIT_MAX: Duration = Duration::from_secs(120);
+/// How long one round may spend on the wallet-only part of the walk (below
+/// what consensus needs, down to `electrum_headers_from`). It runs only once
+/// we're synced and after the fee refresh, and this limit never grows, so it
+/// can't slow a start, a catch-up, "synced" or fees (see
+/// [`Node::walk_back_deep`]).
+pub const DEEP_WALK_ROUND_LIMIT: Duration = Duration::from_secs(30);
 /// How far below our tip to first look for a shared block. If it differs,
 /// look twice as deep each time until we find one or reach our checkpoint.
 pub const CATCH_UP_OVERLAP: u32 = 144;
@@ -247,6 +253,7 @@ impl RpcLoginFailures {
 pub struct Settings {
     pub network: Network,
     pub checkpoint: Option<(u32, BlockHash)>,
+    pub electrum_headers_from: Option<u32>,
     pub fee_ceiling_sat_vb: f64,
     pub requests_per_sec: f64,
     pub burst: f64,
@@ -2186,6 +2193,16 @@ impl Node {
             .ok()
             .and_then(|n| s.base_height.checked_add(n))
             .ok_or_else(|| "the saved chain runs past the largest height".to_string())?;
+        let saved_floor = u32::try_from(s.walked.len())
+            .ok()
+            .and_then(|n| s.base_height.checked_sub(n))
+            .ok_or("the saved walk runs below genesis")?;
+        chain.set_walk_floor(
+            self.settings
+                .electrum_headers_from
+                .unwrap_or(saved_floor)
+                .min(saved_floor),
+        );
         for w in &s.walked {
             chain.add_walked(*w)?;
         }
@@ -2230,7 +2247,10 @@ impl Node {
         }
     }
 
-    fn install_starting_chain(&self, chain: HeaderChain) {
+    fn install_starting_chain(&self, mut chain: HeaderChain) {
+        if let Some(floor) = self.settings.electrum_headers_from {
+            chain.set_walk_floor(floor);
+        }
         let mut current = self.chain.write().unwrap_or_else(|e| e.into_inner());
         *current = chain;
         self.tip_polled.store(false, Ordering::Relaxed);
@@ -2548,6 +2568,7 @@ impl Node {
         let now = self.clock.now();
         self.update_lag(now);
         self.refresh_fees_if_due(now).await;
+        self.walk_back_deep(WALK_BACK_PER_TICK).await;
         self.update_alarms(self.clock.now());
         self.mark_progress();
     }
@@ -2903,7 +2924,7 @@ impl Node {
     }
 
     /// Walk back from the checkpoint by up to `max` headers (see
-    /// [`HeaderChain::walk_back_next`]). Each header is fetched by its
+    /// [`HeaderChain::walk_back_next_deep`]). Each header is fetched by its
     /// hash, through [`Node::call`] and so the sources' budgets, from the
     /// first usable source (rotating) that has it, and proven by hashing
     /// it: one honest source is enough, and a source serving a header with
@@ -2919,15 +2940,13 @@ impl Node {
     /// doesn't have a header isn't blamed (explorers can be missing old
     /// headers), but isn't asked for walk headers again until a backoff
     /// runs out (5 s, doubling to 10 minutes), so it costs a few requests
-    /// an hour at most. It costs at most 2015 answered requests once per
-    /// start, spread over the sources. Until it reaches the period's first
+    /// an hour at most. The required part costs at most 2015 answered
+    /// requests. Wallet history can extend it. Until it reaches the period's first
     /// header, the first retarget above the checkpoint waits (see
     /// [`Node::poll_tip`]).
     ///
-    /// Only a network that retargets needs it, and of ours that's signet
-    /// alone, which a build without the `signet-check` feature refuses to
-    /// run on; so that build (the browser demo, on regtest) leaves it out
-    /// and stays small.
+    /// The browser demo runs on regtest without an Electrum server and
+    /// leaves the walk out to stay small.
     #[cfg(not(feature = "signet-check"))]
     async fn walk_back(&self, _max: usize) {}
 
@@ -2979,6 +2998,56 @@ impl Node {
             // and broadcasts don't keep waiting once the sources are quick.
             (limit / 2).max(WALK_BACK_ROUND_LIMIT)
         };
+    }
+
+    /// The wallet-only part of the walk: below the headers consensus needs,
+    /// down to `electrum_headers_from`, so wallets like Sparrow can check
+    /// their confirmed payments. Same proof (each header hashes to its
+    /// child's parent) and the same per-request budgets as
+    /// [`Node::walk_back`], but only once the required part is done and
+    /// we're synced, after the fee refresh, and for at most
+    /// [`DEEP_WALK_ROUND_LIMIT`] a round.
+    #[cfg(not(feature = "signet-check"))]
+    async fn walk_back_deep(&self, _max: usize) {}
+
+    #[cfg(feature = "signet-check")]
+    async fn walk_back_deep(&self, max: usize) {
+        let Some(floor) = self.settings.electrum_headers_from else {
+            return;
+        };
+        if !self.read_chain().walk_back_done() || !self.is_synced() {
+            return;
+        }
+        let Some(_one_walk) = self.walk_lock.try_lock() else {
+            return;
+        };
+        self.chain
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_walk_floor(floor);
+        let deadline = Instant::now() + DEEP_WALK_ROUND_LIMIT;
+        for _ in 0..max {
+            let Some((height, hash)) = self.read_chain().walk_back_next_deep() else {
+                break;
+            };
+            let header = if height == 0 {
+                bitcoin::constants::genesis_block(self.settings.network).header
+            } else {
+                let Some(h) = self.walk_header(height, hash, deadline).await else {
+                    break;
+                };
+                h
+            };
+            let added = self
+                .chain
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .add_walked(header);
+            if let Err(why) = added {
+                warn!(height, error = %why, "walk back for wallet headers stopped");
+                break;
+            }
+        }
     }
 
     /// The walk-back header at `height`, which must hash to `hash`, from
@@ -4601,9 +4670,15 @@ impl Node {
 
     pub fn status(&self) -> Value {
         let now = self.clock.now();
-        let (tip_height, tip_hash, base) = {
+        let (tip_height, tip_hash, base, proven_from, wanted_from) = {
             let c = self.read_chain();
-            (c.tip_height(), c.tip_hash(), c.base_height())
+            (
+                c.tip_height(),
+                c.tip_hash(),
+                c.base_height(),
+                c.headers_proven_from(),
+                self.settings.electrum_headers_from.map(|_| c.walk_floor()),
+            )
         };
         let sources: Vec<Value> = (0..self.sources.len())
             .map(|i| {
@@ -4633,6 +4708,8 @@ impl Node {
             "ready": self.is_ready(),
             "synced": self.is_synced(),
             "checkpoint_height": base,
+            "headers_proven_from": proven_from,
+            "headers_wanted_from": wanted_from,
             "tip": { "height": tip_height, "hash": tip_hash.to_string(), "age_secs": self.tip_age() },
             "healthy_sources": self.healthy_count(),
             "sources": sources,
@@ -4852,6 +4929,7 @@ mod tests {
         Settings {
             network,
             checkpoint: Some((0, bitcoin::constants::genesis_block(network).block_hash())),
+            electrum_headers_from: None,
             fee_ceiling_sat_vb: 1000.0,
             requests_per_sec: 2.0,
             burst: 10.0,

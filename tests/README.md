@@ -31,7 +31,7 @@ Run the wallet setup checks separately from Cargo.
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
 
-## chain_rules.rs: the header chain (93)
+## chain_rules.rs: the header chain (95)
 | Test | Checks |
 |---|---|
 | valid_chain_extends_from_checkpoint | A valid run of headers extends the chain; heights, confirmations, next block |
@@ -52,8 +52,10 @@ Run the wallet setup checks separately from Cargo.
 | bits_that_overflow_or_go_negative_are_refused_like_core | Core's `SetCompact` rules (negative, zero, overflow) on a table of `bits`; an overflowing 0x3f3fffff that wraps to the expected target is refused at a retarget (5f78d99 took it) |
 | the_real_retarget_at_330624_is_exact_from_a_checkpoint_inside_its_period | Real headers 330623 to 330624: waits for 328608, then walks back through the 2015 real headers below 330623, each proven by hash (only those kept; nothing below 328608 answered); then 0x1d14fced is a difficulty violation, 0x3d14fcee is refused and the real header is followed |
 | a_checkpoint_just_below_the_first_retarget_needs_no_vote_on_genesis | Regtest with a 16-block retarget: checkpoint at 15, one of two explorers down: the walk proves 14 to 1 from the other and takes genesis from what we know, and 16 to 20 are followed (d2097ae asked two explorers to vote on genesis and stopped at 15) |
+| a_retarget_proceeds_while_the_deep_walk_is_still_in_progress | The tip crosses the held retarget at 160 while the walk for wallets continues at 64 headers per round. |
 | catching_up_more_than_2016_blocks_after_explorers_come_back | Paused time, same rules: both explorers down for a round, then back 2085 blocks ahead: the walk finishes and the chain is followed in steps of 2016 to 2100, nobody blamed (d2097ae never got past 15) |
-| the_walk_back_is_bounded_by_what_the_rules_need | Real headers: from the last block of a period 2015 are walked (the most ever kept), from inside one back to its first, from a period's first only the 10 the median-time rule needs; regtest walks nothing |
+| the_walk_back_is_bounded_by_what_the_rules_need | Real headers: from the last block of a period 2015 are walked by default, from inside one back to its first, from a period's first only the 10 the median-time rule needs; regtest walks nothing |
+| a_deeper_floor_keeps_proven_headers_and_the_required_stop | Consensus is ready at 16. The walk reaches 5, rejects a wrong parent and retains all proven headers after the floor is raised. |
 | catching_up_more_than_one_walk_works_across_a_fork_below_our_tip | Our tip on a branch forked 0, 1 or 10 blocks below it, explorers back 2017 blocks ahead on the other: the catch-up step starts 144 short of a full walk, so it connects and the tip reaches theirs, nobody blamed (c8b7481 stalled for good at a fork one block deep) |
 | catching_up_across_a_fork_deeper_than_the_first_probe | Forks 145, 300 and 1000 blocks deep reach the honest tip within three rounds, including a tip below the old step height |
 | a_shallow_fork_costs_one_extra_height_lookup | A fork 10 blocks deep costs 6 tip headers, 1882 step headers, two block hash lookups and one tip height request |
@@ -203,12 +205,14 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | config_debug_omits_credentials | Both Debug formats omit the configured username and password. |
 | rpc_user_cannot_contain_a_colon | Loading a username with a colon reports the field and delimiter without echoing the login. A colon in the password is accepted. |
 
-## config_env.rs: settings from flags and environment variables (21)
+## config_env.rs: settings from flags and environment variables (23)
 | Test | Checks |
 |---|---|
 | environment_variables_alone_are_enough | No file needed: network, Tor, bind and data dir from the environment, default onion sources |
 | flags_beat_environment_variables_which_beat_the_file | Precedence: flag, then environment variable, then file |
 | electrum_is_opt_in_and_uses_flag_env_file_precedence | The real binary shows Electrum off by default, accepts file, environment and flag overrides in order, and rejects an invalid address |
+| electrum_header_floor_defaults_only_for_a_signet_listener | Checks the default with the listener on and off for signet and regtest. |
+| electrum_header_floor_accepts_genesis_and_requires_a_block_height | The environment overrides the TOML height. Genesis is accepted, malformed and out-of-range heights are refused. |
 | neither_a_flag_nor_an_environment_variable_can_pick_mainnet | Mainnet and testnets are refused from both routes |
 | sources_from_the_environment_follow_the_same_rules | Clearnet, a single source and malformed entries (each next to two good ones) are refused; onion plus a home machine is routed correctly |
 | the_network_must_be_set_somewhere | No network anywhere is an error ("network must be set") |
@@ -354,7 +358,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | basic_auth_matches_only_complete_credential_pairs | Either complete login works, including a colon in the password. Mixed pairs, partial matches and incomplete fixed-login settings fail. |
 | repeated_login_failures_warn_privately_until_a_quiet_minute | Only failed RPC POSTs with Basic credentials count. A paused monotonic clock controls the rolling window, quiet expiry and log throttle across wall-clock jumps. Status and logs exclude credentials and request bodies. |
 
-## saved_state.rs: restarts (19)
+## saved_state.rs: restarts (20)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
 
 | Test | Checks |
@@ -363,6 +367,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_fresh_node_follows_the_tip_on_its_first_tick | The first round advances from checkpoint 20 to the explorers' tip at 30 and reports synced |
 | a_stalled_genesis_lookup_is_retried_on_the_next_tick | A third explorer stalls on genesis. Two healthy explorers confirm the saved tip in the first round, and the third gets its second genesis request in the next round. |
 | a_restarted_node_resumes_from_its_saved_state | Saved after following to 30 and walking back; a new node loading it starts at tip 30 with the same walked headers, fetching no headers at all |
+| a_restart_keeps_headers_proven_below_the_new_floor | Raising or removing the configured floor preserves saved headers without fetching them again. |
 | a_version_one_file_resumes_its_pending_send | A hand-encoded version 1 file resumes its transaction at the first deadline. Saving before that check reproduces the fixture byte for byte. |
 | a_saved_watch_returns_as_pending_and_is_proven_again | A watch saves as a v1 pending entry. On restart, a fresh check recovers the mined transaction from the verified block even if the saved witness changed. No resend occurs. |
 | restoring_a_queue_staggers_the_first_checks | An overdue queue of 40 transactions starts in batches after restart, with every entry checked within a minute. |
@@ -413,7 +418,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (114)
+## electrum.rs: the Electrum TCP protocol (115)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -423,6 +428,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | header_subscriber_receives_the_new_proven_tip_on_an_idle_socket | The initial tip and the notification both match generated headers, and a partially received ping survives the tip change |
 | single_headers_cross_check_old_heights_and_refuse_checkpoint_proofs | Local and cross-checked old headers, a missing vote, an old range, and both checkpoint proof refusals |
 | header_ranges_stop_at_the_tip_and_at_2016 | Compares all returned bytes in a 2016-header range, the last two headers, and an empty range above the tip |
+| wallets_read_walked_headers_across_the_checkpoint_without_source_requests | A partially completed walk serves the exact bytes for old and crossing ranges locally, and reports how many headers an earlier range still needs. The next round makes genesis available. |
 | fees_use_btc_per_kb_and_signal_missing_estimates | No quotes give -1, and 10 sat/vB gives 0.0001 BTC/kB |
 | raw_transactions_and_bluewallet_verbose_fallback | Verified bytes, BlueWallet's exact verbose refusal and an unknown transaction |
 | merkle_branches_verify_in_display_order_and_bad_sources_are_excluded | Verifies the returned sibling and position against the header, refuses a wrong height, and quarantines the source of a bad branch |
@@ -563,4 +569,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-**Total: 475 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 482 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

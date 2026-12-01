@@ -11,6 +11,13 @@ data_dir = ".data/signet"
 # Optional Electrum TCP listener. For a trusted home LAN, use the node's private LAN IP.
 # electrum_bind = "127.0.0.1:50001"
 
+# With the signet listener enabled, Trust Issues checks older headers back to
+# Sparrow's starting height in the background. Allow about half a day the first time.
+# Sparrow can show payments but can't confirm them until the headers are ready.
+# Progress is saved. For Electrum desktop, set this to 0 to check back to genesis.
+# That takes longer, at one header request per older block, once.
+# electrum_headers_from = 318528
+
 # Optional: also accept a fixed user/password besides the cookie file.
 # rpc_user = "lnd"
 # rpc_password = "change-me"

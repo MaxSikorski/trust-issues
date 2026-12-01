@@ -234,6 +234,78 @@ async fn single_headers_cross_check_old_heights_and_refuse_checkpoint_proofs() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn wallets_read_walked_headers_across_the_checkpoint_without_source_requests() {
+    let blocks = build_chain(72, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let mut cfg = settings(Some((70, blocks[70].block_hash())));
+    cfg.electrum_headers_from = Some(0);
+    let node = Arc::new(Node::new(
+        cfg,
+        vec![a.clone(), b.clone()],
+        Arc::new(ManualClock::new(blocks[72].header.time.into())),
+    ));
+    node.tick().await;
+    let rpc = "blockchain.block.headers";
+    let mut client = Client::connect(node.clone());
+    let calls = || a.with(|s| s.calls) + b.with(|s| s.calls);
+    let before = calls();
+    assert_eq!(node.status()["headers_proven_from"], 6);
+    assert_eq!(node.status()["headers_wanted_from"], 0);
+    assert_eq!(
+        client.call(rpc, json!([3, 8])).await["error"],
+        json!({
+            "code": 1, "message": "headers below height 6 are still being checked (3 to go); try again later"
+        })
+    );
+    for (start, count, expected) in [(6, 3, 3), (68, 10, 5), (0, 0, 0)] {
+        let hex: String = blocks[start..start + expected]
+            .iter()
+            .map(|b| header_hex(&b.header))
+            .collect();
+        assert_eq!(
+            client.call(rpc, json!([start, count])).await["result"],
+            json!({"count": expected, "hex": hex, "max": 2016})
+        );
+    }
+    assert_eq!(
+        client.call("blockchain.block.header", json!([6])).await["result"],
+        header_hex(&blocks[6].header)
+    );
+    assert_eq!(calls(), before);
+    node.tick().await;
+    assert_eq!(
+        client.call(rpc, json!([0, 1])).await["result"]["hex"],
+        header_hex(&blocks[0].header)
+    );
+}
+
+/// Review finding (2026-12-01): the wallet-only part of the walk waits until
+/// the node is synced, so it never slows a start, a catch-up or "synced".
+#[tokio::test(start_paused = true)]
+async fn the_deep_walk_waits_until_the_node_is_synced() {
+    let blocks = build_chain(2040, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let mut cfg = settings(Some((2030, blocks[2030].block_hash())));
+    cfg.electrum_headers_from = Some(0);
+    let tip_time = u64::from(blocks[2040].header.time);
+    let clock = Arc::new(ManualClock::new(tip_time + 4 * 60 * 60));
+    let node = Arc::new(Node::new(cfg, vec![a, b], clock.clone()));
+    node.tick().await;
+    assert_eq!(node.status()["synced"], false);
+    // These test chains never retarget, so consensus needs no walk: while
+    // the tip is stale nothing is walked for wallets either.
+    assert_eq!(node.status()["headers_proven_from"], 2030);
+    node.tick().await;
+    assert_eq!(node.status()["headers_proven_from"], 2030);
+    clock.set(tip_time + 60);
+    node.tick().await;
+    assert_eq!(node.status()["synced"], true);
+    assert_eq!(node.status()["headers_proven_from"], 2030 - 64);
+}
+
+#[tokio::test(start_paused = true)]
 async fn header_ranges_stop_at_the_tip_and_at_2016() {
     let blocks = build_chain(2017, 1);
     let sources = [

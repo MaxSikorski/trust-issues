@@ -439,6 +439,7 @@ fn signet_settings(checkpoint: (u32, BlockHash)) -> Settings {
     Settings {
         network: Network::Signet,
         checkpoint: Some(checkpoint),
+        electrum_headers_from: None,
         fee_ceiling_sat_vb: 1000.0,
         requests_per_sec: 2.0,
         burst: 1_000_000.0,

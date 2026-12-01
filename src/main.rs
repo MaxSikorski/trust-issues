@@ -59,6 +59,14 @@ struct Cli {
         hide_env_values = true
     )]
     electrum_bind: Option<String>,
+    /// Earliest header height to prove for Electrum wallets (0 for genesis)
+    #[arg(
+        long,
+        global = true,
+        env = "TRUST_ISSUES_ELECTRUM_HEADERS_FROM",
+        hide_env_values = true
+    )]
+    electrum_headers_from: Option<String>,
     /// Where the cookie file goes
     #[arg(
         long,
@@ -178,6 +186,7 @@ fn load(cli: &Cli, matches: &ArgMatches) -> Result<Config> {
         tor_socks: cli.tor_socks.clone(),
         rpc_bind: cli.rpc_bind.clone(),
         electrum_bind: cli.electrum_bind.clone(),
+        electrum_headers_from: cli.electrum_headers_from.clone(),
         data_dir: cli.data_dir.clone(),
         poll_interval_secs: cli.poll_interval_secs.clone(),
         checkpoint: cli.checkpoint.clone(),
@@ -195,6 +204,10 @@ fn print_config(cfg: &Config) {
     match cfg.electrum_bind {
         Some(addr) => println!("electrum_bind: {addr}"),
         None => println!("electrum_bind: off"),
+    }
+    match cfg.electrum_headers_from {
+        Some(height) => println!("electrum_headers_from: {height}"),
+        None => println!("electrum_headers_from: none"),
     }
     println!("data_dir: {}", cfg.data_dir.display());
     println!("poll_interval_secs: {}", cfg.poll_interval_secs);
@@ -658,6 +671,7 @@ async fn main() -> Result<()> {
         Settings {
             network: cfg.network,
             checkpoint: cfg.checkpoint,
+            electrum_headers_from: cfg.electrum_headers_from,
             fee_ceiling_sat_vb: cfg.fee_ceiling_sat_vb,
             requests_per_sec: cfg.requests_per_sec,
             burst: DEFAULT_BURST,

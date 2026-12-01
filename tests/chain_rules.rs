@@ -1977,6 +1977,189 @@ async fn getblockhash_then_getblock_serves_the_proven_parent() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn old_getblock_tries_a_second_source_while_the_first_is_silent() {
+    let blocks = slow_chain(20);
+    let sources = ["a", "b"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    let hash = node.deep_hash_at(5).await.unwrap();
+    sources[0].with(|s| s.raw_block_delay = Some(Duration::from_secs(60)));
+
+    let start = Instant::now();
+    let raw = node.get_block(hash).await.unwrap();
+    assert_eq!(*raw, bitcoin::consensus::serialize(&blocks[5]));
+    assert_eq!(start.elapsed(), Duration::from_secs(15));
+    assert_eq!(sources.map(|s| s.with(|st| st.raw_block_calls)), [1, 1]);
+    assert_eq!(node.in_flight_len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_getblock_gives_a_sending_source_time_to_finish() {
+    let blocks = slow_chain(20);
+    let sources = ["a", "b"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    sources[1].with(|s| {
+        s.raw_block_delay = Some(Duration::from_secs(10));
+        s.raw_block_body_delay = Some(Duration::from_secs(20));
+    });
+    let start = Instant::now();
+    let raw = node.get_block(blocks[19].block_hash()).await.unwrap();
+    assert_eq!(*raw, bitcoin::consensus::serialize(&blocks[19]));
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    assert_eq!(sources.map(|s| s.with(|st| st.raw_block_calls)), [0, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_getblock_skips_a_third_source_when_either_download_is_sending() {
+    let blocks = slow_chain(20);
+    // B either stays silent or delivers a bad copy at 22 s, while A streams.
+    for backup_delay in [600, 7] {
+        let [a, b, c] = ["a", "b", "c"].map(|name| indexed_source(name, &blocks));
+        let node = retargeting_node(&[c.clone(), a.clone(), b.clone()], &blocks, 20);
+        node.start().await.unwrap();
+        a.with(|s| {
+            s.raw_block_delay = Some(Duration::from_secs(20));
+            s.raw_block_body_delay = Some(Duration::from_secs(15));
+        });
+        b.with(|s| {
+            s.raw_block_delay = Some(Duration::from_secs(backup_delay));
+            s.tamper_blocks = true;
+        });
+        let start = Instant::now();
+        let raw = node.get_block(blocks[19].block_hash()).await.unwrap();
+        assert_eq!(*raw, bitcoin::consensus::serialize(&blocks[19]));
+        assert_eq!(
+            [a, b, c].map(|s| s.with(|st| st.raw_block_calls)),
+            [1, 1, 0]
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(35));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_getblock_tries_a_second_source_when_the_body_stalls() {
+    let blocks = slow_chain(20);
+    let sources = ["a", "b"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    sources[1].with(|s| {
+        s.raw_block_delay = Some(Duration::from_secs(1));
+        s.raw_block_body_delay = Some(Duration::from_secs(600));
+    });
+    let start = Instant::now();
+    let raw = node.get_block(blocks[19].block_hash()).await.unwrap();
+    assert_eq!(*raw, bitcoin::consensus::serialize(&blocks[19]));
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    assert_eq!(sources.map(|s| s.with(|st| st.raw_block_calls)), [1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_getblock_waiters_share_progress_and_return_together() {
+    let blocks = slow_chain(20);
+    let [a, b, c] = ["a", "b", "c"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&[c.clone(), a.clone(), b.clone()], &blocks, 20);
+    node.start().await.unwrap();
+    a.with(|s| s.raw_block_delay = Some(Duration::from_secs(600)));
+    b.with(|s| s.raw_block_body_delay = Some(Duration::from_secs(17)));
+    let hash = blocks[19].block_hash();
+    let start = Instant::now();
+    let lookup = || async { (node.get_block(hash).await.unwrap(), start.elapsed()) };
+    let mut first = std::pin::pin!(lookup());
+    assert!(futures::poll!(&mut first).is_pending());
+    // Only the second RPC is polled while the fallback becomes due. It
+    // verifies B's copy and wakes the first RPC, still waiting on A.
+    let mut second = std::pin::pin!(lookup());
+    assert!(futures::poll!(&mut second).is_pending());
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(b.with(|s| s.raw_block_calls), 1);
+    let ((one, first_elapsed), (two, second_elapsed)) = tokio::join!(first, second);
+    assert_eq!(*one, bitcoin::consensus::serialize(&blocks[19]));
+    assert_eq!(one, two);
+    assert_eq!(first_elapsed, Duration::from_secs(32));
+    assert_eq!(first_elapsed, second_elapsed);
+    assert_eq!(
+        [a, b, c].map(|s| s.with(|st| st.raw_block_calls)),
+        [1, 1, 0]
+    );
+    assert_eq!(node.in_flight_len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_getblock_times_out_without_caching_or_blaming_a_source() {
+    let blocks = slow_chain(20);
+    let sources = ["a", "b", "c"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    let hash = blocks[19].block_hash(); // Proven parent, header still missing.
+    for source in &sources {
+        source.with(|s| s.raw_block_delay = Some(Duration::from_secs(600)));
+    }
+    let start = Instant::now();
+    assert_old_block_timeout(node.get_block(hash).await, start);
+    assert_eq!(node.in_flight_len(), 0);
+    assert!(node.deep_header(&hash).is_none());
+    for source in &sources {
+        assert_eq!(source.with(|s| s.raw_block_calls), 1);
+        source.with(|s| s.raw_block_delay = None);
+    }
+    for source in node.status()["sources"].as_array().unwrap() {
+        assert_eq!(source["bad"], false);
+        assert_eq!(source["cooling"], false);
+    }
+    assert_eq!(
+        *node.get_block(hash).await.unwrap(),
+        bitcoin::consensus::serialize(&blocks[19])
+    );
+    // B and C had at least 20 seconds in flight. A had only 15 and gets
+    // the retry ahead of C, whose turn would normally come next.
+    assert_eq!(sources.map(|s| s.with(|st| st.raw_block_calls)), [2, 1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_getblock_rejects_a_bad_fast_copy_while_the_honest_copy_arrives() {
+    let blocks = slow_chain(20);
+    let sources = ["a", "b"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    sources[1].with(|s| s.raw_block_delay = Some(Duration::from_secs(35)));
+    sources[0].with(|s| s.tamper_blocks = true);
+    let hash = blocks[19].block_hash();
+    let start = Instant::now();
+    let raw = node.get_block(hash).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(35));
+    assert!(node.alarms().contains_key("source-bad:a"));
+    assert_eq!(*raw, bitcoin::consensus::serialize(&blocks[19]));
+    assert_eq!(node.get_block(hash).await.unwrap(), raw);
+    assert_eq!(sources.map(|s| s.with(|st| st.raw_block_calls)), [1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_getblock_includes_waiting_for_a_download_slot_in_its_deadline() {
+    let blocks = slow_chain(20);
+    let source = indexed_source("a", &blocks);
+    let node = retargeting_node(std::slice::from_ref(&source), &blocks, 20);
+    node.start().await.unwrap();
+    source.with(|s| s.raw_block_delay = Some(Duration::from_secs(90)));
+    // Two callers fetching the checkpoint occupy both of this source's turns.
+    let hash = blocks[20].block_hash();
+    let holders = futures::future::join(node.get_block(hash), node.get_block(hash));
+    tokio::pin!(holders);
+    assert!(futures::poll!(&mut holders).is_pending());
+    tokio::time::sleep(trust_issues::node::IN_FLIGHT_WAIT).await;
+    assert!(futures::poll!(&mut holders).is_pending());
+    assert_eq!(source.with(|s| s.raw_block_calls), 2);
+    let start = Instant::now();
+    let result = tokio::select! {
+        result = node.get_block(blocks[19].block_hash()) => result,
+        _ = holders => panic!("the old block waited for a 90-second download"),
+    };
+    assert_old_block_timeout(result, start);
+    assert_eq!(source.with(|s| s.raw_block_calls), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_hung_old_block_vote_stops_at_the_deadline() {
     let blocks = slow_chain(20);
     let a = indexed_source("a", &blocks);
@@ -1989,7 +2172,7 @@ async fn a_hung_old_block_vote_stops_at_the_deadline() {
     assert_old_block_timeout(node.deep_hash_at(5).await, start);
 }
 
-fn assert_old_block_timeout(result: Result<bitcoin::BlockHash, RpcError>, start: Instant) {
+fn assert_old_block_timeout(result: Result<impl std::fmt::Debug, RpcError>, start: Instant) {
     assert_eq!(OLD_BLOCK_DEADLINE, Duration::from_secs(45));
     assert_eq!(start.elapsed(), OLD_BLOCK_DEADLINE);
     let error = result.unwrap_err();

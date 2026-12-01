@@ -2,6 +2,7 @@
 //! tests use scripted fakes that lie in specific ways.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 
 use async_trait::async_trait;
 use bitcoin::block::Header;
@@ -75,6 +76,16 @@ pub trait Source: Send + Sync {
     async fn block_hash_at(&self, height: u32) -> Result<BlockHash, SourceError>;
     async fn header(&self, hash: BlockHash) -> Result<Header, SourceError>;
     async fn raw_block(&self, hash: BlockHash) -> Result<Vec<u8>, SourceError>;
+    /// Set `started` on the first body bytes so an old-block lookup can
+    /// give an active download time to finish. Buffered sources can just
+    /// return their complete answer.
+    async fn raw_block_with_progress(
+        &self,
+        hash: BlockHash,
+        _started: &AtomicBool,
+    ) -> Result<Vec<u8>, SourceError> {
+        self.raw_block(hash).await
+    }
     async fn raw_tx(&self, txid: Txid) -> Result<Vec<u8>, SourceError>;
     async fn tx_status(&self, txid: Txid) -> Result<TxStatus, SourceError>;
     async fn merkle_proof(&self, txid: Txid) -> Result<MerkleProof, SourceError>;

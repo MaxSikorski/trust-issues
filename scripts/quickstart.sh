@@ -202,7 +202,14 @@ docker_disk_dir() {
             for d in "$HOME/Library/Containers/com.docker.docker" "$HOME/.docker/desktop"; do
                 if [[ -d $d ]]; then dir=$d; break; fi
             done ;;
-        *) if [[ -n $root && -d $root ]]; then dir=$root; fi ;;
+        *)
+            if [[ -n $root && -d $root ]]; then
+                dir=$root
+            elif [[ $(uname -s) == Darwin ]]; then
+                # Colima, Rancher Desktop and similar: the folder is inside a VM
+                # whose disk lives on the Mac's home disk.
+                dir=$HOME
+            fi ;;
     esac
     printf '%s|%s\n' "$os" "$dir"
 }
@@ -582,6 +589,15 @@ self_test() (
             [[ ! -s $fixture/out ]] || die "FAIL warning with room to spare for ${c%%|*}"
         fi
     done
+    # Colima, Rancher Desktop and similar on a Mac: Docker's folder is inside a
+    # virtual machine, so measure the Mac's home disk instead of warning.
+    uname() { echo Darwin; }
+    fake_info="Ubuntu 24.04 LTS (colima)|/nonexistent/docker" fake_free=99999999
+    : > "$fixture/df-paths"
+    check_resources 2> "$fixture/out"
+    [[ $(sed -n 2p "$fixture/df-paths") == "$HOME" ]] || die 'FAIL macOS VM backend measured the wrong disk'
+    [[ ! -s $fixture/out ]] || die 'FAIL warning for a macOS VM backend with room to spare'
+    unset -f uname
     fake_info='OrbStack|/var/lib/docker' fake_free=1024
     check_resources 2> "$fixture/out"
     grep -q 'on the wallet disk' "$fixture/out" || die 'FAIL low wallet disk not reported'

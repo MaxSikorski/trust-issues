@@ -2,95 +2,151 @@
 set +x
 set +a
 set -euo pipefail
-unset token
+unset token host
 export LC_ALL=C
 shopt -u nocasematch
 
+wallet_dir=/root/.lnd/data/chain/bitcoin/signet
+usage='Usage: scripts/zeus-qr.sh bake {view|pay} [NAME.macaroon]
+       scripts/zeus-qr.sh --macaroon NAME.macaroon
+       scripts/zeus-qr.sh --self-test'
 die() { printf '%s\n' "$1" >&2; exit 1; }
-valid_onion() { [[ $1 =~ ^[a-z2-7]{56}\.onion$ ]]; }
+read_container() { docker compose --profile lnd exec -T "$@"; }
+private_terminal() { [[ -t 0 && -t 1 ]]; }
+render_qr() { uvx --from 'qrcode==8.2' qr --ascii; }
 base64url() { base64 | tr '/+' '_-' | tr -d '=\r\n'; }
-valid_token() {
-    [[ -n $token && $token != *[!A-Za-z0-9_-]* ]] && (( ${#token} % 4 != 1 ))
+
+valid_onion() {
+    # SHA3-256 is in the standard library of every Python supported by qrcode 8.2.
+    [[ $1 =~ ^[a-z2-7]{56}\.onion$ ]] || return 1
+    builtin printf '%s' "${1%.onion}" | uv run --no-project python -I -c '
+import base64, hashlib, sys
+raw = base64.b32decode(sys.stdin.buffer.read().upper())
+checksum = hashlib.sha3_256(b".onion checksum" + raw[:32] + b"\x03").digest()[:2]
+sys.exit(raw[32:] != checksum + b"\x03")
+'
 }
 
-read_container() { docker compose --profile lnd exec -T "$@"; }
-render_qr() { uvx --from 'qrcode==8.2' qr --ascii; }
+# The network flag selects lncli credentials. Check the responding chain too.
+unlocked_signet() {
+    read_container lnd lncli --network=signet getinfo | uv run --no-project python -I -c '
+import json, sys
+chains = json.load(sys.stdin)["chains"]
+sys.exit([(c["chain"], c["network"]) for c in chains] != [("bitcoin", "signet")])
+' 2>/dev/null
+}
 
-pair() {
-    local name=$1 host token
-    [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*\.macaroon$ ]] ||
-        die 'Choose a .macaroon filename in the signet wallet directory.'
-    if [[ $name == admin.macaroon ]]; then
-        printf '%s\n' 'Warning: admin.macaroon grants full control of the unlocked signet wallet.' >&2
+bake_macaroon() {
+    local mode=$1 name=$2 method
+    local -a permissions=()
+    for method in GetInfo WalletBalance ChannelBalance GetTransactions ListChannels \
+        PendingChannels ClosedChannels GetChanInfo GetNodeInfo ListPeers FeeReport \
+        ListInvoices ListPayments DecodePayReq LookupInvoice; do
+        permissions+=("uri:/lnrpc.Lightning/$method")
+    done
+    permissions+=(uri:/walletrpc.WalletKit/ListUnspent uri:/routerrpc.Router/TrackPaymentV2)
+    if [[ $mode == pay ]]; then
+        permissions+=(uri:/lnrpc.Lightning/AddInvoice uri:/routerrpc.Router/SendPaymentV2
+                      uri:/lnrpc.Lightning/NewAddress)
     fi
 
-    host=$(read_container tor cat /var/lib/tor/zeus-lnd/hostname) ||
-        die 'Could not read the Zeus onion hostname. Check the Tor overlay.'
-    valid_onion "$host" || die 'Invalid v3 onion hostname.'
+    # Keep allocation and publication together. The pinned LND image includes bash and jq.
+    read_container -w "$wallet_dir" lnd bash -se -o pipefail -- "$name" "${permissions[@]}" <<'BAKE'
+name=$1
+shift
+umask 077
+# Alpine BusyBox flock locks the open directory until this shell exits.
+exec 9< .
+flock -n 9 || { echo 'Cannot acquire the Zeus bake lock.' >&2; exit 1; }
+[[ ! -e $name && ! -L $name ]] || { echo 'Choose a fresh filename.' >&2; exit 1; }
 
-    # Read a regular file within the wallet directory. An alias for the admin
-    # file (including on a case-insensitive bind mount) must not bypass the warning.
-    # shellcheck disable=SC2016 # The container shell expands its own $1.
-    token=$(read_container lnd sh -ec '
-        cd /root/.lnd/data/chain/bitcoin/signet
-        [ -f "$1" ] && [ ! -L "$1" ] || exit 1
-        if [ "$1" != admin.macaroon ] && [ "$1" -ef admin.macaroon ]; then exit 1; fi
-        exec cat "$1"
-    ' sh "$name" | base64url) || die 'Could not read the selected signet macaroon.'
-    valid_token || die 'Empty or invalid signet credential.'
-
-    # Bash builtin and a pipe: the credential never enters a process argument.
-    builtin printf 'lndconnect://%s:8080?macaroon=%s' "$host" "$token" | render_qr
+# Protobuf JSON encodes uint64 IDs as strings. With N entries at least one
+# ID in 1..N+1 is free. Keep existing IDs as strings to avoid rounding.
+id=$(lncli --network=signet listmacaroonids | jq -er '
+    .root_key_ids | select(type == "array" and all(.[]; type == "string" and test("^(0|[1-9][0-9]*)$")))
+    | INDEX(.[]; .) as $used
+    | first(range(1; length + 2) | select($used[tostring] == null))
+')
+[[ $id =~ ^[1-9][0-9]*$ ]] || exit 1
+staged=$(mktemp .zeus-bake.XXXXXX)
+trap 'rm -f "$staged"' EXIT
+lncli --network=signet bakemacaroon --root_key_id="$id" --save_to="$staged" "$@" >/dev/null
+[[ -s $staged ]] || exit 1
+chmod 600 "$staged"
+# Hard-link the finished file without overwriting an existing credential.
+ln "$staged" "$name"
+[[ $name -ef $staged ]] || exit 1
+printf '%s\n' "$id"
+BAKE
 }
 
-self_test() {
-    local host_fixture token reason
-    host_fixture=$(printf '%056d' 0 | tr 0 a).onion
-    valid_onion "$host_fixture"
-    for bad in example.com "A${host_fixture:1}" "${host_fixture:1}" "0${host_fixture:1}"; do
-        if valid_onion "$bad"; then die 'FAIL onion validation'; fi
-    done
-    token=$(printf '\373\377' | base64url)
-    [[ $token == -_8 ]] || die 'FAIL base64url conversion'
-    valid_token || die 'FAIL valid token rejected'
-    for token in '' a 'ab=' 'a/b' '+x' 'a b' $'ab\nc'; do
-        if valid_token; then die 'FAIL token validation'; fi
-    done
-
-    # Exercise the production pipe with synthetic bytes and an in-memory sink.
-    read_container() {
-        if [[ $1 == tor ]]; then printf '%s\n' "$host_fixture"; return; fi
-        [[ $1 == lnd && ${!#} == readonly.macaroon ]] || return 1
-        case $fixture in
-            success) printf '\373\377' ;;
-            empty) return 0 ;;
-            partial) printf '\373'; return 1 ;;
-        esac
-    }
-    render_qr() { [[ $(cat) == "lndconnect://$host_fixture:8080?macaroon=-_8" ]]; }
-    local fixture=success
-    pair readonly.macaroon
-    for fixture in empty partial; do
-        # A renderer reporting success must never mask a failed/empty read.
-        if (render_qr() { cat >/dev/null; }; pair readonly.macaroon) 2>/dev/null; then
-            die 'FAIL credential read handling'
-        fi
-    done
-    if reason=$(main 2>&1 >/dev/null); then die 'FAIL redirected stdout accepted'; fi
-    [[ $reason == 'Use a private terminal to display the pairing QR.' ]] ||
-        die 'FAIL redirected stdout refusal'
-    printf '%s\n' 'PASS QR encoding, input validation, failed reads and terminal refusal'
+read_macaroon() {
+    # Refuse symlinks and aliases (including on case-insensitive mounts) that
+    # could bypass a built-in credential warning. Suppress decoder output.
+    read_container -w "$wallet_dir" lnd sh -se -- "$1" <<'READ'
+name=$1
+[ -f "$name" ] && [ ! -L "$name" ] || exit 1
+for shared in admin.macaroon readonly.macaroon; do
+    if [ "$name" != "$shared" ] && [ "$name" -ef "$shared" ]; then exit 1; fi
+done
+lncli --network=signet printmacaroon --macaroon_file="$name" >/dev/null 2>&1
+exec cat "$name"
+READ
 }
+
+display_qr() (
+    printf '%s\n' 'Warning: scrollback can retain this credential. Clear terminal and multiplexer history after scanning.'
+    trap 'printf "\033[3J\033[H\033[2J"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    builtin printf 'lndconnect://%s:8080?macaroon=%s' "$host" "$token" | render_qr ||
+        die 'Could not render the pairing QR.'
+    printf '%s' 'Press Enter after scanning to clear the QR and scrollback. '
+    IFS= read -r || die 'Terminal input closed before Enter.'
+)
 
 main() {
-    local name=readonly.macaroon
-    if [[ $# == 1 && $1 == --self-test ]]; then self_test; return; fi
-    if [[ $# == 2 && $1 == --macaroon ]]; then
-        name=$2
-    elif (( $# )); then
-        die 'Usage: scripts/zeus-qr.sh [--macaroon NAME | --self-test]'
+    local mode=existing name host token id
+    case ${1-} in
+        --self-test)
+            [[ $# == 1 ]] || die "$usage"
+            # shellcheck source=scripts/zeus-qr-self-test.sh
+            source "$(dirname "${BASH_SOURCE[0]}")/zeus-qr-self-test.sh"
+            self_test
+            return ;;
+        --macaroon)
+            [[ $# == 2 ]] || die "$usage"
+            name=$2 ;;
+        bake)
+            [[ ( $# == 2 || $# == 3 ) && ( $2 == view || $2 == pay ) ]] || die "$usage"
+            mode=$2
+            name=${3-zeus-$mode.macaroon}
+            case $name in admin.macaroon|readonly.macaroon|invoice.macaroon)
+                die 'Choose a dedicated filename for the phone.' ;;
+            esac ;;
+        *) die "$usage" ;;
+    esac
+    [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*\.macaroon$ ]] ||
+        die 'Choose a .macaroon filename in the signet wallet directory.'
+    private_terminal || die 'Use a private terminal for both input and QR output.'
+    unlocked_signet || die 'Signet getinfo failed. Create and unlock the signet wallet before pairing.'
+    host=$(read_container tor cat /var/lib/tor/zeus-lnd/hostname) ||
+        die 'Could not read the Zeus onion hostname. Check the Tor overlay.'
+    valid_onion "$host" || die 'Invalid v3 onion hostname or checksum.'
+
+    if [[ $mode != existing ]]; then
+        id=$(bake_macaroon "$mode" "$name") || die 'Bake failed. No QR displayed.'
+        [[ $id =~ ^[1-9][0-9]*$ ]] || die 'Missing bake receipt. No QR displayed.'
+        printf 'Root key ID %s  %s\n' "$id" "$name"
     fi
-    [[ -t 1 ]] || die 'Use a private terminal to display the pairing QR.'
-    pair "$name"
+    case $name in
+        admin.macaroon) printf '%s\n' 'Warning: admin.macaroon grants full control of the unlocked signet wallet.' >&2 ;;
+        readonly.macaroon) printf '%s\n' 'Warning: readonly.macaroon shares root ID 0, exposes account xpubs via ListAccounts and cannot be revoked per phone.' >&2 ;;
+    esac
+    token=$(read_macaroon "$name" | base64url) || die 'Could not read or decode the selected signet macaroon.'
+    if [[ -z $token || $token == *[!A-Za-z0-9_-]* ]] || (( ${#token} % 4 == 1 )); then
+        die 'Empty or invalid signet credential.'
+    fi
+    display_qr
 }
 main "$@"

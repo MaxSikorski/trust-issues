@@ -7,7 +7,10 @@ mod common;
 
 use bitcoin::{CompactTarget, Network};
 use common::*;
+use std::time::Duration;
+use tokio::time::Instant;
 use trust_issues::chain::{ChainError, HeaderChain, MAX_FUTURE_SECS};
+use trust_issues::node::{OLD_BLOCK_DEADLINE, RPC_MISC_ERROR, RpcError};
 use trust_issues::source::SourceError;
 
 fn headers(blocks: &[bitcoin::Block], from: usize) -> Vec<bitcoin::block::Header> {
@@ -1580,6 +1583,611 @@ async fn an_explorer_without_the_old_headers_is_asked_for_them_less_and_less() {
     }
     assert_eq!(node.with_chain(|c| c.walked_len()), 0);
     assert!(!node.alarms().keys().any(|k| k.starts_with("source-bad:")));
+}
+
+fn node_with_budget(
+    sources: Vec<std::sync::Arc<dyn trust_issues::source::Source>>,
+    blocks: &[bitcoin::Block],
+    rate: f64,
+    burst: f64,
+) -> trust_issues::node::Node {
+    let tip = blocks.len() - 1;
+    let mut limits = settings(Some((tip as u32, blocks[tip].block_hash())));
+    limits.requests_per_sec = rate;
+    limits.burst = burst;
+    let clock = std::sync::Arc::new(trust_issues::node::ManualClock::new(now_after(blocks)));
+    trust_issues::node::Node::new(limits, sources, clock)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsent_lookup_leaves_the_next_token_for_the_tip() {
+    let blocks = slow_chain(20);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks);
+    let node = node_with_budget(vec![a.clone(), b.clone()], &blocks, 0.01, 2.0);
+    node.start().await.unwrap(); // Genesis and the checkpoint exhaust a's burst.
+    a.with(|s| s.calls = 0);
+    b.with(|s| {
+        s.calls = 0;
+        s.hash_at_delay = Some(Duration::from_secs(60));
+    });
+    let start = Instant::now();
+    let lookup = node.deep_hash_at(5);
+    tokio::pin!(lookup);
+    assert!(futures::poll!(&mut lookup).is_pending());
+    // A tip poll is already queued when the lookup gives up its turn.
+    let queued = node.tick();
+    tokio::pin!(queued);
+    assert!(futures::poll!(&mut queued).is_pending());
+    assert_old_block_timeout(lookup.await, start);
+    assert_eq!(a.with(|s| s.calls), 0);
+    assert_eq!(node.status()["sources"][0]["cooling"], false);
+    assert_eq!(node.status()["sources"][1]["cooling"], false);
+
+    // A second poll arrives after cancellation. They cannot spend one token twice.
+    let round = node.tick();
+    tokio::pin!(round);
+    assert!(futures::poll!(&mut round).is_pending());
+    tokio::time::advance(Duration::from_secs(54)).await;
+    assert!(futures::poll!(&mut queued).is_pending());
+    assert!(futures::poll!(&mut round).is_pending());
+    assert_eq!(a.with(|s| s.calls), 0);
+    assert_eq!(
+        b.with(|s| s.calls),
+        0,
+        "b's dispatched lookup stayed charged"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let _ = futures::poll!(&mut round);
+    assert_eq!(
+        a.with(|s| s.calls),
+        0,
+        "the later tip poll cannot take the slot"
+    );
+    let _ = futures::poll!(&mut queued);
+    assert_eq!(a.with(|s| s.calls), 1, "the tip gets the 100 s slot");
+    assert_eq!(node.status()["sources"][0]["tip_height"], 20);
+    tokio::time::advance(Duration::from_secs(99)).await;
+    let _ = futures::poll!(&mut queued);
+    let _ = futures::poll!(&mut round);
+    assert_eq!(a.with(|s| s.calls), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_impossible_vote_is_blamed_before_its_peer_times_out() {
+    let blocks = slow_chain(20);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks);
+    let node = retargeting_node(&[a.clone(), b.clone()], &blocks, 20);
+    node.start().await.unwrap();
+    a.with(|s| s.at_height.insert(5, genesis().block_hash()));
+    b.with(|s| s.hash_at_delay = Some(Duration::from_secs(60)));
+    let start = Instant::now();
+    let lookup = node.deep_hash_at(5);
+    tokio::pin!(lookup);
+    assert!(futures::poll!(&mut lookup).is_pending());
+    assert_eq!(node.status()["sources"][0]["bad"], true);
+    assert_old_block_timeout(lookup.await, start);
+    assert_eq!(node.status()["sources"][1]["bad"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_deadline_checks_completed_votes_against_the_walk() {
+    let blocks = slow_chain(20);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks);
+    let node = retargeting_node(&[a.clone(), b.clone()], &blocks, 20);
+    node.start().await.unwrap();
+    let other = mine(&blocks[14].header, 15, vec![], 9, REGTEST_BITS);
+    a.with(|s| s.at_height.insert(15, other.block_hash()));
+    b.with(|s| s.hash_at_delay = Some(Duration::from_secs(60)));
+    let start = Instant::now();
+    let lookup = node.deep_hash_at(15);
+    tokio::pin!(lookup);
+    assert!(futures::poll!(&mut lookup).is_pending());
+    node.tick().await;
+    assert_eq!(
+        node.with_chain(|c| c.walked_hash_at(15)),
+        Some(blocks[15].block_hash())
+    );
+    assert_eq!(lookup.await, Ok(blocks[15].block_hash()));
+    assert_eq!(start.elapsed(), OLD_BLOCK_DEADLINE);
+    assert_eq!(node.status()["sources"][0]["bad"], true);
+    assert_eq!(node.status()["sources"][1]["bad"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_old_block_voter_still_serves_tips_and_broadcasts() {
+    let blocks = slow_chain(20);
+    let sources = ["a", "b", "c"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    sources[2].with(|s| s.hash_at_delay = Some(Duration::from_secs(60)));
+    let start = Instant::now();
+    assert_old_block_timeout(node.deep_hash_at(5).await, start);
+    let status = node.status();
+    assert_eq!(status["sources"][2]["cooling"], false);
+    assert_eq!(status["sources"][2]["bad"], false);
+    for s in &sources {
+        s.with(|st| st.hash_at_calls = 0);
+    }
+    assert_eq!(node.deep_hash_at(6).await, Ok(blocks[6].block_hash()));
+    assert_eq!(
+        sources.each_ref().map(|s| s.with(|st| st.hash_at_calls)),
+        [1, 1, 0]
+    );
+    assert_eq!(start.elapsed(), OLD_BLOCK_DEADLINE);
+    node.tick().await;
+    assert_eq!(node.status()["sources"][2]["tip_height"], 20);
+    let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
+    node.broadcast(&hex).await.unwrap();
+    assert_eq!(sources[2].with(|s| s.received.clone()), [hex]);
+    assert_eq!(start.elapsed(), OLD_BLOCK_DEADLINE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn proof_during_the_first_disagreement_spares_the_third_source() {
+    let blocks = slow_chain(20);
+    let forked = fork(&blocks, 14, 8, 7);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks);
+    let c = indexed_source("c", &forked);
+    let node = retargeting_node(&[a.clone(), b.clone(), c.clone()], &blocks, 20);
+    node.start().await.unwrap();
+    // The checkpoint fetch used a. The first voters are b (on our chain)
+    // and c (whose branch split at 14). They give different answers at 15.
+    b.with(|s| {
+        s.at_height.insert(
+            15,
+            mine(&blocks[14].header, 15, vec![], 9, REGTEST_BITS).block_hash(),
+        )
+    });
+    c.with(|s| s.hash_at_delay = Some(Duration::from_secs(2)));
+    let before = a.with(|s| s.hash_at_calls);
+    let lookup = node.deep_hash_at(15);
+    tokio::pin!(lookup);
+    assert!(futures::poll!(&mut lookup).is_pending());
+    node.tick().await;
+    assert_eq!(lookup.await, Ok(blocks[15].block_hash()));
+    assert_eq!(a.with(|s| s.hash_at_calls), before);
+    let alarms = node.alarms();
+    assert!(alarms.contains_key("source-bad:b"));
+    assert!(alarms.contains_key("old-block-other-branch:c"));
+    assert!(!alarms.contains_key("source-bad:c"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_header_ready_at_the_old_block_deadline_is_accepted() {
+    let blocks = slow_chain(20);
+    let sources = ["a", "b"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    // b is the first voter even though a answers first.
+    sources[1].with(|s| {
+        s.hash_at_delay = Some(Duration::from_secs(1));
+        s.header_delay = Some(OLD_BLOCK_DEADLINE - Duration::from_secs(1));
+    });
+    let start = Instant::now();
+    assert_eq!(node.deep_hash_at(5).await, Ok(blocks[5].block_hash()));
+    assert_eq!(start.elapsed(), OLD_BLOCK_DEADLINE);
+    assert_eq!(node.status()["sources"][1]["cooling"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_broadcast_keeps_its_turn_during_old_block_lookups() {
+    let blocks = slow_chain(20);
+    let [a, b] = ["a", "b"].map(|name| indexed_source(name, &blocks));
+    let node = node_with_budget(vec![a.clone(), b], &blocks, 1.0, 1.0);
+    node.start().await.unwrap();
+    node.deep_hash_at(2).await.unwrap(); // Both buckets empty, a votes first next.
+    let start = Instant::now();
+    let traffic = async {
+        for height in 3..9 {
+            node.deep_hash_at(height).await.unwrap();
+        }
+    };
+    tokio::pin!(traffic);
+    assert!(futures::poll!(&mut traffic).is_pending());
+    let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
+    let broadcast = node.broadcast(&hex);
+    tokio::pin!(broadcast);
+    assert!(futures::poll!(&mut broadcast).is_pending());
+    // Give later votes a chance to overtake the waiting broadcast at each refill.
+    for second in 1..=2 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut traffic).is_pending());
+        let _ = futures::poll!(&mut broadcast);
+        assert_eq!(start.elapsed(), Duration::from_secs(second));
+        assert_eq!(a.with(|s| s.received.contains(&hex)), second == 2);
+    }
+    traffic.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_reservation_cannot_double_book_a_later_slot() {
+    let blocks = slow_chain(20);
+    let source = indexed_source("a", &blocks);
+    let node = node_with_budget(vec![source.clone()], &blocks, 1.0, 1.0);
+    node.start().await.unwrap();
+    let [first, second, third] =
+        [1, 2, 3].map(|tag| tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, tag)));
+    let mut cancelled = Box::pin(node.broadcast(&first));
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    let mut earlier = std::pin::pin!(node.broadcast(&second));
+    assert!(futures::poll!(&mut earlier).is_pending());
+    drop(cancelled);
+    let mut later = std::pin::pin!(node.broadcast(&third));
+    assert!(futures::poll!(&mut later).is_pending());
+    // The earlier broadcast owns the second slot. Poll the newcomer first.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(futures::poll!(&mut later).is_pending());
+    earlier.await.unwrap();
+    assert_eq!(source.with(|s| s.received.clone()), [second.as_str()]);
+    let start = Instant::now();
+    later.await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+    assert_eq!(
+        source.with(|s| s.received.clone()),
+        [second.as_str(), third.as_str()]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broadcast_sees_cooling_even_with_tip_polls_queued() {
+    use trust_issues::source::SourceError;
+    let blocks = slow_chain(20);
+    let sources = ["a", "b"].map(|name| indexed_source(name, &blocks));
+    let node = node_with_budget(
+        vec![sources[0].clone(), sources[1].clone()],
+        &blocks,
+        0.01,
+        1.0,
+    );
+    node.start().await.unwrap();
+    tokio::time::advance(Duration::from_secs(100)).await;
+    for s in &sources {
+        s.with(|st| {
+            st.hash_at_delay = Some(Duration::from_secs(1));
+            st.fail_next.push_back(SourceError::RateLimited {
+                retry_after: Some(600),
+            });
+        });
+    }
+    let lookup = node.deep_hash_at(5);
+    tokio::pin!(lookup);
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let poll = node.tick();
+    tokio::pin!(poll);
+    assert!(futures::poll!(&mut poll).is_pending());
+    assert!(lookup.await.is_err());
+    let start = Instant::now();
+    let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
+    let err = futures::FutureExt::now_or_never(node.broadcast(&hex))
+        .expect("a cooling source answers without waiting for the queued poll")
+        .unwrap_err();
+    assert_eq!(err.message, SourceError::Cooling.to_string());
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vote_at_the_cutoff_cannot_start_a_header_request() {
+    let blocks = slow_chain(20);
+    let sources = ["a", "b"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    sources[1].with(|s| s.hash_at_delay = Some(OLD_BLOCK_DEADLINE));
+    for s in &sources {
+        s.with(|st| {
+            st.header_calls = 0;
+            st.header_delay = Some(Duration::from_secs(1));
+        });
+    }
+    let start = Instant::now();
+    assert_old_block_timeout(node.deep_hash_at(5).await, start);
+    assert!(sources.iter().all(|s| s.with(|st| st.header_calls == 0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_conflict_at_cutoff_warns_and_only_a_long_outstanding_vote_backs_off() {
+    for (delay, next_votes) in [(25, [0, 1, 1]), (26, [1, 0, 1])] {
+        let blocks = slow_chain(20);
+        let [a, b, c] = ["a", "b", "c"].map(|name| indexed_source(name, &blocks));
+        let node = retargeting_node(&[a.clone(), b.clone(), c.clone()], &blocks, 20);
+        node.start().await.unwrap();
+        b.with(|s| s.at_height.insert(5, blocks[3].block_hash()));
+        c.with(|s| s.hash_at_delay = Some(Duration::from_secs(delay)));
+        a.with(|s| s.hash_at_delay = Some(Duration::from_secs(60)));
+        let start = Instant::now();
+        assert_old_block_timeout(node.deep_hash_at(5).await, start);
+        assert!(node.alarms().contains_key("old-block-disagreement"));
+        for s in [&a, &b, &c] {
+            s.with(|st| {
+                st.hash_at_calls = 0;
+                st.hash_at_delay = None;
+            });
+        }
+        assert_eq!(node.deep_hash_at(6).await, Ok(blocks[6].block_hash()));
+        assert_eq!([a, b, c].map(|s| s.with(|st| st.hash_at_calls)), next_votes);
+        assert!(!node.alarms().contains_key("old-block-disagreement"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_proven_header_that_no_source_serves_is_retryable() {
+    use serde_json::json;
+    use trust_issues::source::SourceError;
+    let blocks = slow_chain(20);
+    let sources = ["a", "b"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    for s in &sources {
+        s.with(|st| {
+            st.fail = Some(SourceError::RateLimited {
+                retry_after: Some(600),
+            })
+        });
+    }
+    let params = json!([blocks[19].block_hash().to_string()]);
+    // First the explorers refuse, then both are already cooling.
+    for _ in 0..2 {
+        let err = trust_issues::rpc::dispatch(&node, "getblockheader", &params)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RpcError::new(
+                RPC_MISC_ERROR,
+                "sources didn't serve this old header in time; try again"
+            )
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn getblockhash_then_getblock_serves_the_proven_parent() {
+    use serde_json::json;
+    use trust_issues::rpc::dispatch;
+    let blocks = slow_chain(20);
+    let sources = ["a", "b"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    for s in &sources {
+        s.with(|st| st.header_delay = Some(Duration::from_secs(60)));
+    }
+    let hash = blocks[19].block_hash();
+    let reply = dispatch(&node, "getblockhash", &json!([19])).await.unwrap();
+    assert_eq!(reply, json!(hash.to_string()));
+    assert!(node.deep_header(&hash).is_none());
+    sources[0].with(|s| s.tamper_blocks = true);
+    let result = dispatch(&node, "getblock", &json!([reply, 0]))
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        bitcoin::consensus::encode::serialize_hex(&blocks[19])
+    );
+    let verbose = dispatch(&node, "getblock", &json!([reply, 1]))
+        .await
+        .unwrap();
+    assert_eq!(verbose["height"], 19);
+    assert_eq!(verbose["hash"], reply);
+    assert_eq!(node.deep_header(&hash), Some((19, blocks[19].header)));
+    assert!(node.alarms().contains_key("source-bad:a"));
+    assert_eq!(sources.map(|s| s.with(|st| st.raw_block_calls)), [1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_old_block_vote_stops_at_the_deadline() {
+    let blocks = slow_chain(20);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks);
+    let node = retargeting_node(&[a, b.clone()], &blocks, 20);
+    node.start().await.unwrap();
+    b.with(|s| s.hash_at_delay = Some(Duration::from_secs(600)));
+
+    let start = Instant::now();
+    assert_old_block_timeout(node.deep_hash_at(5).await, start);
+}
+
+fn assert_old_block_timeout(result: Result<bitcoin::BlockHash, RpcError>, start: Instant) {
+    assert_eq!(OLD_BLOCK_DEADLINE, Duration::from_secs(45));
+    assert_eq!(start.elapsed(), OLD_BLOCK_DEADLINE);
+    let error = result.unwrap_err();
+    assert_eq!(error.code, RPC_MISC_ERROR);
+    assert_eq!(
+        error.message,
+        "Sources took too long for this old block. Try again."
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_old_block_lookup_has_its_own_deadline() {
+    let blocks = slow_chain(20);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks);
+    let node = retargeting_node(&[a, b.clone()], &blocks, 20);
+    node.start().await.unwrap();
+    b.with(|s| s.hash_at_delay = Some(Duration::from_secs(600)));
+
+    let first = node.deep_hash_at(5);
+    tokio::pin!(first);
+    assert!(futures::poll!(&mut first).is_pending());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let start = Instant::now();
+    let (_, queued) = tokio::join!(first, node.deep_hash_at(6));
+    assert_old_block_timeout(queued, start);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_old_block_retry_uses_the_time_left_after_the_first_vote() {
+    let blocks = slow_chain(20);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks);
+    let node = retargeting_node(&[a, b.clone()], &blocks, 20);
+    node.start().await.unwrap();
+    b.with(|s| {
+        s.hash_at_delay = Some(Duration::from_secs(20));
+        s.fail_next
+            .push_back(trust_issues::source::SourceError::RateLimited {
+                retry_after: Some(15),
+            });
+    });
+    let start = Instant::now();
+    assert_old_block_timeout(node.deep_hash_at(5).await, start);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cut_off_header_fetch_leaves_the_next_lookup_a_fresh_vote() {
+    let blocks = slow_chain(20);
+    let sources = [indexed_source("a", &blocks), indexed_source("b", &blocks)];
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    for source in &sources {
+        source.with(|s| s.header_delay = Some(Duration::from_secs(600)));
+    }
+    let start = Instant::now();
+    assert_old_block_timeout(node.deep_hash_at(5).await, start);
+    let hash = blocks[5].block_hash();
+    assert!(node.deep_header(&hash).is_none());
+    assert!(!node.alarms().keys().any(|k| k.starts_with("source-bad:")));
+    for source in &sources {
+        source.with(|s| {
+            s.header_delay = None;
+            s.calls = 0;
+        });
+    }
+    assert_eq!(node.deep_hash_at(5).await, Ok(hash));
+    assert!(sources.iter().all(|source| source.with(|s| s.calls) >= 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_that_served_a_wrong_header_stays_bad_after_the_deadline() {
+    let blocks = slow_chain(20);
+    let sources = [indexed_source("a", &blocks), indexed_source("b", &blocks)];
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    for source in &sources {
+        source.with(|s| {
+            s.header_calls = 0;
+            s.header_delay = Some(Duration::from_secs(1));
+        });
+    }
+
+    let start = Instant::now();
+    let lookup = node.deep_hash_at(5);
+    tokio::pin!(lookup);
+    assert!(futures::poll!(&mut lookup).is_pending());
+    // Whichever voter was asked first sends block 4's header for block 5.
+    let liar = sources
+        .iter()
+        .position(|source| source.with(|s| s.header_calls == 1))
+        .expect("the lookup asked a voter for its header");
+    let slow = 1 - liar;
+    sources[liar].with(|s| s.header_lie = Some(blocks[4].header));
+    sources[slow].with(|s| s.header_delay = Some(Duration::from_secs(600)));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(&mut lookup).is_pending());
+    assert_eq!(sources[slow].with(|s| s.header_calls), 1);
+    assert_eq!(node.status()["sources"][liar]["bad"], true);
+
+    assert_old_block_timeout(lookup.await, start);
+    let status = node.status();
+    assert_eq!(status["sources"][liar]["bad"], true);
+    assert_eq!(status["sources"][slow]["bad"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_proven_old_hash_answers_even_if_its_header_hangs() {
+    use serde_json::json;
+    use trust_issues::rpc::dispatch;
+    let blocks = slow_chain(20);
+    let sources = [indexed_source("a", &blocks), indexed_source("b", &blocks)];
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    for source in &sources {
+        source.with(|s| {
+            s.calls = 0;
+            s.header_calls = 0;
+            s.header_delay = Some(Duration::from_secs(600));
+        });
+    }
+    let hash = blocks[19].block_hash();
+    let start = Instant::now();
+    assert_eq!(
+        dispatch(&node, "getblockhash", &json!([19])).await,
+        Ok(json!(hash.to_string()))
+    );
+    assert!(
+        start.elapsed() <= OLD_BLOCK_DEADLINE,
+        "took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        sources.iter().all(|source| source.with(|s| s.calls) == 0),
+        "no votes"
+    );
+    assert!(
+        sources
+            .iter()
+            .any(|source| source.with(|s| s.header_calls) == 1)
+    );
+    assert!(node.deep_header(&hash).is_none());
+    for source in &sources {
+        source.with(|s| s.header_delay = Some(Duration::from_secs(30)));
+    }
+    let params = json!([hash.to_string(), false]);
+    let header = || dispatch(&node, "getblockheader", &params);
+    let expected = json!(bitcoin::consensus::encode::serialize_hex(
+        &blocks[19].header
+    ));
+    let (first, second) = tokio::join!(header(), header());
+    assert_eq!(first, Ok(expected.clone()));
+    assert_eq!(second, Ok(expected.clone()));
+    assert_eq!(header().await, Ok(expected));
+    assert_eq!(
+        start.elapsed(),
+        OLD_BLOCK_DEADLINE + Duration::from_secs(30)
+    );
+    assert_eq!(
+        sources
+            .iter()
+            .map(|s| s.with(|st| st.header_calls))
+            .sum::<usize>(),
+        2
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_proven_header_rpc_has_its_own_deadline() {
+    use serde_json::json;
+    use trust_issues::rpc::dispatch;
+    let blocks = slow_chain(20);
+    let sources = ["a", "b"].map(|name| indexed_source(name, &blocks));
+    let node = retargeting_node(&sources, &blocks, 20);
+    node.start().await.unwrap();
+    for source in &sources {
+        source.with(|s| {
+            s.header_calls = 0;
+            s.header_delay = Some(Duration::from_secs(60));
+        });
+    }
+    let start = Instant::now();
+    // A hash known only to the explorers cannot trigger this fetch.
+    let params = |i: usize| json!([blocks[i].block_hash().to_string()]);
+    assert_eq!(
+        dispatch(&node, "getblockheader", &params(5))
+            .await
+            .unwrap_err()
+            .code,
+        -5
+    );
+    assert!(sources.iter().all(|s| s.with(|st| st.header_calls) == 0));
+    let error = dispatch(&node, "getblockheader", &params(19))
+        .await
+        .unwrap_err();
+    assert_eq!(start.elapsed(), OLD_BLOCK_DEADLINE);
+    assert_eq!(error.code, RPC_MISC_ERROR);
+    assert_eq!(node.deep_header(&blocks[19].block_hash()), None);
 }
 
 #[tokio::test(start_paused = true)]

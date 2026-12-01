@@ -404,13 +404,7 @@ pub async fn dispatch(node: &Node, method: &str, params: &Value) -> Result<Value
             let verbose = verbosity(params, 1, "verbose", 1) != 0;
             let Some(h) = node.with_chain(|c| c.header(&hash)) else {
                 // An old block a wallet looked up by height (below the checkpoint).
-                let genesis = bitcoin::constants::genesis_block(node.network()).header;
-                let Some((height, h)) = node
-                    .deep_header(&hash)
-                    .or((hash == genesis.block_hash()).then_some((0, genesis)))
-                else {
-                    return Err(RpcError::new(RPC_NOT_FOUND, "Block not found"));
-                };
+                let (height, h) = node.lookup_deep_header(hash).await?;
                 if !verbose {
                     return Ok(json!(header_hex(&h)));
                 }

@@ -91,6 +91,9 @@ pub const MIN_AGREEING: usize = 2;
 /// before asking it once more. Longer than that (a long `Retry-After`), we
 /// fail closed instead of holding the wallet's RPC call open.
 pub const OLD_BLOCK_RETRY_MAX_WAIT: Duration = Duration::from_secs(15);
+/// The queue, votes, retry and header fetch leave headroom inside a 60 s
+/// client timeout. A following getblockheader or getblock has its own RPC budget.
+pub const OLD_BLOCK_DEADLINE: Duration = Duration::from_secs(45);
 /// How long a caller waits for someone else's download of the same block
 /// before fetching it from its own source. Long enough for a healthy
 /// download over Tor (a few seconds for a 4 MB block) to finish and be
@@ -188,6 +191,9 @@ struct SourceState {
     bucket: TokenBucket,
     cooling_until: Option<Instant>,
     failures: u32,
+    /// Consecutive old-block requests cut off after at least 20 s in flight.
+    old_block_misses: u32,
+    old_block_retry_at: Option<Instant>,
     genesis_ok: Option<bool>,
     bad_until: u64,
     bad_reason: Option<String>,
@@ -470,6 +476,133 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// One wallet RPC. Only requests already dispatched and still waiting when
+/// its timer wins, after at least 20 s in flight, count as misses. Other
+/// cancellations can happen normally (for instance, when the walk proves the answer).
+struct OldBlockDeadline {
+    at: Instant,
+    expired: AtomicBool,
+}
+
+impl OldBlockDeadline {
+    fn new() -> Self {
+        Self {
+            at: Instant::now() + OLD_BLOCK_DEADLINE,
+            expired: AtomicBool::new(false),
+        }
+    }
+
+    async fn run<T>(&self, lookup: impl Future<Output = T>) -> Option<T> {
+        use futures::future::{Either, select};
+        if !crate::time::has_timer() {
+            return Some(lookup.await);
+        }
+        // select polls its first future first, so a ready answer wins a tie.
+        match select(
+            std::pin::pin!(lookup),
+            std::pin::pin!(crate::time::sleep(
+                self.at.saturating_duration_since(Instant::now())
+            )),
+        )
+        .await
+        {
+            Either::Left((answer, _)) => Some(answer),
+            Either::Right(_) => {
+                self.expired.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    async fn call<T, Fut: Future<Output = Result<T, SourceError>>>(
+        &self,
+        node: &Node,
+        i: usize,
+        f: impl FnOnce(Arc<dyn Source>) -> Fut,
+    ) -> Result<T, SourceError> {
+        let cutoff = crate::time::has_timer().then_some(self.at);
+        if cutoff.is_some_and(|at| Instant::now() >= at) {
+            // Let the outer timer perform the final proof and disagreement checks.
+            return futures::future::pending().await;
+        }
+        node.call_before(i, cutoff, |s| async move {
+            let _sent = OldBlockRequest {
+                deadline: self,
+                node,
+                source: i,
+                sent_at: Instant::now(),
+            };
+            let answer = f(s).await;
+            if answer.is_ok() {
+                let mut st = lock(&node.sources[i].state);
+                st.old_block_misses = 0;
+                st.old_block_retry_at = None;
+            }
+            answer
+        })
+        .await
+    }
+}
+
+struct OldBlockRequest<'a> {
+    deadline: &'a OldBlockDeadline,
+    node: &'a Node,
+    source: usize,
+    sent_at: Instant,
+}
+
+impl Drop for OldBlockRequest<'_> {
+    fn drop(&mut self) {
+        if self.deadline.expired.load(Ordering::Relaxed)
+            && self.deadline.at.saturating_duration_since(self.sent_at) >= Duration::from_secs(20)
+        {
+            let mut st = lock(&self.node.sources[self.source].state);
+            st.old_block_misses += 1;
+            let wait = backoff(st.old_block_misses, (self.node.settings.jitter)());
+            st.old_block_retry_at = Some(self.deadline.at + wait);
+        }
+    }
+}
+
+/// A slot is spent only when the request reaches dispatch.
+struct ReservedToken<'a> {
+    state: &'a Mutex<SourceState>,
+    ticket: u64,
+    sent: bool,
+}
+
+impl ReservedToken<'_> {
+    fn dispatch(mut self, deadline: Option<Instant>) -> Result<bool, SourceError> {
+        let mut st = lock(self.state);
+        let now = Instant::now();
+        if deadline.is_some_and(|at| now >= at) {
+            return Ok(false);
+        }
+        // An in-flight request may have started cooldown while this one waited.
+        if st.cooling_until.is_some_and(|until| now < until) {
+            return Err(SourceError::Cooling);
+        }
+        st.bucket.dispatch(self.ticket);
+        self.sent = true;
+        Ok(true)
+    }
+}
+
+impl Drop for ReservedToken<'_> {
+    fn drop(&mut self) {
+        if !self.sent {
+            lock(self.state).bucket.refund(self.ticket);
+        }
+    }
+}
+
+fn old_block_timeout() -> RpcError {
+    RpcError::new(
+        RPC_MISC_ERROR,
+        "Sources took too long for this old block. Try again.",
+    )
+}
+
 impl Node {
     pub fn new(settings: Settings, sources: Vec<Arc<dyn Source>>, clock: Arc<dyn Clock>) -> Self {
         let genesis = bitcoin::constants::genesis_block(settings.network).header;
@@ -483,6 +616,8 @@ impl Node {
                     bucket: TokenBucket::new(settings.requests_per_sec, settings.burst, now_i),
                     cooling_until: None,
                     failures: 0,
+                    old_block_misses: 0,
+                    old_block_retry_at: None,
                     genesis_ok: None,
                     bad_until: 0,
                     bad_reason: None,
@@ -574,79 +709,106 @@ impl Node {
     /// request budget far ahead of tip polling. The tip, which Lightning's
     /// safety depends on, never comes from here.
     pub async fn deep_hash_at(&self, height: u32) -> Result<BlockHash, RpcError> {
+        let deadline = OldBlockDeadline::new();
+        let mut answers = Vec::new();
+        if let Some(answer) = deadline
+            .run(self.lookup_old_hash(height, &deadline, &mut answers))
+            .await
+        {
+            return answer;
+        }
+        self.drop_impossible_votes(height, &mut answers);
+        if let Some(hash) = self.refuse_votes_against_proof(height, &answers) {
+            return Ok(hash);
+        }
+        answers.retain(|&(i, _)| self.usable(i, self.clock.now()));
+        self.warn_old_block_disagreement(height, &answers);
+        Err(old_block_timeout())
+    }
+
+    async fn lookup_old_hash(
+        &self,
+        height: u32,
+        deadline: &OldBlockDeadline,
+        answers: &mut Vec<(usize, BlockHash)>,
+    ) -> Result<BlockHash, RpcError> {
         if height >= self.read_chain().base_height() {
             return Err(RpcError::new(
                 RPC_INVALID_PARAMETER,
                 "Block height out of range",
             ));
         }
-        // Proven from the checkpoint down (walked, or named as the parent
-        // of the lowest header we hold): never voted on.
-        let proven = self.read_chain().proven_hash_below(height);
-        if let Some(h) = proven {
-            return Ok(self.proven_answer(height, h).await);
-        }
-        let cached = lock(&self.deep).hash_at(height);
-        if let Some(h) = cached.filter(|h| !self.impossible_below_checkpoint(height, h)) {
-            return Ok(h);
-        }
-        // Wait our turn, but answer at once if the walk proves this height
-        // meanwhile (a slow vote for another height may hold the lock).
-        let _one_at_a_time = loop {
-            if !crate::time::has_timer() {
-                break self.deep_lookup.lock().await;
+        let mut turn = None;
+        loop {
+            let proven = self.read_chain().proven_hash_below(height);
+            if let Some(h) = proven {
+                return Ok(self.proven_answer(height, h, deadline).await);
             }
-            use futures::future::{Either, select};
-            match select(
-                self.deep_lookup.lock(),
-                std::pin::pin!(crate::time::sleep(Duration::from_secs(1))),
-            )
-            .await
-            {
-                Either::Left((guard, _)) => break guard,
-                Either::Right(_) => {
-                    let proven = self.read_chain().proven_hash_below(height);
-                    if let Some(h) = proven {
-                        return Ok(self.proven_answer(height, h).await);
-                    }
+            let cached = lock(&self.deep).hash_at(height);
+            if let Some(h) = cached.filter(|h| !self.impossible_below_checkpoint(height, h)) {
+                return Ok(h);
+            }
+            if turn.is_some() {
+                return self.vote_old_hash(height, deadline, answers).await;
+            }
+            turn = self.while_unproven(height, self.deep_lookup.lock()).await;
+        }
+    }
+
+    /// Stop waiting if the walk proves this height meanwhile.
+    async fn while_unproven<T>(&self, height: u32, wait: impl Future<Output = T>) -> Option<T> {
+        use futures::future::{Either, select};
+        if !crate::time::has_timer() {
+            return Some(wait.await);
+        }
+        let proof = async {
+            loop {
+                crate::time::sleep(Duration::from_secs(1)).await;
+                if self.read_chain().proven_hash_below(height).is_some() {
+                    break;
                 }
             }
         };
-        // Someone may have looked it up (or the walk proven it) while we
-        // waited.
-        let proven = self.read_chain().proven_hash_below(height);
-        if let Some(h) = proven {
-            return Ok(self.proven_answer(height, h).await);
+        match select(std::pin::pin!(wait), std::pin::pin!(proof)).await {
+            Either::Left((value, _)) => Some(value),
+            Either::Right(_) => None,
         }
-        let cached = lock(&self.deep).hash_at(height);
-        if let Some(h) = cached.filter(|h| !self.impossible_below_checkpoint(height, h)) {
-            return Ok(h);
-        }
-        let order = self.rotated();
+    }
+
+    async fn vote_old_hash(
+        &self,
+        height: u32,
+        deadline: &OldBlockDeadline,
+        answers: &mut Vec<(usize, BlockHash)>,
+    ) -> Result<BlockHash, RpcError> {
+        let mut order = self.rotated();
+        let now = Instant::now();
+        order.sort_by_cached_key(|&i| {
+            lock(&self.sources[i].state)
+                .old_block_retry_at
+                .is_some_and(|at| now < at)
+        });
         if order.len() < MIN_AGREEING {
             return Err(RpcError::new(
                 RPC_MISC_ERROR,
                 "fewer than two sources are usable for old blocks right now",
             ));
         }
-        let mut answers: Vec<(usize, BlockHash)> = Vec::new();
-        // Sources that missed for a reason that may pass (Tor, 5xx, 429,
-        // backoff). "Not found" and malformed answers are answers.
-        let mut missed: Vec<usize> = Vec::new();
-        let ask = |ids: Vec<usize>| {
-            join_all(ids.into_iter().map(|i| async move {
-                let r = self
-                    .call(i, move |s| async move { s.block_hash_at(height).await })
-                    .await;
-                (i, r)
-            }))
+        let ask = |i| async move {
+            let reply = deadline
+                .call(self, i, |s| async move { s.block_hash_at(height).await })
+                .await;
+            (i, reply)
         };
-        let sort = |results: Vec<(usize, Result<BlockHash, SourceError>)>,
-                    answers: &mut Vec<(usize, BlockHash)>,
-                    missed: &mut Vec<usize>| {
-            for (i, r) in results {
-                match r {
-                    Ok(h) => answers.push((i, h)),
+        let mut missed = Vec::new();
+        let mut collect_votes = async |batch: &[usize], answers: &mut Vec<(usize, BlockHash)>| {
+            let mut pending: FuturesUnordered<_> = batch.iter().copied().map(ask).collect();
+            while let Some((i, reply)) = pending.next().await {
+                match reply {
+                    Ok(h) => {
+                        answers.push((i, h));
+                        self.drop_impossible_votes(height, answers);
+                    }
                     Err(
                         SourceError::Transport(_)
                         | SourceError::RateLimited { .. }
@@ -656,25 +818,28 @@ impl Node {
                     Err(_) => {}
                 }
             }
+            self.drop_impossible_votes(height, answers);
+            answers.retain(|&(i, _)| self.usable(i, self.clock.now()));
         };
         let (first, rest) = order.split_at(MIN_AGREEING);
-        sort(ask(first.to_vec()).await, &mut answers, &mut missed);
-        // A source caught lying (here or by the poller) doesn't vote, and its
-        // answer never decides who else is asked.
-        self.drop_impossible_votes(height, &mut answers);
-        answers.retain(|&(i, _)| self.usable(i, self.clock.now()));
-        let agreed =
-            answers.len() == MIN_AGREEING && answers.iter().all(|(_, h)| *h == answers[0].1);
-        if !agreed && !rest.is_empty() {
-            sort(ask(rest.to_vec()).await, &mut answers, &mut missed);
+        collect_votes(first, answers).await;
+        if !rest.is_empty() && Self::old_block_winner(answers).is_none() {
+            // The walk may have settled the disagreement during the first vote.
+            if let Some(h) = self.refuse_votes_against_proof(height, answers) {
+                return Ok(self.proven_answer(height, h, deadline).await);
+            }
+            collect_votes(rest, answers).await;
         }
+        // The first votes and retry candidates keep their original source
+        // order even when a later voter answered first.
+        let position = |i| order.iter().position(|&source| source == i);
+        answers.sort_by_key(|&(i, _)| position(i));
+        missed.sort_by_key(|&i| position(i));
         // One missed lookup used to fail the whole call, and LND's rescan
         // doesn't ask again (2026-11-17). So when there's no winner yet, ask
         // each missed source once more, after its own backoff has run out,
         // never sooner. Still two agreeing answers or nothing.
-        self.drop_impossible_votes(height, &mut answers);
-        answers.retain(|&(i, _)| self.usable(i, self.clock.now()));
-        if Self::old_block_winner(&answers).is_none() && !missed.is_empty() {
+        if Self::old_block_winner(answers).is_none() && !missed.is_empty() {
             let now = Instant::now();
             let waits: Vec<(usize, Duration)> = missed
                 .iter()
@@ -696,23 +861,14 @@ impl Node {
                     .map(|(i, _)| i)
                     .filter(|&i| self.usable(i, now))
                     .collect();
-                let mut pending: FuturesUnordered<_> = out
-                    .clone()
-                    .into_iter()
-                    .map(|i| async move {
-                        let r = self
-                            .call(i, move |s| async move { s.block_hash_at(height).await })
-                            .await;
-                        (i, r)
-                    })
-                    .collect();
+                let mut pending: FuturesUnordered<_> = out.iter().copied().map(ask).collect();
                 // Stop as soon as the answers still out can't change the
                 // outcome, so one hung source can't hold the wallet's call
                 // past its timeout (LND's and CLN's are 60 s).
                 while let Some((i, r)) = pending.next().await {
                     if let Ok(h) = r {
                         answers.push((i, h));
-                        self.drop_impossible_votes(height, &mut answers);
+                        self.drop_impossible_votes(height, answers);
                     }
                     out.retain(|&j| j != i);
                     let now = self.clock.now();
@@ -720,8 +876,8 @@ impl Node {
                     // Votes still out from sources since caught lying would
                     // be dropped anyway, so they don't hold us up.
                     let still_out = out.iter().filter(|&&j| self.usable(j, now)).count();
-                    let lead = Self::old_block_votes(&answers).first().map_or(0, |v| v.1);
-                    if Self::old_block_winner(&answers).is_some()
+                    let lead = Self::old_block_votes(answers).first().map_or(0, |v| v.1);
+                    if Self::old_block_winner(answers).is_some()
                         && 2 * lead > answers.len() + still_out
                     {
                         break;
@@ -729,31 +885,21 @@ impl Node {
                 }
             }
         }
-        self.drop_impossible_votes(height, &mut answers);
+        self.drop_impossible_votes(height, answers);
         answers.retain(|&(i, _)| self.usable(i, self.clock.now()));
         // The walk back may have proven this height while we asked: then
         // that answers it, and a vote against it is a provable lie.
-        if let Some(h) = self.refuse_votes_against_proof(height, &answers) {
-            return Ok(self.proven_answer(height, h).await);
+        if let Some(h) = self.refuse_votes_against_proof(height, answers) {
+            return Ok(self.proven_answer(height, h, deadline).await);
         }
-        let votes = Self::old_block_votes(&answers);
-        if votes.len() > 1 {
-            let names: Vec<String> = answers.iter().map(|(i, _)| self.name(*i)).collect();
-            warn!(height, sources = ?names, "sources disagree about an old block");
-            self.set_alarm(
-                "old-block-disagreement",
-                AlarmLevel::Warning,
-                format!(
-                    "{} disagree about the block at height {height} (below our checkpoint)",
-                    names.join(", ")
-                ),
-            );
-        } else if Self::old_block_winner(&answers).is_some() {
+        if !self.warn_old_block_disagreement(height, answers)
+            && Self::old_block_winner(answers).is_some()
+        {
             // Cleared by agreement, never by sources that didn't answer.
             self.clear_alarm("old-block-disagreement");
         }
-        let Some(winner) = Self::old_block_winner(&answers) else {
-            let why = if matches!(votes.as_slice(), [] | [(_, 1)]) {
+        let Some(winner) = Self::old_block_winner(answers) else {
+            let why = if answers.len() < MIN_AGREEING {
                 "fewer than two sources answered for this height"
             } else {
                 "sources disagree about the block at this height"
@@ -785,10 +931,11 @@ impl Node {
             .collect();
         let params = bitcoin::params::Params::new(self.settings.network);
         for i in voters {
-            let Ok(header) = self
-                .call(i, move |s| async move { s.header(hash).await })
-                .await
-            else {
+            let fetch = deadline.call(self, i, move |s| async move { s.header(hash).await });
+            let Some(reply) = self.while_unproven(height, fetch).await else {
+                break;
+            };
+            let Ok(header) = reply else {
                 continue;
             };
             let pow_ok =
@@ -799,12 +946,11 @@ impl Node {
             }
             // Checked again just before answering: the walk goes on while
             // we fetch.
-            if let Some(h) = self.refuse_votes_against_proof(height, &answers) {
-                return Ok(self.proven_answer(height, h).await);
+            if let Some(h) = self.refuse_votes_against_proof(height, answers) {
+                return Ok(self.proven_answer(height, h, deadline).await);
             }
             if self.impossible_below_checkpoint(height, &hash) {
-                let mut answers = answers;
-                self.drop_impossible_votes(height, &mut answers);
+                self.drop_impossible_votes(height, answers);
                 return Err(RpcError::new(
                     RPC_MISC_ERROR,
                     "the walk back proved the agreed block sits at another height",
@@ -815,13 +961,30 @@ impl Node {
         }
         // The voters couldn't serve the header, but the walk may have
         // proven the height meanwhile: then that answers it.
-        if let Some(h) = self.refuse_votes_against_proof(height, &answers) {
-            return Ok(self.proven_answer(height, h).await);
+        if let Some(h) = self.refuse_votes_against_proof(height, answers) {
+            return Ok(self.proven_answer(height, h, deadline).await);
         }
         Err(RpcError::new(
             RPC_MISC_ERROR,
             "no source served a valid header for this height",
         ))
+    }
+
+    fn warn_old_block_disagreement(&self, height: u32, answers: &[(usize, BlockHash)]) -> bool {
+        if !answers.windows(2).any(|pair| pair[0].1 != pair[1].1) {
+            return false;
+        }
+        let names: Vec<String> = answers.iter().map(|(i, _)| self.name(*i)).collect();
+        warn!(height, sources = ?names, "sources disagree about an old block");
+        self.set_alarm(
+            "old-block-disagreement",
+            AlarmLevel::Warning,
+            format!(
+                "{} disagree about the block at height {height} (below our checkpoint)",
+                names.join(", ")
+            ),
+        );
+        true
     }
 
     /// Distinct hashes among old-block answers, most votes first.
@@ -920,10 +1083,15 @@ impl Node {
     /// Wallets ask for the header next, so when we don't hold it (only the
     /// one just below the lowest header we hold), it's fetched by hash
     /// from the first source that has it and proven by hashing it. The
-    /// hash is the answer either way. One fetch at a time (on its own lock,
-    /// taken after the lookup lock when both are held), so many callers at
-    /// once book one request, not one each.
-    async fn proven_answer(&self, height: u32, hash: BlockHash) -> BlockHash {
+    /// caller can cancel this fetch at the deadline and return the proven
+    /// hash. Concurrent callers share one fetch. When both locks are needed,
+    /// the lookup lock is taken first.
+    async fn proven_answer(
+        &self,
+        height: u32,
+        hash: BlockHash,
+        deadline: &OldBlockDeadline,
+    ) -> BlockHash {
         if self.deep_header(&hash).is_some() || height == 0 {
             return hash;
         }
@@ -932,8 +1100,8 @@ impl Node {
             return hash;
         }
         for i in self.rotated() {
-            match self
-                .call(i, move |s| async move { s.header(hash).await })
+            match deadline
+                .call(self, i, move |s| async move { s.header(hash).await })
                 .await
             {
                 Ok(h) if h.block_hash() == hash => {
@@ -963,6 +1131,39 @@ impl Node {
             Some(p) if p != *hash => None,
             _ => Some(found),
         }
+    }
+
+    /// An old header for getblockheader. The preceding getblockhash may
+    /// have returned the proven parent hash before its header arrived.
+    #[cfg(feature = "server")]
+    pub(crate) async fn lookup_deep_header(
+        &self,
+        hash: BlockHash,
+    ) -> Result<(u32, Header), RpcError> {
+        if let Some(found) = self.deep_header(&hash) {
+            return Ok(found);
+        }
+        let genesis = bitcoin::constants::genesis_block(self.network()).header;
+        if hash == genesis.block_hash() {
+            return Ok((0, genesis));
+        }
+        let height = self
+            .proven_old_height(&hash)
+            .ok_or_else(|| RpcError::new(RPC_NOT_FOUND, "Block not found"))?;
+        let deadline = OldBlockDeadline::new();
+        deadline
+            .run(self.proven_answer(height, hash, &deadline))
+            .await;
+        self.deep_header(&hash).ok_or_else(|| {
+            RpcError::new(
+                RPC_MISC_ERROR,
+                "sources didn't serve this old header in time; try again",
+            )
+        })
+    }
+
+    fn proven_old_height(&self, hash: &BlockHash) -> Option<u32> {
+        self.with_chain(|c| c.proven_height_of(hash).filter(|h| *h < c.base_height()))
     }
 
     fn mark_progress(&self) {
@@ -1006,26 +1207,61 @@ impl Node {
         F: FnOnce(Arc<dyn Source>) -> Fut,
         Fut: Future<Output = Result<T, SourceError>>,
     {
+        self.call_before(i, None, f).await
+    }
+
+    /// [`Node::call`] with an absolute deadline for one wallet RPC: a slot
+    /// that would only come after it isn't booked (the source answers
+    /// `Cooling`, so the caller can try another), and a request isn't sent
+    /// once it has passed. Only call it with a deadline from inside
+    /// `OldBlockDeadline::run`, which ends the wait at the deadline.
+    async fn call_before<T, F, Fut>(
+        &self,
+        i: usize,
+        deadline: Option<Instant>,
+        f: F,
+    ) -> Result<T, SourceError>
+    where
+        F: FnOnce(Arc<dyn Source>) -> Fut,
+        Fut: Future<Output = Result<T, SourceError>>,
+    {
         let h = &self.sources[i];
-        let wait = {
+        let reservation = {
             let mut st = lock(&h.state);
+            let now = Instant::now();
             if let Some(until) = st.cooling_until {
-                if Instant::now() < until {
+                if now < until {
                     return Err(SourceError::Cooling);
                 }
                 st.cooling_until = None;
             }
-            st.bucket.take(Instant::now())
+            let wait = st.bucket.take(now);
+            let ticket = st.bucket.last_ticket();
+            if deadline.is_some_and(|at| now + wait >= at) {
+                // The slot falls outside this RPC's budget. Release it before
+                // another caller books a later one, and let the caller move
+                // on to another source that may have the answer now.
+                st.bucket.refund(ticket);
+                None
+            } else {
+                Some((
+                    wait,
+                    ReservedToken {
+                        state: &h.state,
+                        ticket,
+                        sent: false,
+                    },
+                ))
+            }
+        };
+        let Some((wait, token)) = reservation else {
+            return Err(SourceError::Cooling);
         };
         if !wait.is_zero() {
             crate::time::sleep(wait).await;
-            // Another request may have been told to back off meanwhile.
-            if lock(&h.state)
-                .cooling_until
-                .is_some_and(|u| Instant::now() < u)
-            {
-                return Err(SourceError::Cooling);
-            }
+        }
+        if !token.dispatch(deadline)? {
+            return futures::future::pending().await;
         }
         let res = f(h.source.clone()).await;
         self.mark_progress();
@@ -2657,16 +2893,26 @@ impl Node {
         f(&self.read_chain())
     }
 
-    /// A verified copy of a block we know the header of.
-    /// A block on our chain, or an old one below the checkpoint whose header
-    /// [`Node::deep_hash_at`] cross-checked. Either way the block's contents
+    /// A verified copy of a block whose hash we know from our chain, its
+    /// proven ancestry, or a cross-checked old header. The block's contents
     /// are proven against that header (hash, merkle root, witness commitment)
     /// and, on signet, its signature is checked: for old blocks that's the
     /// only signature check they get (see [`Node::deep_hash_at`]).
     pub async fn get_block(&self, hash: BlockHash) -> Result<Arc<Vec<u8>>, RpcError> {
         if !self.read_chain().contains(&hash) && self.deep_header(&hash).is_none() {
-            return Err(RpcError::new(RPC_NOT_FOUND, "Block not found"));
+            let height = self
+                .proven_old_height(&hash)
+                .ok_or_else(|| RpcError::new(RPC_NOT_FOUND, "Block not found"))?;
+            let raw = self.verified_block(hash).await?;
+            let (header, _) = bitcoin::consensus::encode::deserialize_partial(&raw)
+                .expect("a verified block starts with a header");
+            lock(&self.deep).insert(height, hash, header);
+            return Ok(raw);
         }
+        self.verified_block(hash).await
+    }
+
+    async fn verified_block(&self, hash: BlockHash) -> Result<Arc<Vec<u8>>, RpcError> {
         if let Some(raw) = lock(&self.blocks).get(&hash) {
             return Ok(raw);
         }

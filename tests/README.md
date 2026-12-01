@@ -6,6 +6,11 @@ Two examples are not tests:
 - `examples/liar.rs` (`cargo run --example liar`) prints the five demo scenes from `src/demo/`. The browser version in `docs/` animates the same scenes from a WebAssembly build (`docs/build.sh`). Both refuse to say "caught" unless the code really caught it, and `demo.rs` below checks all five.
 - `examples/socks_probe.rs` checks the SOCKS path to a real onion through your Tor.
 
+Run the Zeus pairing checks separately from Cargo:
+
+- `scripts/check-compose-zeus.sh --self-test` renders stock and opt-in Compose configs with named volumes and with the example wallet override. It checks signet, the cookie, the exact LND command, network membership, ports and the read-only Tor mapping. It uses dummy wallet paths, starts no containers and reports a skip if Docker Compose is unavailable.
+- `scripts/zeus-qr.sh --self-test` checks binary-to-base64url encoding, valid and invalid hostnames and tokens, the pairing URI, failed and empty reads, and refusal when stdout is redirected. All inputs are synthetic. It requires neither Docker nor the QR package.
+
 ## demo.rs: the liar demo (3)
 | Test | Checks |
 |---|---|

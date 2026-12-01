@@ -117,6 +117,55 @@ WatchdogSec=120
 Restart=on-failure
 ```
 
+### Connect Zeus (signet, over Tor)
+
+From the checkout with the Zeus overlay, use your existing `compose.override.yaml` and the same `TI_WALLETS` as your running node. The file order below also applies if you pass each file with `-f`. If your node uses the stock named volumes, omit `compose.override.yaml`. Rebuild Tor once so it reads the onion configuration.
+
+```bash
+export COMPOSE_FILE=compose.yaml:compose.override.yaml:examples/compose.zeus-lnd.yaml
+docker compose build tor && docker compose --profile lnd up -d lnd
+```
+
+Unlock the existing wallet if prompted by LND (`docker compose exec lnd lncli --network=signet unlock`). In the same shell, display the public onion hostname, then the pairing QR. The helper needs `uvx` on the host.
+
+```bash
+docker compose exec -T tor cat /var/lib/tor/zeus-lnd/hostname
+scripts/zeus-qr.sh
+```
+
+**The QR is a bearer credential.** Scan it directly from a private, unrecorded terminal. Anyone with a screenshot can use its permissions. In Zeus, open **Settings → Wallets → + → Scan**, select **LND (REST)**, check the onion against the hostname above and port **8080**, turn **Use Tor** on, and save. With Wi-Fi off, compare the node public key and signet height with `docker compose exec lnd lncli --network=signet getinfo`.
+
+The default `readonly.macaroon` shows balances, channels and history. It cannot pay, create invoices or generate receive addresses. For a phone you plan to keep paired, choose one of the dedicated credentials below so you can revoke it individually. First run `docker compose exec lnd lncli --network=signet listmacaroonids`. Replace the example IDs 73 and 74 with unused nonzero IDs and record which one belongs to the phone. Use a new filename for each pairing.
+
+**View only.** Grant just the calls for node identity, balances, channels and history. Other screens may report permission errors.
+
+```bash
+docker compose exec -T lnd sh -ec '
+  umask 077
+  cd /root/.lnd/data/chain/bitcoin/signet
+  lncli --network=signet bakemacaroon --root_key_id=73 --save_to=zeus-view.macaroon \
+    uri:/lnrpc.Lightning/GetInfo uri:/lnrpc.Lightning/WalletBalance \
+    uri:/lnrpc.Lightning/ChannelBalance uri:/lnrpc.Lightning/ListChannels \
+    uri:/lnrpc.Lightning/GetTransactions uri:/lnrpc.Lightning/ListInvoices \
+    uri:/lnrpc.Lightning/ListPayments'
+scripts/zeus-qr.sh --macaroon zeus-view.macaroon
+```
+
+**Pay and receive.** This grants Lightning spending, invoice creation and on-chain receive addresses. The read permissions cover invoice decoding, payment tracking, balances and history. On-chain spending and channel management stay disabled.
+
+```bash
+docker compose exec -T lnd sh -ec '
+  umask 077
+  cd /root/.lnd/data/chain/bitcoin/signet
+  lncli --network=signet bakemacaroon --root_key_id=74 --save_to=zeus-pay.macaroon \
+    info:read peers:read onchain:read offchain:read invoices:read address:read \
+    uri:/lnrpc.Lightning/AddInvoice uri:/routerrpc.Router/SendPaymentV2 \
+    uri:/lnrpc.Lightning/NewAddress'
+scripts/zeus-qr.sh --macaroon zeus-pay.macaroon
+```
+
+**Lost phone.** Run `docker compose exec lnd lncli --network=signet deletemacaroonid 74` with the phone's recorded ID. This invalidates every copy baked under that ID. Deleting a file leaves other copies usable. LND's built-in read-only credential shares the default root key and cannot be revoked individually. [LND macaroon guide](https://docs.lightning.engineering/lightning-network-tools/lnd/macaroons)
+
 ### LND login across restarts
 
 Run only one Trust Issues instance per data folder.

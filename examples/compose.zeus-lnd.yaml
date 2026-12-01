@@ -1,0 +1,24 @@
+# Apply after compose.yaml and any wallet volume override.
+services:
+  tor:
+    volumes:
+      - type: bind
+        source: ./docker/tor/zeus-lnd.conf
+        target: /etc/tor/torrc.d/zeus-lnd.conf
+        read_only: true
+        bind:
+          create_host_path: false
+
+  lnd:
+    # Compose replaces command lists. scripts/check-compose-zeus.sh checks this copy.
+    command:
+      - --bitcoin.signet
+      - --bitcoin.node=bitcoind
+      - --bitcoind.rpchost=trust-issues:38332
+      - --bitcoind.rpccookie=/cookie/.cookie
+      - --bitcoind.rpcpolling
+      - --restlisten=172.31.250.240:8080
+    networks:
+      backend:
+        ipv4_address: 172.31.250.240
+      egress: {}

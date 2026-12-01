@@ -1,0 +1,59 @@
+name: I tried it
+description: Tell me how the "Try it yourself" guide went, whether it worked or not.
+title: "[Tried it] Level <0-3> on <your OS>"
+labels: ["tried-it"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying Trust Issues! Every report helps, especially "it just worked".
+        **Signet only.** Never paste your RPC `.cookie`, macaroons, seed words, private keys or your IP address.
+  - type: dropdown
+    id: level
+    attributes:
+      label: Which level did you try?
+      description: From docs/try-it.md
+      options:
+        - "0: the liar demo in the browser"
+        - "1: my own checked node (scripts/quickstart.sh)"
+        - "2: my wallet on it (Sparrow)"
+        - "3: Lightning on it (LND, CLN, Zeus or BlueWallet)"
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: Did it work?
+      options:
+        - "Yes, every step matched the guide"
+        - "Yes, but something in the guide was wrong or unclear"
+        - "No, I got stuck"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Computer and Docker
+      description: For example "MacBook Air M2, macOS 26, Docker Desktop 4.x" or "Ubuntu 24.04, Docker Engine 29".
+    validations:
+      required: true
+  - type: input
+    id: time
+    attributes:
+      label: How long did it take?
+      description: Roughly, from the first command to "Synced" (and to coins in Sparrow for level 2).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Which step you reached, what you expected and what you saw instead. Anything confusing in the guide counts.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (optional)
+      description: |
+        The last lines of `scripts/quickstart.sh status` or `docker compose logs --tail=50 tor trust-issues electrum-forward`.
+        Read them before pasting and remove anything private.
+      render: text

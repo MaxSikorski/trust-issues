@@ -48,6 +48,8 @@ check_wallet_contents() {
     local dir=$1
     [[ -d $dir ]] || return 0
     [[ ! -f $dir/.trust-issues-quickstart ]] || return 0
+    # Folders from before the marker existed still have the quickstart's env.
+    if [[ -f $dir/env ]] && grep -qx 'export COMPOSE_PROJECT_NAME=trust-issues-quickstart' "$dir/env"; then return 0; fi
     [[ -z $(ls -A "$dir") ]] || die "$dir already has files that the quickstart didn't create. Choose a new or empty folder with --dir."
 }
 
@@ -399,6 +401,9 @@ self_test() (
     grep -q 'already has files' "$fixture/out" || die 'FAIL foreign folder message'
     check_wallet_contents "$fixture/marked"
     check_wallet_contents "$fixture/empty"
+    mkdir -p "$fixture/older"
+    printf 'export COMPOSE_PROJECT_NAME=trust-issues-quickstart\n' > "$fixture/older/env"
+    check_wallet_contents "$fixture/older" || die 'FAIL folder from an earlier quickstart refused'
     check_wallet_contents "$fixture/does-not-exist"
     [[ -f "$fixture/wallet with spaces/.trust-issues-quickstart" ]] || die 'FAIL marker not written'
     id() { [[ $1 == -u ]] && echo 0; }

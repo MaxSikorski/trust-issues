@@ -14,7 +14,6 @@ die() { printf '%s\n' "$1" >&2; exit 1; }
 read_container() { docker compose --profile lnd exec -T "$@"; }
 private_terminal() { [[ -t 0 && -t 1 ]]; }
 render_qr() { uvx --from 'qrcode==8.2' qr --ascii; }
-base64url() { base64 | tr '/+' '_-' | tr -d '=\r\n'; }
 
 valid_onion() {
     # SHA3-256 is in the standard library of every Python supported by qrcode 8.2.
@@ -69,9 +68,33 @@ id=$(lncli --network=signet listmacaroonids | jq -er '
 ')
 [[ $id =~ ^[1-9][0-9]*$ ]] || exit 1
 staged=$(mktemp .zeus-bake.XXXXXX)
-trap 'rm -f "$staged"' EXIT
+baked=false
+cleanup() {
+    if (( $? != 0 )) && [[ $baked == true ]]; then
+        printf 'Bake allocated root ID %s. Check for shared use before revoking it.\n' "$id" >&2
+    fi
+    rm -f "$staged"
+}
+trap cleanup EXIT
 lncli --network=signet bakemacaroon --root_key_id="$id" --save_to="$staged" "$@" >/dev/null
-[[ -s $staged ]] || exit 1
+# A successful RPC allocates a key even if verification or publication fails.
+baked=true
+root_id() {
+    lncli --network=signet printmacaroon --macaroon_file=/dev/stdin < "$1" 2>/dev/null |
+        jq -er '.root_key_id | strings | select(test("^(0|[1-9][0-9]*)$"))'
+}
+actual=$(root_id "$staged")
+[[ $actual == "$id" ]] || { echo 'Baked macaroon has the wrong root ID.' >&2; exit 1; }
+shopt -s dotglob nullglob
+for other in *.macaroon; do
+    case $other in admin.macaroon|readonly.macaroon|invoice.macaroon) continue ;; esac
+    [[ -f $other ]] || continue
+    if ! other_id=$(root_id "./$other"); then
+        printf 'Warning: could not check the root ID of %q.\n' "$other" >&2
+    elif [[ $other_id == "$id" ]]; then
+        printf 'Warning: %q also uses root ID %s. Revoking it revokes both credentials.\n' "$other" "$id" >&2
+    fi
+done
 chmod 600 "$staged"
 # Hard-link the finished file without overwriting an existing credential.
 ln "$staged" "$name"
@@ -80,17 +103,33 @@ printf '%s\n' "$id"
 BAKE
 }
 
-read_macaroon() {
-    # Refuse symlinks and aliases (including on case-insensitive mounts) that
-    # could bypass a built-in credential warning. Suppress decoder output.
-    read_container -w "$wallet_dir" lnd sh -se -- "$1" <<'READ'
+macaroon_token() {
+    read_container -w "$wallet_dir" lnd bash -se -o pipefail -- "$1" "$2" <<'READ'
+set +x
+set +a
 name=$1
 [ -f "$name" ] && [ ! -L "$name" ] || exit 1
 for shared in admin.macaroon readonly.macaroon; do
     if [ "$name" != "$shared" ] && [ "$name" -ef "$shared" ]; then exit 1; fi
 done
-lncli --network=signet printmacaroon --macaroon_file="$name" >/dev/null 2>&1
-exec cat "$name"
+# Take one in-memory snapshot. Both the decoder and the QR consume its bytes.
+unset snapshot
+snapshot=$(base64 < "$name")
+warning=$(builtin printf '%s' "$snapshot" | base64 -d |
+    lncli --network=signet printmacaroon --macaroon_file=/dev/stdin 2>/dev/null |
+    jq -er --arg expected "$2" '
+        select(.root_key_id | type == "string" and test("^(0|[1-9][0-9]*)$"))
+        | select($expected == "" or .root_key_id == $expected)
+        | select(.permissions | type == "array" and all(.[]; type == "string"))
+        | if .root_key_id == "0" then
+            "Warning: this macaroon shares root ID 0 and cannot be revoked per phone."
+            + (if any(.permissions[]; endswith(":write"))
+               then " It includes write permissions. An unrestricted admin copy grants full control." else "" end)
+            + (if any(.permissions[]; . == "onchain:read" or . == "uri:/walletrpc.WalletKit/ListAccounts")
+               then " ListAccounts can expose account xpubs." else "" end)
+          else "" end')
+if [[ -n $warning ]]; then printf '%s\n' "$warning" >&2; fi
+builtin printf '%s' "$snapshot" | tr '/+' '_-' | tr -d '=\r\n'
 READ
 }
 
@@ -106,7 +145,7 @@ display_qr() (
 )
 
 main() {
-    local mode=existing name host token id
+    local mode=existing name host token id=''
     case ${1-} in
         --self-test)
             [[ $# == 1 ]] || die "$usage"
@@ -139,11 +178,7 @@ main() {
         [[ $id =~ ^[1-9][0-9]*$ ]] || die 'Missing bake receipt. No QR displayed.'
         printf 'Root key ID %s  %s\n' "$id" "$name"
     fi
-    case $name in
-        admin.macaroon) printf '%s\n' 'Warning: admin.macaroon grants full control of the unlocked signet wallet.' >&2 ;;
-        readonly.macaroon) printf '%s\n' 'Warning: readonly.macaroon shares root ID 0, exposes account xpubs via ListAccounts and cannot be revoked per phone.' >&2 ;;
-    esac
-    token=$(read_macaroon "$name" | base64url) || die 'Could not read or decode the selected signet macaroon.'
+    token=$(macaroon_token "$name" "$id") || die 'Could not read or decode the selected signet macaroon.'
     if [[ -z $token || $token == *[!A-Za-z0-9_-]* ]] || (( ${#token} % 4 == 1 )); then
         die 'Empty or invalid signet credential.'
     fi

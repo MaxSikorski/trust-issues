@@ -123,20 +123,35 @@ Restart=on-failure
 
 Keep the onion hostname secret. The overlay makes LND's REST listener reachable over the onion, from other containers on the backend bridge, and from the Docker host on native Linux. LND's WalletUnlocker endpoints (`/v1/genseed`, `/v1/initwallet`, `/v1/unlockwallet` and `/v1/changepassword`) accept requests without a macaroon during wallet setup or unlock. Someone who knows the onion can try passwords while the wallet is locked, including after a restart, or initialize a wallet in an empty data directory. The helper's unlock check only governs QR display.
 
-For unattended restarts, LND v0.21.8-beta supports `--wallet-unlock-password-file=/absolute/container/path`. With an existing wallet this disables RPC unlocking and reads the password at startup. A wrong password or missing wallet stops startup. Leave `--wallet-unlock-allow-create` off so an empty directory fails closed. Protect the password file with mode `0600` and mount it read-only. [LND v0.21.8-beta flags](https://github.com/lightningnetwork/lnd/blob/v0.21.8-beta/config.go#L423-L425)
+For unattended restarts, put `wallet-unlock-password-file=/run/secrets/lnd-wallet-password` under `[Application Options]` in LND's mounted `/root/.lnd/lnd.conf`. Set the password file's mode to `0600` and bind-mount it read-only at that container path. The Zeus overlay replaces LND's entire Compose `command`, so an unlock flag in an earlier Compose file disappears when the overlay is applied. With this setting, LND reads the password at startup and disables RPC unlocking. A wrong password or missing wallet stops startup. Leave `wallet-unlock-allow-create` off. [LND v0.21.8-beta flags](https://github.com/lightningnetwork/lnd/blob/v0.21.8-beta/config.go#L423-L425)
 
-Keep your existing `TI_WALLETS` and wallet override. If you use stock named volumes, omit `compose.override.yaml` from the list. Rebuild Tor once and apply the overlay to **both** services. Recreating LND can lock the wallet again. Use the local `lncli` unlock command promptly if needed.
+**Reserve LND's address before enabling the onion.** Tor forwards to `172.31.250.240:8080` even if LND fails to attach. If another container gets that address and serves HTTPS there, a previously paired phone can send it the macaroon through the genuine onion. Keep explicit assignments of `.240` exclusive to LND. To exclude `.240`–`.255` from dynamic allocation, add this to your local `compose.override.yaml` (Compose 2.24.4 or later). The `/25` puts the dynamic pool in the lower half of the existing `/24`.
+
+```yaml
+networks:
+  backend:
+    ipam:
+      config: !override
+        - subnet: 172.31.250.0/24
+          ip_range: 172.31.250.0/25
+```
+
+Keep your existing `TI_WALLETS` and wallet mounts. With stock named volumes, the local override can contain just the network snippet. Changing an existing network's IPAM requires downtime. With the file list below, run `docker compose --profile lnd down` **without `-v`** to preserve wallet volumes, then bring the services back up. This recreates the network with the reserved range. Rebuild Tor once and apply the overlay to **both** services. Recreating LND can lock the wallet again. Use the local `lncli` unlock command promptly if needed.
 
 ```bash
 export COMPOSE_FILE=compose.yaml:compose.override.yaml:examples/compose.zeus-lnd.yaml
+# When changing IPAM on an existing network:
+docker compose --profile lnd down
 docker compose build tor && docker compose up -d tor lnd
 ```
 
 One Tor process hosts the Zeus onion and carries Trust Issues' explorer queries. Protect `$TI_WALLETS/tor` (or the `tor-data` volume) and its backups like a wallet. Someone with the onion keys under `zeus-lnd/` can impersonate the onion and collect a connecting phone's macaroon. Zeus v13.2.5 trusts the onion identity for HTTPS over Tor, and this QR supplies no pinned certificate. [Zeus Tor transport](https://github.com/ZeusLN/zeus/blob/v13.2.5/backends/LND.ts#L60-L79)
 
-The fixed LND address `172.31.250.240` falls inside Docker's default allocation pool on this bridge. If the address is occupied, attachment can fail. On a shared bridge, configure an IPAM `ip_range` that excludes the fixed address. To change subnets, update the backend subnet in `compose.yaml` and the matching `SocksPolicy` in `docker/tor/torrc`. Choose a free address on that subnet and update both `ipv4_address` and `--restlisten` in `examples/compose.zeus-lnd.yaml` and the `HiddenServicePort` target in `docker/tor/zeus-lnd.conf`. Adjust the expected address in `scripts/check-compose-zeus.sh` when checking a customized overlay.
+To change subnets, update the backend subnet and dynamic pool in your local override and the matching `SocksPolicy` in `docker/tor/torrc`. Choose a free address outside the dynamic pool on that subnet and update both `ipv4_address` and `--restlisten` in `examples/compose.zeus-lnd.yaml` and the `HiddenServicePort` target in `docker/tor/zeus-lnd.conf`. Adjust the expected address in `scripts/check-compose-zeus.sh` when checking a customized overlay.
 
-**Pair one phone.** In a private, unrecorded terminal wide enough to show the whole QR without wrapping, choose **one** command below. The host needs `uv` with Python and `uvx`. Each bake checks that the wallet is unlocked and the v3 onion checksum is valid, selects an unused nonzero root key ID, saves a fresh mode-`0600` file in LND's signet wallet directory, then displays its QR. The optional filename defaults to `zeus-view.macaroon` or `zeus-pay.macaroon`. Record the ID and filename against the phone before pressing Enter. Pick a new filename for each additional phone. Keep manual root-ID bakes separate in time from the helper.
+**Pair one phone.** In a private, unrecorded terminal wide enough to show the whole QR without wrapping, choose **one** command below. The host needs `uv` with Python and `uvx`. Each bake checks that the wallet is unlocked and the v3 onion checksum is valid, selects an unused nonzero root key ID, verifies the baked ID, and saves a fresh mode-`0600` file in LND's signet wallet directory before displaying its QR. The optional filename defaults to `zeus-view.macaroon` or `zeus-pay.macaroon`. Record the ID and filename against the phone before pressing Enter. Pick a new filename for each additional phone.
+
+Keep manual root-ID bakes separate in time from the helper. Its lock covers only other helper invocations. It checks the other nonstandard macaroon files visible in the signet wallet directory and warns about shared IDs or files it cannot decode. A manual bake saved elsewhere or after that check can still share the ID. Revoking a shared ID disables every credential using it. If publication fails after baking, the helper reports the allocated ID so you can check for shared use before revoking it.
 
 ```bash
 scripts/zeus-qr.sh bake view my-phone-view.macaroon

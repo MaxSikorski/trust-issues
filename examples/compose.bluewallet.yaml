@@ -1,0 +1,82 @@
+# Apply after the wallet override and compose.zeus-lnd.yaml (which fixes LND's backend IP).
+services:
+  lnd:
+    # Compose replaces command lists. check-compose-zeus.sh compares all three versions.
+    command:
+      - --bitcoin.signet
+      - --bitcoin.node=bitcoind
+      - --bitcoind.rpchost=trust-issues:38332
+      - --bitcoind.rpccookie=/cookie/.cookie
+      - --bitcoind.rpcpolling
+      - --restlisten=172.31.250.240:8080
+      - --rpclisten=127.0.0.1:10009
+      - --rpclisten=172.31.250.240:10009
+      - --tlsextradomain=lnd
+      - --tlsautorefresh
+
+  tor:
+    volumes:
+      - type: bind
+        source: ./docker/tor/bluewallet.conf
+        target: /etc/tor/torrc.d/bluewallet.conf
+        read_only: true
+        bind: {create_host_path: false}
+
+  lndhub:
+    # lndhub.go is GPL-3.0 and runs in a separate container. No upstream code enters Trust Issues.
+    image: ghcr.io/getalby/lndhub.go:main-a0f7607@sha256:4dc147e54f611939359e7550f488a473aa5ce9478d8da599afc399c585197446
+    platform: linux/amd64
+    profiles: [bluewallet]
+    restart: unless-stopped
+    working_dir: /run/hub
+    volumes:
+      - type: bind
+        source: ${TI_WALLETS:?set TI_WALLETS}/lndhub/hub.env
+        target: /run/hub/.env
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TI_WALLETS:?set TI_WALLETS}/lndhub/lndhub.macaroon
+        target: /run/hub/lndhub.macaroon
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TI_WALLETS:?set TI_WALLETS}/lndhub/tls.cert
+        target: /run/hub/tls.cert
+        read_only: true
+        bind: {create_host_path: false}
+    ports: ["127.0.0.1:3000:3000"]
+    networks:
+      backend: {ipv4_address: 172.31.250.242}
+      hub_db: {}
+    depends_on:
+      lnd: {condition: service_started}
+      postgres: {condition: service_healthy}
+
+  postgres:
+    image: postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+    profiles: [bluewallet]
+    restart: unless-stopped
+    networks: [hub_db]
+    environment:
+      POSTGRES_USER: lndhub
+      POSTGRES_DB: lndhub
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - type: bind
+        source: ${TI_WALLETS:?set TI_WALLETS}/lndhub/pgdata
+        target: /var/lib/postgresql/data
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "lndhub", "-d", "lndhub"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+networks:
+  hub_db: {internal: true}
+
+secrets:
+  db_password:
+    file: ${TI_WALLETS:?set TI_WALLETS}/lndhub/db_password

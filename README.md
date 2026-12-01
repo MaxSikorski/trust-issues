@@ -172,6 +172,49 @@ In Zeus, open **Settings → Wallets → + → Scan**, select **LND (REST)**, ch
 
 **Rescan or revoke.** Use `scripts/zeus-qr.sh --macaroon NAME.macaroon` to rescan an existing file. The built-in `readonly.macaroon` shares root ID 0, exposes account xpubs through ListAccounts and can generate addresses via NextAddr. You cannot revoke it per phone. The built-in `admin.macaroon` grants full control. For a lost phone with a dedicated credential, run `docker compose exec lnd lncli --network=signet deletemacaroonid ID` with its recorded ID. This invalidates all copies under that ID. Deleting the file alone leaves copies usable. [LND macaroon commands](https://github.com/lightningnetwork/lnd/blob/v0.21.8-beta/cmd/commands/cmd_macaroon.go#L239-L275)
 
+### Connect BlueWallet (signet, through LNDHub)
+
+LNDHub is an account server in front of LND. BlueWallet shows the balance of one hub account. A new account starts at zero even when LND has channel funds. Back up the account ledger in `$TI_WALLETS/lndhub/pgdata` along with the wallet and the other private files in `lndhub/`.
+
+Start **after the breach test**, from this checkout, with the existing Zeus stack running. Use its exported `TI_WALLETS` and Compose project. If its wallet override lives elsewhere, set `TI_WALLET_OVERRIDE` to that file's absolute path. BlueWallet requires the Zeus overlay first because Compose replaces LND's command and Zeus assigns its backend address. The helper uses Bash, jq, curl and uvx.
+
+```bash
+export COMPOSE_FILE="compose.yaml:${TI_WALLET_OVERRIDE:-compose.override.yaml}:examples/compose.zeus-lnd.yaml:examples/compose.bluewallet.yaml"
+export COMPOSE_PROFILES=lnd,cln,bluewallet
+docker compose config --quiet
+scripts/bluewallet-setup.sh init
+docker compose up -d --no-deps --wait lnd postgres
+# If LND asks for its wallet password:
+docker compose exec lnd lncli --network=signet unlock
+scripts/bluewallet-setup.sh macaroon
+docker compose up -d --no-deps --force-recreate lndhub
+docker compose port lndhub 3000
+```
+
+The last command must show `127.0.0.1:3000`. Docker Desktop can omit a port published from a container attached only to internal networks. If the mapping is missing, stop here before entering credentials. The helper checks the mapping too. [Docker maintainer's explanation](https://github.com/moby/moby/discussions/53256)
+
+```bash
+curl --disable --noproxy '*' -fsS --retry 10 --retry-connrefused --max-time 5 http://127.0.0.1:3000/ >/dev/null
+scripts/bluewallet-setup.sh account
+docker compose up -d --no-deps --force-recreate lndhub
+```
+
+Use a private terminal for the QR. On the Mac choose **Add wallet → Import wallet**. The import string is `lndhub://<login>:<password>@http://localhost:3000`. BlueWallet's Apple transport settings allow HTTP for `localhost`. To enter it on the same screen, use the values in the private `$TI_WALLETS/lndhub/account.json`. The helper sets `ALLOW_ACCOUNT_CREATION=false` in `hub.env` after provisioning. The last recreate applies that setting. Rerunning `account` displays the saved account.
+
+For iPhone, activate the hub onion after locking registration. Connect Orbot in VPN mode, then scan the QR in **Import wallet**. It uses the same account at `http://<service>.onion`.
+
+```bash
+docker compose up -d --no-deps --wait tor
+scripts/bluewallet-setup.sh account --onion
+```
+
+**Known limit.** Stock BlueWallet cannot decode signet's `lntbs` invoices. Its Receive screen can create an invoice and then fail to display the QR. Its Send screen also fails during preview. Mainnet invoices use a prefix the app recognizes. For the signet receive test, use the hub to issue 10 sats, pay from CLN over an active route, then refresh BlueWallet. The helper prints the invoice to stdout and the exact signet CLN command to stderr. It leaves payment to you.
+
+```bash
+scripts/bluewallet-setup.sh invoice 10
+# Run the printed docker compose exec cln lightning-cli --network=signet pay … command.
+```
+
 ### LND login across restarts
 
 Run only one Trust Issues instance per data folder.

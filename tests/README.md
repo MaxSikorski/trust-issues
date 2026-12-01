@@ -6,10 +6,11 @@ Two examples are not tests:
 - `examples/liar.rs` (`cargo run --example liar`) prints the five demo scenes from `src/demo/`. The browser version in `docs/` animates the same scenes from a WebAssembly build (`docs/build.sh`). Both refuse to say "caught" unless the code really caught it, and `demo.rs` below checks all five.
 - `examples/socks_probe.rs` checks the SOCKS path to a real onion through your Tor.
 
-Run the Zeus pairing checks separately from Cargo:
+Run the Zeus and BlueWallet pairing checks separately from Cargo.
 
-- `scripts/check-compose-zeus.sh --self-test` renders stock and opt-in Compose configs with named volumes and with the example wallet override. It checks signet, the cookie, the exact LND command, network membership, ports and the read-only Tor mapping. It uses dummy wallet paths, starts no containers and reports a skip if Docker Compose is unavailable.
+- `scripts/check-compose-zeus.sh --self-test` renders stock, Zeus and stacked BlueWallet configurations with named volumes and with the wallet override example. It checks the exact signet LND commands, cookie, both Tor fragments, pinned images, private file mounts, internal database and hub networks, and the single loopback port. It uses dummy wallet paths and reports a skip if Docker Compose is unavailable. Actual host port forwarding requires a live test.
 - `scripts/zeus-qr.sh --self-test` checks binary-to-base64url encoding, valid and invalid hostnames and tokens, the pairing URI, failed and empty reads, and refusal when stdout is redirected. All inputs are synthetic. It requires neither Docker nor the QR package.
+- `scripts/bluewallet-setup.sh --self-test` uses jq and a disposable private directory. Fake Docker, curl and QR commands exercise argument handling, file permissions, secret generation, terminal and overwrite refusals, certificate names, signet and port checks, account recovery, exact QR input for both devices, and invoice output. It needs no Docker daemon, network or wallet.
 
 ## demo.rs: the liar demo (3)
 | Test | Checks |

@@ -1,0 +1,48 @@
+# Add after compose.yaml and any wallet overlays to serve signet wallets
+# over the Electrum protocol on this machine's network, port 50001.
+#
+# Trust Issues stays on the internal `backend` network only, so it still has
+# no route to the internet except through Tor. A small forwarder
+# (docker/electrum-forward) relays TCP 50001 from the host to it.
+#
+# Reserve .243 for Trust Issues: see "Reserve LND's address" in the README
+# (the /25 ip_range keeps .240-.255 out of Docker's dynamic pool).
+services:
+  trust-issues:
+    environment:
+      TRUST_ISSUES_ELECTRUM_BIND: 0.0.0.0:50001
+    networks:
+      backend: {ipv4_address: 172.31.250.243}
+
+  electrum-forward:
+    build: docker/electrum-forward
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Publishing on all host interfaces makes this reachable from the home
+    # network, and from any VPN or public IPv6 address this machine has.
+    # Never forward this port on your router. For one interface use
+    # "192.168.1.10:50001:50001"; for this machine only, "127.0.0.1:50001:50001".
+    # Every wallet connection reaches Trust Issues from this forwarder's
+    # private address, so the host port binding is what limits exposure.
+    ports: ["50001:50001"]
+    networks:
+      backend: {}
+      electrum_publish: {}
+    depends_on:
+      trust-issues: {condition: service_healthy}
+
+  tor:
+    volumes:
+      - type: bind
+        source: ./docker/tor/electrum.conf
+        target: /etc/tor/torrc.d/electrum.conf
+        read_only: true
+        bind: {create_host_path: false}
+
+networks:
+  # Docker Desktop needs a non-internal bridge to publish a port. Only the
+  # forwarder joins it, and outbound NAT is off.
+  electrum_publish:
+    driver_opts: {com.docker.network.bridge.enable_ip_masquerade: "false"}

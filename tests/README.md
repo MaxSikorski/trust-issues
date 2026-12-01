@@ -237,26 +237,28 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (59)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (61)
 | Test | Checks |
 |---|---|
 | broadcast_goes_to_every_source_and_succeeds_if_any_accepts | Every source is sent it; one acceptance is success |
 | when_every_source_rejects_the_error_is_bitcoinds_own | bitcoind's error code and message come through; bad hex is -22 |
 | a_source_that_forgets_a_broadcast_gets_it_again | Re-sent after the 60 s check |
+| a_404_after_35_seconds_still_triggers_a_resend | Both explorers evict the transaction. Each takes 35 seconds to return a 404 and another 35 seconds to accept the re-send. Both acceptances count toward clearing the alarm. |
 | too_few_sources_seeing_a_broadcast_raises_a_critical_alarm | Fewer than two after 5 min means an alarm |
 | a_proven_broadcast_is_watched_until_six_confirmations | A single status read and a verified proof hide the transaction from our mempool. Its bytes stay in state through five confirmations and are retired at six. |
 | a_broadcast_aged_59_seconds_is_checked_during_the_poll | A transaction one second short of its first check gets resent while headers are still arriving. |
 | an_rpc_broadcast_during_the_poll_gets_its_first_check | A transaction submitted through RPC during catch-up gets resent in the same round. |
 | a_proof_on_the_replaced_branch_resumes_follow_up | While the heavier fork loads, a proven transaction is hidden from the mempool and RPC reports its confirming block. Both explorers still report the disconnected block. Each gets one explicit resend, including the explorer that rate-limits the first attempt. |
-| a_new_rpc_broadcast_gets_checked_during_a_slow_backlog | Two overlapping scans cover 40 transactions with at most four checks in flight. With one explorer taking 89 seconds per answer, the healthy explorer gets a new RPC transaction again within 75 seconds of submission. |
+| a_new_rpc_broadcast_gets_checked_during_a_slow_backlog | Two batches of 20 transactions occupy three slots while one explorer takes 89 seconds to answer. A new RPC broadcast gets the fourth slot, and the healthy explorer receives its re-send within 75 seconds of submission. |
 | a_disconnect_resend_skips_a_slow_backlog | While 40 transactions are due and one explorer takes 89 seconds per answer, the healthy explorer gets the disconnected transaction again within 29 seconds. |
 | an_offline_peer_does_not_hide_eviction_after_a_disconnect | One explorer stays offline after a disconnect. The other accepts the resend, evicts the transaction, and receives it again on the next 15-second scan. |
 | forty_due_transactions_leave_room_for_headers_and_resends | With 40 missing transactions and one request slot per second, the next header request and the first 404-triggered POST both start within 7.5 seconds. |
+| forty_disconnected_watches_reserve_only_four_posts_ahead_of_a_header | A reorg disconnects 40 watches with one explorer offline. Across overlapping scans, exactly four POSTs reach the healthy explorer ahead of the tip poll’s header request. Later scans deliver the other 36 in batches of four. |
 | a_confirmed_watch_rejects_testmempoolaccept_locally | The RPC returns `txn-already-known` for a watch without making any explorer requests. |
 | a_witness_cannot_hide_a_64_byte_merkle_leaf | A broadcast with a 64-byte base stays pending even when a witness makes it longer and the explorer reports its txid confirmed. |
 | an_all_cooling_check_stays_due | A skipped check leaves both saved counters alone. The five-minute alarm fires and follow-up resumes when the cooldown ends. |
 | final_rejections_count_once_and_rate_limits_wait | A 429 and a cooling source leave the final send due. Each explorer's rejection counts once across retries. |
-| a_slow_source_cannot_delay_another_sources_resend | A healthy explorer gets the missing transaction within two seconds while another's 80-second status read is cut off at 30 seconds. Later checks stay ten minutes apart. |
+| a_slow_source_cannot_delay_another_sources_resend | A healthy explorer gets the missing transaction within two seconds while another explorer takes 80 seconds to answer. The next check is due ten minutes after the first one started. |
 | a_renewal_during_a_status_request_gets_a_fresh_first_check | An old result cannot alarm or postpone an RPC renewal. The fresh entry gets checked at 60 seconds. |
 | expiry_waits_until_a_final_send_can_go_on_the_wire | The transaction survives expiry while every source is cooling or unreachable. The first reachable final send retires it. |
 | expiry_replaces_the_unseen_alarm_only_if_every_final_send_failed | Retirement clears the unseen alarm. If every final send was rejected, the txid gets a warning. |
@@ -339,4 +341,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 276 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 278 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

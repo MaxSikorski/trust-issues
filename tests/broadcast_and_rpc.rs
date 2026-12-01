@@ -79,6 +79,31 @@ async fn a_source_that_forgets_a_broadcast_gets_it_again() {
     assert!(b.with(|s| s.mempool.contains_key(&tx.compute_txid())));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_404_after_35_seconds_still_triggers_a_resend() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
+    let txid = node.broadcast(&hex).await.unwrap();
+    for source in [&a, &b] {
+        source.with(|s| {
+            s.mempool.clear();
+            s.request_delay = Some(Duration::from_secs(35));
+        });
+    }
+    clock.advance(BROADCAST_ALARM_SECS);
+    node.recheck_broadcasts().await;
+    for source in [&a, &b] {
+        source.with(|s| {
+            assert_eq!(s.received, [hex.as_str(); 2]);
+            assert!(s.mempool.contains_key(&txid));
+        });
+    }
+    assert!(!has_alarm(&node, "broadcast-not-seen"));
+}
+
 #[tokio::test]
 async fn too_few_sources_seeing_a_broadcast_raises_a_critical_alarm() {
     let blocks = build_chain(3, 1);
@@ -405,13 +430,15 @@ async fn a_new_rpc_broadcast_gets_checked_during_a_slow_backlog() {
             () = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
         if second == 20 {
-            assert!(
-                slow.with(|s| s.status_calls) <= 4,
-                "overlapping scans exceeded four checks"
+            assert_eq!(
+                slow.with(|s| s.status_calls),
+                3,
+                "the two backlogs must leave one first-check slot free"
             );
         }
         if fast.with(|s| s.mempool.contains_key(&tx.compute_txid())) {
             assert!(second >= 60);
+            assert_eq!(slow.with(|s| s.status_calls), 4);
             return;
         }
     }
@@ -433,11 +460,15 @@ async fn a_disconnect_resend_skips_a_slow_backlog() {
     node.recheck_broadcasts().await;
     assert!(node.our_mempool().is_empty());
 
-    queue_broadcasts(&node, &branch[1].txdata[0], 0..40).await;
+    queue_broadcasts(&node, &branch[1].txdata[0], 0..39).await;
+    clock.advance(30);
+    queue_broadcasts(&node, &branch[1].txdata[0], 39..40).await;
     clock.advance(60);
+    let before = slow.with(|s| s.status_calls);
     slow.with(|s| s.request_delay = Some(Duration::from_secs(89)));
     let mut scans = std::pin::pin!(node.follow_broadcasts_during(std::future::pending()));
     assert!(futures::poll!(&mut scans).is_pending());
+    assert_eq!(slow.with(|s| s.status_calls) - before, 4);
     slow.with(|s| s.request_delay = None);
     fast.set_chain(&branch);
     node.poll_round().await;
@@ -508,6 +539,73 @@ async fn forty_due_transactions_leave_room_for_headers_and_resends() {
     );
     round.await;
     assert_eq!(a.with(|s| s.received.len()), 80);
+}
+
+#[tokio::test(start_paused = true)]
+async fn forty_disconnected_watches_reserve_only_four_posts_ahead_of_a_header() {
+    let branch = build_chain(43, 1);
+    let mut old = branch[..=40].to_vec();
+    let txs: Vec<_> = old[1..]
+        .iter()
+        .map(|b| spend(&b.txdata[0], 0, 4000, 1))
+        .collect();
+    old.push(mine(&old[40].header, 41, txs.clone(), 2, REGTEST_BITS));
+    let a = FakeSource::honest("a", &old);
+    let b = FakeSource::honest("b", &old);
+    let mut config = settings(Some((40, old[40].block_hash())));
+    config.requests_per_sec = 1.0;
+    config.burst = 1.0;
+    let clock = Arc::new(ManualClock::new(u64::from(branch[43].header.time)));
+    let node = Node::new(config, vec![a.clone(), b.clone()], clock.clone());
+    node.start().await.unwrap();
+    node.poll_round().await;
+    for tx in &txs {
+        node.broadcast(&tx_hex(tx)).await.unwrap();
+    }
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert!(node.our_mempool().is_empty());
+
+    a.set_chain(&branch[..=42]);
+    b.with(|s| s.fail = Some(SourceError::Transport("offline".into())));
+    node.poll_round().await;
+    assert_eq!(node.our_mempool().len(), 40);
+    a.set_chain(&branch);
+    let headers = a.with(|s| s.header_calls);
+    let mut scan = std::pin::pin!(node.recheck_broadcasts());
+    assert!(futures::poll!(&mut scan).is_pending());
+    // While these four are waiting on the rate limiter, a second scan may
+    // inspect the other watches but must leave their POSTs for a later scan.
+    assert!(futures::poll!(std::pin::pin!(node.recheck_broadcasts())).is_ready());
+    let posts_before_header = async {
+        loop {
+            if a.with(|s| s.header_calls) > headers {
+                return a.with(|s| s.received.len()) - 40;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let ((), (), ahead) = tokio::join!(
+        scan,
+        node.poll_round(),
+        tokio::time::timeout(Duration::from_secs(60), posts_before_header),
+    );
+    assert_eq!(ahead.expect("tip poll must request the new header"), 4);
+    assert_eq!(a.with(|s| s.received.len()), 44);
+
+    // The offline peer keeps the first four rounds open. Give each of the
+    // other watches a turn anyway, in batches of four on subsequent scans.
+    for batch in 2..=10 {
+        clock.advance(15);
+        node.recheck_broadcasts().await;
+        assert_eq!(a.with(|s| s.received.len()), 40 + 4 * batch);
+    }
+    a.with(|s| {
+        assert_eq!(
+            sorted(s.received[..40].to_vec()),
+            sorted(s.received[40..].to_vec())
+        )
+    });
 }
 
 #[tokio::test]
@@ -635,7 +733,6 @@ async fn a_slow_source_cannot_delay_another_sources_resend() {
     b.with(|s| s.mempool.clear());
     a.with(|s| s.request_delay = Some(Duration::from_secs(80)));
     clock.advance(BROADCAST_FIRST_CHECK_SECS);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut check = std::pin::pin!(node.recheck_broadcasts());
     tokio::select! {
         () = &mut check => panic!("slow source answered early"),
@@ -643,9 +740,7 @@ async fn a_slow_source_cannot_delay_another_sources_resend() {
     }
     assert_eq!(b.with(|s| s.received.len()), 2);
     clock.advance(80);
-    tokio::time::timeout_at(deadline, check)
-        .await
-        .expect("the slow status request must end by 30 seconds");
+    check.await;
     a.with(|s| s.request_delay = None);
     clock.advance(trust_issues::node::BROADCAST_RECHECK_SECS - 80 - 1);
     node.recheck_broadcasts().await;

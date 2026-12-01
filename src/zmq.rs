@@ -18,6 +18,14 @@ const HWM: usize = 1000;
 /// rawblock during initial sync). LND fetches any gap over RPC when it sees
 /// a block whose parent it lacks, so the tip must never be the one dropped.
 pub(crate) const MAX_CATCH_UP_BLOCKS: u32 = 16;
+/// Waits between attempts to get a block's verified body (the last is unused).
+/// Short on purpose: later blocks wait behind a retry, and LND fills any gap
+/// over RPC at the next block anyway.
+const BLOCK_RETRY_WAITS: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_millis(1500),
+    std::time::Duration::ZERO,
+];
 
 enum Event {
     Block(BlockHash),
@@ -123,7 +131,23 @@ impl Sockets {
             match event {
                 Event::Block(hash) => {
                     let Some(node) = node.upgrade() else { break };
-                    let Ok(raw) = node.get_block(hash).await else {
+                    // A body can be briefly unavailable (sources slow or rate
+                    // limited): try a few times before giving up on this block, so
+                    // LND isn't left a block behind. Order is kept: later blocks wait.
+                    let mut raw = None;
+                    for (attempt, wait) in BLOCK_RETRY_WAITS.iter().enumerate() {
+                        match node.get_block(hash).await {
+                            Ok(bytes) => {
+                                raw = Some(bytes);
+                                break;
+                            }
+                            Err(_) if attempt + 1 < BLOCK_RETRY_WAITS.len() => {
+                                tokio::time::sleep(*wait).await;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    let Some(raw) = raw else {
                         debug!(%hash,"skipping ZMQ block without a verified body");
                         continue;
                     };
@@ -150,7 +174,9 @@ impl Sockets {
                                 }
                             }
                             _ => {
-                                debug!(%hash,"could not decode verified block for ZMQ transactions")
+                                // Never a block without its transactions first.
+                                debug!(%hash,"could not decode verified block for ZMQ; skipping it");
+                                continue;
                             }
                         }
                     }

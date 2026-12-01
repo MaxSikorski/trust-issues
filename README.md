@@ -9,6 +9,8 @@ Trust Issues stands in for `bitcoind` under a home Lightning node. Instead of do
 
 LND and Core Lightning talk to it as if it were bitcoind.
 
+**Try it yourself:** [docs/try-it.md](docs/try-it.md) — your own checked signet node in one command, then a wallet on it.
+
 > **Status: milestone 1, signet only.** Mainnet and testnet are refused in code. Please don't use it with real money. [What's unsafe](#whats-unsafe-for-real-money) says why.
 
 ## Why I built this

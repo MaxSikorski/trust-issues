@@ -8,7 +8,7 @@ Open the demo and watch three pretend explorers report on the same chain. One hi
 
 ## Level 1 · My own checked node
 
-You'll need git, an internet connection and about 5 GB of free disk space. On a Mac, install Docker Desktop or [OrbStack](https://orbstack.dev/), open it and wait for the engine to start. On Linux, install Docker Engine and its Compose plugin, and check that your user can run Docker. Both platforms need Compose 2.24.4 or later. [Docker Desktop for Mac](https://docs.docker.com/desktop/setup/install/mac-install/) · [Docker Engine for Linux](https://docs.docker.com/engine/install/)
+You'll need git, an internet connection and about 5 GB of free disk space. On a Mac, install Docker Desktop, open it and wait for the engine to start. On Linux, install Docker Engine and its Compose plugin, and check that your user can run Docker. Both platforms need Compose 2.24.4 or later. [Docker Desktop for Mac](https://docs.docker.com/desktop/setup/install/mac-install/) · [Docker Engine for Linux](https://docs.docker.com/engine/install/)
 
 Open Terminal and paste this one line. It downloads Trust Issues, opens the checkout and starts the node.
 

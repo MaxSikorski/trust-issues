@@ -84,6 +84,7 @@ pub const BROADCAST_FIRST_CHECK_SECS: u64 = 60;
 pub const BROADCAST_RECHECK_SECS: u64 = 10 * 60;
 pub const BROADCAST_ALARM_SECS: u64 = 5 * 60;
 pub const BROADCAST_GIVE_UP_SECS: u64 = 14 * 24 * 60 * 60;
+const BROADCAST_REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const BROADCAST_WATCH_DEPTH: u32 = 6;
 const BROADCAST_SCAN_INTERVAL: Duration = Duration::from_secs(15);
 pub const BLOCK_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -260,6 +261,7 @@ struct DownloadSlot {
 }
 
 struct Pending {
+    claim: Arc<futures::lock::Mutex<()>>,
     generation: u64,
     confirmation: Option<BlockHash>,
     next_check: u64,
@@ -342,7 +344,7 @@ pub struct Node {
     ready: AtomicBool,
     blocks: Mutex<BlockCache>,
     pending: Mutex<BTreeMap<Txid, Pending>>,
-    broadcast_scan: futures::lock::Mutex<()>,
+    broadcast_slots: [futures::lock::Mutex<()>; 4],
     next_generation: AtomicU64,
     tip_polled: AtomicBool,
     /// State loaded from disk, used by the next [`Node::start`].
@@ -495,6 +497,22 @@ impl DeepHeaders {
         self.by_height.insert(height, hash);
         self.by_hash.insert(hash, (height, header));
         self.order.push_back(hash);
+    }
+}
+
+fn broadcast_deadline() -> Option<Instant> {
+    crate::time::has_timer().then(|| Instant::now() + BROADCAST_REQUEST_LIMIT)
+}
+
+async fn before<T>(deadline: Option<Instant>, work: impl Future<Output = T>) -> Option<T> {
+    use futures::future::{Either, select};
+    let Some(at) = deadline else {
+        return Some(work.await);
+    };
+    let timer = crate::time::sleep(at.saturating_duration_since(Instant::now()));
+    match select(std::pin::pin!(work), std::pin::pin!(timer)).await {
+        Either::Left((answer, _)) => Some(answer),
+        Either::Right(_) => None,
     }
 }
 
@@ -674,7 +692,7 @@ impl Node {
             ready: AtomicBool::new(false),
             blocks: Mutex::new(BlockCache::default()),
             pending: Mutex::new(BTreeMap::new()),
-            broadcast_scan: Default::default(),
+            broadcast_slots: Default::default(),
             next_generation: AtomicU64::new(0),
             tip_polled: AtomicBool::new(false),
             saved: Mutex::new(None),
@@ -1239,11 +1257,10 @@ impl Node {
         self.call_before(i, None, f).await
     }
 
-    /// [`Node::call`] with an absolute deadline for one wallet RPC: a slot
+    /// [`Node::call`] with an absolute request deadline: a slot
     /// that would only come after it isn't booked (the source answers
     /// `Cooling`, so the caller can try another), and a request isn't sent
-    /// once it has passed. Only call it with a deadline from inside
-    /// `OldBlockDeadline::run`, which ends the wait at the deadline.
+    /// once it has passed. The caller must also end the wait at the deadline.
     async fn call_before<T, F, Fut>(
         &self,
         i: usize,
@@ -1738,6 +1755,7 @@ impl Node {
                 continue;
             }
             pending.entry(b.txid).or_insert_with(|| Pending {
+                claim: Default::default(),
                 generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
                 // Spread overdue entries across four 15-second scans.
                 next_check: now
@@ -1775,6 +1793,7 @@ impl Node {
     }
 
     fn schedule_disconnect(&self, p: &mut Pending) {
+        p.claim = Default::default();
         p.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         p.confirmation = None;
         p.resend = Some(ResendRound::default());
@@ -2672,6 +2691,15 @@ impl Node {
     /// block, not the copy: the body is proven against the header first,
     /// and the solution is inside the coinbase the header commits to.
     async fn fetch_block_from(&self, i: usize, hash: BlockHash) -> Fetched {
+        self.fetch_block_before(i, hash, None).await
+    }
+
+    async fn fetch_block_before(
+        &self,
+        i: usize,
+        hash: BlockHash,
+        deadline: Option<Instant>,
+    ) -> Fetched {
         let entry = InFlightEntry::join(&self.in_flight, hash);
         // Wait our turn, but not for long. Giving up drops our place in the
         // queue (passing any wake-up on), so a stalled download holds up
@@ -2710,7 +2738,7 @@ impl Node {
                 },
             }
         };
-        self.fetch_block_once(i, hash).await
+        self.fetch_block_once(i, hash, deadline).await
         // `_turn`, then `entry`, are dropped here, in that order.
     }
 
@@ -2734,7 +2762,12 @@ impl Node {
         lock(&self.in_flight).len()
     }
 
-    async fn fetch_block_once(&self, i: usize, hash: BlockHash) -> Fetched {
+    async fn fetch_block_once(
+        &self,
+        i: usize,
+        hash: BlockHash,
+        deadline: Option<Instant>,
+    ) -> Fetched {
         // Whoever held the slot before us may have settled it.
         if let Some(raw) = lock(&self.blocks).get(&hash) {
             return Fetched::Verified(raw);
@@ -2748,7 +2781,7 @@ impl Node {
             return Fetched::Verified(raw);
         }
         let Ok(raw) = self
-            .call(i, move |s| async move { s.raw_block(hash).await })
+            .call_before(i, deadline, move |s| async move { s.raw_block(hash).await })
             .await
         else {
             return Fetched::Missing;
@@ -3148,7 +3181,7 @@ impl Node {
             tx_found = Some(tx.clone());
             if let Ok(conf) = self.verified_confirmation(i, txid).await {
                 if our_broadcast && let Some((block, _)) = conf {
-                    if let Some(mined) = self.transaction_in_block(i, txid, block).await {
+                    if let Some(mined) = self.transaction_in_block(i, txid, block, None).await {
                         return Ok((mined, conf));
                     }
                     continue;
@@ -3320,7 +3353,7 @@ impl Node {
             answered,
             accepted,
             errors,
-        } = self.send_broadcast(txid, &hex, &list).await;
+        } = self.send_broadcast(txid, &hex, &list, None).await;
         info!(%txid, tried = answered.len(), accepted, "broadcast finished");
         if accepted > 0 {
             let now = self.clock.now();
@@ -3333,6 +3366,7 @@ impl Node {
             pending.insert(
                 txid,
                 Pending {
+                    claim: Default::default(),
                     generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
                     next_check: now.saturating_add(BROADCAST_FIRST_CHECK_SECS),
                     needs_restore_check: false,
@@ -3354,11 +3388,20 @@ impl Node {
         }))
     }
 
-    async fn send_broadcast(&self, txid: Txid, hex: &str, list: &[usize]) -> BroadcastSends {
-        let results = join_all(
-            list.iter()
-                .map(|&i| self.call(i, move |s| async move { s.broadcast(hex).await })),
-        )
+    async fn send_broadcast(
+        &self,
+        txid: Txid,
+        hex: &str,
+        list: &[usize],
+        deadline: Option<Instant>,
+    ) -> BroadcastSends {
+        let results = join_all(list.iter().map(|&i| async move {
+            let post =
+                self.call_before(i, deadline, move |s| async move { s.broadcast(hex).await });
+            before(deadline, post)
+                .await
+                .unwrap_or(Err(SourceError::Cooling))
+        }))
         .await;
         // A transport failure can happen before a POST reaches the explorer.
         // Only a source response establishes that the final send was tried.
@@ -3400,12 +3443,12 @@ impl Node {
         }
     }
 
-    /// One scan at a time, with at most four transactions using source budgets.
+    /// Claim each due generation once, including while waiting for a source slot.
     pub async fn recheck_broadcasts(&self) {
-        let scan = self.broadcast_scan.try_lock();
         let now = self.now();
         let ready = self.is_ready();
         let mut due = Vec::new();
+        let mut newest_first_check = None;
         for (&txid, p) in lock(&self.pending).iter_mut() {
             if p.confirmation.is_some() {
                 continue;
@@ -3414,59 +3457,91 @@ impl Node {
             if p.last_seen < MIN_AGREEING && age >= BROADCAST_ALARM_SECS {
                 self.broadcast_alarm(txid, p.last_seen, age);
             }
-            if scan.is_none() {
-                // A long scan owns the requests, but the alarm still has a deadline.
-                continue;
-            }
             if ready
                 && !p.needs_restore_check
                 && age >= BROADCAST_GIVE_UP_SECS
                 && p.resend.as_ref().is_none_or(|r| !r.final_send)
             {
+                p.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                p.claim = Default::default();
                 p.resend = Some(ResendRound {
                     final_send: true,
                     answered: BTreeSet::new(),
                 });
             }
-            if p.resend.is_some() || now >= p.next_check {
-                due.push((txid, p.generation));
+            if (p.resend.is_some() || now >= p.next_check)
+                && let Some(claim) = p.claim.try_lock_owned()
+            {
+                let first_check = p.checks == 0 && !p.needs_restore_check && p.resend.is_none();
+                if first_check
+                    && now.saturating_sub(p.next_check) <= BROADCAST_SCAN_INTERVAL.as_secs()
+                {
+                    newest_first_check = newest_first_check.max(Some(p.generation));
+                }
+                due.push((txid, p.generation, claim, p.resend.is_some()));
             }
         }
-        futures::stream::iter(due)
-            .for_each_concurrent(4, |(txid, generation)| {
-                self.check_broadcast(txid, generation)
-            })
-            .await;
+        // Reserve one of the four slots for a fresh RPC's first follow-up.
+        // A scan with a large backlog can only use it for its newest arrival.
+        let mut checks = FuturesUnordered::new();
+        for (txid, generation, claim, resend) in due {
+            checks.push(async move {
+                let _claim = claim;
+                let slots = if Some(generation) == newest_first_check {
+                    &self.broadcast_slots[..]
+                } else {
+                    &self.broadcast_slots[..3]
+                };
+                let _slot = if resend {
+                    None
+                } else {
+                    Some(
+                        futures::future::select_all(slots.iter().rev().map(|s| s.lock()))
+                            .await
+                            .0,
+                    )
+                };
+                self.check_broadcast(txid, generation).await;
+            });
+        }
+        while checks.next().await.is_some() {}
     }
 
     async fn check_broadcast(&self, txid: Txid, generation: u64) {
         let list = self.usable_list();
-        let (hex, resend) = {
+        let started = self.now();
+        let (hex, resend, status_sources) = {
             let pending = lock(&self.pending);
             let Some(p) = pending.get(&txid).filter(|p| p.generation == generation) else {
                 return;
             };
-            (
-                p.hex.clone(),
-                p.resend.as_ref().map(|round| {
-                    list.iter()
-                        .copied()
-                        .filter(|i| !round.answered.contains(i))
-                        .collect::<Vec<_>>()
-                }),
-            )
+            let (post, mut check): (Vec<_>, Vec<_>) = list
+                .iter()
+                .copied()
+                .partition(|i| p.resend.as_ref().is_some_and(|r| !r.answered.contains(i)));
+            // A peer that already got its disconnect POST still needs regular
+            // status checks while another peer's POST keeps failing.
+            if p.resend.as_ref().is_some_and(|r| r.final_send) {
+                check.clear();
+            }
+            (p.hex.clone(), post, check)
         };
-        let started = self.now();
-        if let Some(sources) = resend {
-            let sends = self.send_broadcast(txid, &hex, &sources).await;
-            let mut pending = lock(&self.pending);
-            let Some(p) = pending
-                .get_mut(&txid)
-                .filter(|p| p.generation == generation)
-            else {
-                return;
-            };
-            let round = p.resend.as_mut().expect("same resend generation");
+        let ready = self.is_ready();
+        let checks = join_all(
+            status_sources
+                .into_iter()
+                .map(|i| self.check_broadcast_source(i, txid, generation, &hex, ready)),
+        );
+        let posts = self.send_broadcast(txid, &hex, &resend, broadcast_deadline());
+        let (sends, sightings) = futures::join!(posts, checks);
+        let mut pending = lock(&self.pending);
+        let Some(p) = pending
+            .get_mut(&txid)
+            .filter(|p| p.generation == generation && p.confirmation.is_none())
+        else {
+            return;
+        };
+        if let Some(round) = &mut p.resend {
             round.answered.extend(sends.answered);
             let all_answered = !list.is_empty() && list.iter().all(|i| round.answered.contains(i));
             if round.final_send {
@@ -3480,38 +3555,28 @@ impl Node {
                     self.set_alarm(&format!("broadcast-gave-up:{txid}"), AlarmLevel::Warning,
                         format!("gave up broadcasting transaction {txid} after 14 days; no source accepted the final send"));
                 }
-            } else if all_answered {
+                return;
+            }
+            if all_answered {
                 p.resend = None;
                 p.next_check = started.saturating_add(BROADCAST_FIRST_CHECK_SECS);
+                return;
             }
-            return;
         }
-
-        let ready = self.is_ready();
-        let sightings = join_all(
-            list.into_iter()
-                .map(|i| self.check_broadcast_source(i, txid, generation, &hex, ready)),
-        )
-        .await;
         if sightings.iter().all(Option::is_none) {
             return;
         }
-        let seen = sightings
-            .iter()
-            .filter(|known| **known == Some(true))
-            .count();
-        let mut pending = lock(&self.pending);
-        if let Some(p) = pending
-            .get_mut(&txid)
-            .filter(|p| p.generation == generation && p.confirmation.is_none())
-        {
-            p.checks = p.checks.saturating_add(1);
-            p.last_check = started;
-            p.next_check = started.saturating_add(BROADCAST_RECHECK_SECS);
-            p.needs_restore_check = !ready;
-            p.last_seen = seen;
-            self.broadcast_alarm(txid, seen, self.now().saturating_sub(p.first_sent));
-        }
+        let seen = sends.accepted
+            + sightings
+                .iter()
+                .filter(|known| **known == Some(true))
+                .count();
+        p.checks = p.checks.saturating_add(1);
+        p.last_check = started;
+        p.next_check = started.saturating_add(BROADCAST_RECHECK_SECS);
+        p.needs_restore_check = !ready;
+        p.last_seen = seen;
+        self.broadcast_alarm(txid, seen, self.now().saturating_sub(p.first_sent));
     }
 
     /// A txid proof alone cannot identify the mined witness. Take the bytes
@@ -3521,8 +3586,10 @@ impl Node {
         i: usize,
         txid: Txid,
         block: BlockHash,
+        deadline: Option<Instant>,
     ) -> Option<Transaction> {
-        let Fetched::Verified(raw) = self.fetch_block_from(i, block).await else {
+        let fetch = self.fetch_block_before(i, block, deadline);
+        let Fetched::Verified(raw) = before(deadline, fetch).await? else {
             return None;
         };
         deserialize::<bitcoin::Block>(&raw)
@@ -3582,10 +3649,9 @@ impl Node {
         hex: &str,
         ready: bool,
     ) -> Option<bool> {
-        match self
-            .call(i, move |s| async move { s.tx_status(txid).await })
-            .await
-        {
+        let deadline = broadcast_deadline();
+        let status = self.call_before(i, deadline, move |s| async move { s.tx_status(txid).await });
+        match before(deadline, status).await? {
             Ok(st) => {
                 if ready
                     && st.confirmed
@@ -3593,7 +3659,9 @@ impl Node {
                     && self.read_chain().is_best(&block)
                     && let Ok(raw) = Vec::<u8>::from_hex(hex)
                     && verify_tx(&raw, txid).is_ok()
-                    && let Some(tx) = self.transaction_in_block(i, txid, block).await
+                    && let Some(tx) = self
+                        .transaction_in_block(i, txid, block, broadcast_deadline())
+                        .await
                 {
                     self.record_confirmation(txid, generation, block, tx);
                 }
@@ -3606,7 +3674,10 @@ impl Node {
                 {
                     return None;
                 }
-                let accepted = self.send_broadcast(txid, hex, &[i]).await.accepted;
+                let accepted = self
+                    .send_broadcast(txid, hex, &[i], broadcast_deadline())
+                    .await
+                    .accepted;
                 if accepted > 0 {
                     info!(%txid, source = %self.name(i), "re-sent broadcast to a source that didn't have it");
                 }

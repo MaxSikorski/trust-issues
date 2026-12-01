@@ -124,11 +124,12 @@ pub struct HeaderChain {
     old_best: Vec<BlockHash>,
     /// Headers below the checkpoint, proven by hash: `walked[0]` is the
     /// checkpoint's parent, each next one the parent of the one before
-    /// (see [`HeaderChain::walk_back_next`]). At most `base_height -
-    /// walk_stop` of them (2015 on signet), 80 bytes each.
+    /// (see [`HeaderChain::walk_back_next_deep`]).
     walked: Vec<Header>,
-    /// The lowest height the walk back goes to.
+    /// The lowest height the consensus rules need.
     walk_stop: u32,
+    /// The lowest height to keep walking to for wallet requests.
+    deep_stop: u32,
 }
 
 /// How many headers below the checkpoint the median-time-past rule needs.
@@ -178,6 +179,7 @@ impl HeaderChain {
             old_best: Vec::new(),
             walked: Vec::new(),
             walk_stop,
+            deep_stop: walk_stop,
         }
     }
 
@@ -214,6 +216,17 @@ impl HeaderChain {
 
     pub fn header(&self, hash: &BlockHash) -> Option<Header> {
         self.entries.get(hash).map(|e| e.header)
+    }
+
+    /// A locally proven header by height, including those below the checkpoint.
+    pub fn header_at(&self, height: u32) -> Option<Header> {
+        if height < self.base_height {
+            return self
+                .walked
+                .get((self.base_height - 1 - height) as usize)
+                .copied();
+        }
+        self.hash_at(height).and_then(|hash| self.header(&hash))
     }
 
     /// Height of any known header, on the best chain or a side branch.
@@ -293,26 +306,51 @@ impl HeaderChain {
     /// is proven by hashing it. Any single source will do, and one that
     /// serves a header with another hash is caught lying.
     pub fn walk_back_next(&self) -> Option<(u32, BlockHash)> {
-        if self.walked.len() as u32 >= self.base_height - self.walk_stop {
+        if self.walk_back_done() {
             return None;
         }
-        let height = self.base_height - 1 - self.walked.len() as u32;
+        self.walk_back_next_deep()
+    }
+
+    /// Whether all headers needed for the consensus rules have been proven.
+    pub fn walk_back_done(&self) -> bool {
+        self.headers_proven_from() <= self.walk_stop
+    }
+
+    /// Lowest height for which we hold a continuous run of headers to the tip.
+    pub fn headers_proven_from(&self) -> u32 {
+        self.base_height - self.walked.len() as u32
+    }
+
+    /// Request older headers while keeping the required walk and all proven headers.
+    pub fn set_walk_floor(&mut self, floor: u32) {
+        self.deep_stop = floor.min(self.walk_stop).min(self.headers_proven_from());
+    }
+
+    pub fn walk_floor(&self) -> u32 {
+        self.deep_stop
+    }
+
+    pub fn deep_walk_done(&self) -> bool {
+        self.headers_proven_from() == self.deep_stop
+    }
+
+    /// The next parent needed for consensus or wallet history.
+    pub fn walk_back_next_deep(&self) -> Option<(u32, BlockHash)> {
+        if self.deep_walk_done() {
+            return None;
+        }
         let child = self
             .walked
             .last()
             .unwrap_or(&self.entries[&self.base_hash].header);
-        Some((height, child.prev_blockhash))
+        Some((self.headers_proven_from() - 1, child.prev_blockhash))
     }
 
-    /// Whether the walk back from the checkpoint is done.
-    pub fn walk_back_done(&self) -> bool {
-        self.walk_back_next().is_none()
-    }
-
-    /// Add the header [`HeaderChain::walk_back_next`] asked for. Refused
+    /// Add the header [`HeaderChain::walk_back_next_deep`] asked for. Refused
     /// (and nothing changes) unless it hashes to exactly that.
     pub fn add_walked(&mut self, header: Header) -> Result<(), String> {
-        let Some((height, hash)) = self.walk_back_next() else {
+        let Some((height, hash)) = self.walk_back_next_deep() else {
             return Err("the walk back from the checkpoint is already done".into());
         };
         if header.block_hash() != hash {
@@ -338,7 +376,7 @@ impl HeaderChain {
 
     /// The hash of the walked header at `height`, if the walk got there.
     pub fn walked_hash_at(&self, height: u32) -> Option<BlockHash> {
-        let i = self.base_height.checked_sub(height + 1)? as usize;
+        let i = self.base_height.checked_sub(1)?.checked_sub(height)? as usize;
         if i >= self.walked.len() {
             return None;
         }
@@ -363,7 +401,7 @@ impl HeaderChain {
             .walked
             .last()
             .unwrap_or(&self.entries[&self.base_hash].header);
-        let lowest_height = self.base_height - self.walked.len() as u32;
+        let lowest_height = self.headers_proven_from();
         (height + 1 == lowest_height).then_some(lowest.prev_blockhash)
     }
 
@@ -380,7 +418,7 @@ impl HeaderChain {
             .walked
             .last()
             .unwrap_or(&self.entries[&self.base_hash].header);
-        let lowest_height = self.base_height - self.walked.len() as u32;
+        let lowest_height = self.headers_proven_from();
         (lowest.prev_blockhash == *hash && lowest_height > 0).then(|| lowest_height - 1)
     }
 

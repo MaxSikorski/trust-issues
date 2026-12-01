@@ -766,12 +766,13 @@ fn negotiate(offer: &Value) -> Result<Option<&'static str>, RpcError> {
 
 async fn single_header(node: &Node, height: u32) -> Result<Value, RpcError> {
     let local = node.with_chain(|chain| {
-        (height >= chain.base_height())
-            .then(|| chain.hash_at(height).and_then(|hash| chain.header(&hash)))
-    });
+        if height > chain.tip_height() {
+            return Err(RpcError::new(1, "block height out of range"));
+        }
+        Ok(chain.header_at(height))
+    })?;
     let header = match local {
-        Some(Some(header)) => header,
-        Some(None) => return Err(RpcError::new(1, "block height out of range")),
+        Some(header) => header,
         None => node.old_header_for_electrum(height).await?,
     };
     Ok(json!(header_hex(&header)))
@@ -779,18 +780,29 @@ async fn single_header(node: &Node, height: u32) -> Result<Value, RpcError> {
 
 fn header_range(node: &Node, start: u32, count: u32) -> Result<Value, RpcError> {
     let headers = node.with_chain(|chain| {
-        if start < chain.base_height() {
+        let lowest = chain.headers_proven_from();
+        if count > 0 && start < lowest {
+            if start < chain.walk_floor() || chain.deep_walk_done() {
+                return Err(RpcError::new(
+                    1,
+                    format!(
+                        "this server serves headers from height {lowest} only (see electrum_headers_from)"
+                    ),
+                ));
+            }
+            let remaining = lowest - start;
             return Err(RpcError::new(
                 1,
-                "header ranges below the checkpoint are not supported yet",
+                format!(
+                    "headers below height {lowest} are still being checked ({remaining} to go); try again later"
+                ),
             ));
         }
         (start..=chain.tip_height())
             .take(count as usize)
             .map(|height| {
                 chain
-                    .hash_at(height)
-                    .and_then(|hash| chain.header(&hash))
+                    .header_at(height)
                     .ok_or_else(|| RpcError::new(1, "header unavailable"))
             })
             .collect::<Result<Vec<_>, _>>()

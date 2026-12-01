@@ -170,6 +170,52 @@ async fn a_restarted_node_resumes_from_its_saved_state() {
 }
 
 #[tokio::test]
+async fn a_restart_keeps_headers_proven_below_the_new_floor() {
+    let blocks = build_chain(20, 1);
+    let sources = [source("a", &blocks), source("b", &blocks)];
+    let node = |floor| {
+        let mut cfg = settings(Some((20, blocks[20].block_hash())));
+        cfg.electrum_headers_from = floor;
+        Node::new(
+            cfg,
+            vec![sources[0].clone(), sources[1].clone()],
+            Arc::new(ManualClock::new(blocks[20].header.time.into())),
+        )
+    };
+    let original = node(Some(3));
+    original.tick().await;
+    let saved = original.save_state().unwrap();
+    let decoded = state::decode(&saved).unwrap();
+    assert_eq!(decoded.walked.len(), 17);
+    for floor in [Some(12), None] {
+        let restored = node(floor);
+        let before = header_calls(&[&sources[0], &sources[1]]);
+        restored.load_state(&saved).unwrap();
+        restored.tick().await;
+        assert_eq!(header_calls(&[&sources[0], &sources[1]]), before);
+        assert_eq!(restored.status()["headers_proven_from"], 3);
+        assert_eq!(
+            restored.status()["headers_wanted_from"],
+            serde_json::json!(floor.map(|_| 3))
+        );
+        assert_eq!(
+            state::decode(&restored.save_state().unwrap())
+                .unwrap()
+                .walked,
+            decoded.walked
+        );
+    }
+    let restored = node(Some(0));
+    restored.load_state(&saved).unwrap();
+    restored.start().await.unwrap();
+    assert_eq!(restored.status()["headers_proven_from"], 3);
+    let before = header_calls(&[&sources[0], &sources[1]]);
+    restored.tick().await;
+    assert_eq!(restored.status()["headers_proven_from"], 0);
+    assert_eq!(header_calls(&[&sources[0], &sources[1]]) - before, 2);
+}
+
+#[tokio::test]
 async fn a_pending_broadcast_survives_a_restart() {
     let blocks = slow_chain(30);
     let (a, b) = (source("a", &blocks), source("b", &blocks));

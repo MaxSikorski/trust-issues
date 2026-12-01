@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use crate::time::Instant;
@@ -26,7 +26,7 @@ use crate::chain::{ChainError, HeaderChain, derive_target};
 use crate::fees;
 use crate::limits::{BACKOFF_CAP, TokenBucket, backoff};
 use crate::proof::{coinbase_height_is, verify_block_for, verify_merkle_branch, verify_tx};
-use crate::source::{FeeMap, Source, SourceError};
+use crate::source::{FeeMap, Source, SourceError, TxStatus};
 
 /// How deep below the agreed tip a bootstrap checkpoint is taken.
 pub const BOOTSTRAP_DEPTH: u32 = 6;
@@ -86,6 +86,7 @@ pub const BROADCAST_FIRST_CHECK_SECS: u64 = 60;
 pub const BROADCAST_RECHECK_SECS: u64 = 10 * 60;
 pub const BROADCAST_ALARM_SECS: u64 = 5 * 60;
 pub const BROADCAST_GIVE_UP_SECS: u64 = 14 * 24 * 60 * 60;
+const BROADCAST_SHARE_LIMIT: Duration = Duration::from_secs(30);
 const BROADCAST_WATCH_DEPTH: u32 = 6;
 const BROADCAST_SCAN_INTERVAL: Duration = Duration::from_secs(15);
 pub const BLOCK_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -170,6 +171,8 @@ pub const RPC_VERIFY_ERROR: i32 = -25;
 pub const RPC_VERIFY_REJECTED: i32 = -26;
 pub const RPC_VERIFY_ALREADY_IN_CHAIN: i32 = -27;
 pub const RPC_IN_WARMUP: i32 = -28;
+
+const ALREADY_CONFIRMED_MESSAGE: &str = "Transaction outputs already in utxo set";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AlarmLevel {
@@ -435,7 +438,8 @@ struct Pending {
     // A disconnect or expiry calls for a POST even if the index says confirmed.
     resend: Option<ResendRound>,
     last_seen: usize,
-    hex: String,
+    hex: Arc<str>,
+    posts: Arc<BroadcastPosts>,
     first_sent: u64,
     last_check: u64,
     checks: u32,
@@ -451,7 +455,34 @@ struct ResendRound {
 struct BroadcastSends {
     answered: BTreeSet<usize>,
     accepted: usize,
+    already_confirmed: usize,
     errors: Vec<RpcError>,
+}
+
+// Shared by RPCs and follow-ups for this transaction. A disconnect starts
+// with a fresh book, so even a POST still in flight on the old branch is isolated.
+#[derive(Default)]
+struct BroadcastPosts {
+    // Compared and updated under the pending lock. Kept here so an expired
+    // entry's outstanding callers still agree on the newest accepted submission.
+    last_submission: AtomicU64,
+    sources: Mutex<HashMap<(usize, Arc<str>), InFlightPost>>,
+}
+
+type PostSlot = futures::lock::Mutex<Option<PostAnswer>>;
+
+struct InFlightPost {
+    slot: Weak<PostSlot>,
+    started: Instant,
+}
+
+#[derive(Clone)]
+enum PostAnswer {
+    Accepted,
+    AlreadyConfirmed,
+    Refused(RpcError),
+    Unavailable(RpcError),
+    WrongTxid,
 }
 
 #[derive(Default)]
@@ -509,9 +540,13 @@ pub struct Node {
     ready: AtomicBool,
     blocks: Mutex<BlockCache>,
     pending: Mutex<BTreeMap<Txid, Pending>>,
+    // Shares explicit sends while there is no pending entry (before the first
+    // acceptance, or when expiry finishes before an overlapping renewal).
+    starting_posts: Mutex<HashMap<Txid, Weak<BroadcastPosts>>>,
     broadcast_slots: [futures::lock::Mutex<()>; 4],
     resend_slots: [futures::lock::Mutex<()>; 4],
     next_generation: AtomicU64,
+    next_submission: AtomicU64,
     tip_polled: AtomicBool,
     /// State loaded from disk, used by the next [`Node::start`].
     saved: Mutex<Option<crate::state::SavedState>>,
@@ -858,9 +893,11 @@ impl Node {
             ready: AtomicBool::new(false),
             blocks: Mutex::new(BlockCache::default()),
             pending: Mutex::new(BTreeMap::new()),
+            starting_posts: Default::default(),
             broadcast_slots: Default::default(),
             resend_slots: Default::default(),
             next_generation: AtomicU64::new(0),
+            next_submission: AtomicU64::new(1),
             tip_polled: AtomicBool::new(false),
             saved: Mutex::new(None),
             restored: AtomicBool::new(false),
@@ -1320,7 +1357,9 @@ impl Node {
                 }
                 Ok(_) => self.mark_bad(
                     i,
-                    format!("served a header that doesn't hash to {hash} (height {height})"),
+                    format!(
+                        "served a header that doesn't hash to the requested block (height {height})"
+                    ),
                 ),
                 Err(_) => {}
             }
@@ -1491,14 +1530,18 @@ impl Node {
                 st.last_error = Some(e.to_string());
                 warn!(source = %h.source.name(), wait_secs = d.as_secs(), "rate limited; backing off");
             }
-            Err(e @ (SourceError::Transport(_) | SourceError::Http { status: 500.., .. })) => {
+            Err(
+                e @ (SourceError::Transport(_)
+                | SourceError::Http { status: 500.., .. }
+                | SourceError::BroadcastRejected { status: 500.., .. }),
+            ) => {
                 st.failures += 1;
                 let d = backoff(st.failures, (self.settings.jitter)());
                 // Never shorten a longer wait another answer asked for.
                 st.cooling_until = st.cooling_until.max(Some(Instant::now() + d));
                 st.last_error = Some(e.to_string());
             }
-            Err(e @ SourceError::Http { .. }) => {
+            Err(e @ (SourceError::Http { .. } | SourceError::BroadcastRejected { .. })) => {
                 // It answered (for example a broadcast rejection): reachable.
                 st.failures = 0;
                 st.last_ok = Some(now);
@@ -1946,7 +1989,8 @@ impl Node {
                 resend: None,
                 last_seen: 0,
                 confirmation: None,
-                hex: b.raw.to_lower_hex_string(),
+                hex: b.raw.to_lower_hex_string().into(),
+                posts: Default::default(),
                 first_sent: b.first_sent,
                 last_check: b.last_check,
                 checks: b.checks,
@@ -1976,6 +2020,7 @@ impl Node {
     fn schedule_disconnect(&self, p: &mut Pending) {
         p.claim = Default::default();
         p.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        p.posts = Default::default();
         p.confirmation = None;
         p.resend = Some(ResendRound::default());
         p.last_seen = 0;
@@ -2055,7 +2100,10 @@ impl Node {
                     }
                     return Ok(h);
                 }
-                Ok(_) => self.mark_bad(i, format!("served a header that doesn't hash to {hash}")),
+                Ok(_) => self.mark_bad(
+                    i,
+                    "served a header that doesn't hash to the requested block".into(),
+                ),
                 Err(_) => {}
             }
         }
@@ -2494,7 +2542,10 @@ impl Node {
                 Err(_) => return None,
             };
             if hdr.block_hash() != cur {
-                self.mark_bad(i, format!("served a header that doesn't hash to {cur}"));
+                self.mark_bad(
+                    i,
+                    "served a header that doesn't hash to the requested block".into(),
+                );
                 return None;
             }
             let parent = hdr.prev_blockhash;
@@ -2726,7 +2777,7 @@ impl Node {
                     self.mark_bad(
                         i,
                         format!(
-                            "served a header that doesn't hash to {hash} (height {height}, below our checkpoint)"
+                            "served a header that doesn't hash to the requested block (height {height}, below our checkpoint)"
                         ),
                     );
                 }
@@ -2975,9 +3026,16 @@ impl Node {
 
     /// Synced = started, at least two healthy sources, and the tip isn't stale.
     pub fn is_synced(&self) -> bool {
+        self.synced_with_chain(&self.read_chain())
+    }
+
+    fn synced_with_chain(&self, chain: &HeaderChain) -> bool {
         self.is_ready()
             && self.healthy_count() >= MIN_AGREEING
-            && self.tip_age() < TIP_CRITICAL_SECS
+            && self
+                .now()
+                .saturating_sub(u64::from(chain.tip_header().time))
+                < TIP_CRITICAL_SECS
             && (!self.restored.load(Ordering::SeqCst) || self.following_us() >= MIN_AGREEING)
     }
 
@@ -3306,16 +3364,32 @@ impl Node {
         }
     }
 
+    async fn tx_status(&self, i: usize, txid: Txid) -> Result<TxStatus, SourceError> {
+        self.call(i, move |s| async move {
+            s.tx_status(txid).await.map_err(|e| match e {
+                SourceError::Http { status, .. } => SourceError::Http {
+                    status,
+                    body: "transaction status request failed".into(),
+                },
+                SourceError::Invalid(_) => {
+                    SourceError::Invalid("invalid transaction status".into())
+                }
+                SourceError::Transport(_) => {
+                    SourceError::Transport("transaction status request failed".into())
+                }
+                other => other,
+            })
+        })
+        .await
+    }
+
     /// Ask source `i` where `txid` confirmed, and check its merkle proof against our headers.
     async fn verified_confirmation(
         &self,
         i: usize,
         txid: Txid,
     ) -> Result<Option<(BlockHash, u32)>, ()> {
-        let status = self
-            .call(i, move |s| async move { s.tx_status(txid).await })
-            .await
-            .map_err(|_| ())?;
+        let status = self.tx_status(i, txid).await.map_err(|_| ())?;
         if !status.confirmed {
             return Ok(None);
         }
@@ -3551,12 +3625,39 @@ impl Node {
 
     /// Send to every usable source at once. Success if any accepts.
     pub async fn broadcast(&self, hex: &str) -> Result<Txid, RpcError> {
+        let submission = self.next_submission.fetch_add(1, Ordering::Relaxed);
         let hex = hex.trim().to_ascii_lowercase();
         let bytes = Vec::<u8>::from_hex(&hex)
             .map_err(|_| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
         let tx: Transaction = deserialize(&bytes)
             .map_err(|_| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
         let txid = tx.compute_txid();
+        let hex: Arc<str> = hex.into();
+        let (posts, watched) = {
+            let chain = self.read_chain();
+            let pending = lock(&self.pending);
+            if let Some(p) = pending.get(&txid) {
+                if p.confirmation.is_some_and(|block| chain.is_best(&block))
+                    && self.synced_with_chain(&chain)
+                {
+                    return Err(RpcError::new(
+                        RPC_VERIFY_ALREADY_IN_CHAIN,
+                        "Transaction already in block chain",
+                    ));
+                }
+                (p.posts.clone(), p.confirmation.is_some())
+            } else {
+                let mut starting = lock(&self.starting_posts);
+                starting.retain(|_, posts| posts.strong_count() > 0);
+                let slot = starting.entry(txid).or_default();
+                let posts = slot.upgrade().unwrap_or_else(|| {
+                    let posts = Arc::new(BroadcastPosts::default());
+                    *slot = Arc::downgrade(&posts);
+                    posts
+                });
+                (posts, false)
+            }
+        };
         let list = self.usable_list();
         if list.is_empty() {
             return Err(RpcError::new(
@@ -3564,88 +3665,238 @@ impl Node {
                 "no usable source to broadcast to",
             ));
         }
-        let BroadcastSends {
-            answered,
-            accepted,
-            errors,
-        } = self.send_broadcast(txid, &hex, &list).await;
-        info!(%txid, tried = answered.len(), accepted, "broadcast finished");
-        if accepted > 0 {
-            let now = self.clock.now();
-            let mut pending = lock(&self.pending);
-            // An RPC renewal can supply a different witness for the same txid.
-            // Keep the bytes already proven in the confirming block.
-            if pending.get(&txid).is_some_and(|p| p.confirmation.is_some()) {
-                return Ok(txid);
+        let sends = self.send_broadcast(txid, &hex, &posts, &list).await;
+        info!(%txid, tried = sends.answered.len(), accepted = sends.accepted, "broadcast finished");
+        if sends.accepted == 0 {
+            if sends.already_confirmed >= MIN_AGREEING {
+                return Err(RpcError::new(
+                    RPC_VERIFY_ALREADY_IN_CHAIN,
+                    ALREADY_CONFIRMED_MESSAGE,
+                ));
             }
-            pending.insert(
-                txid,
-                Pending {
-                    claim: Default::default(),
-                    generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
-                    next_check: now.saturating_add(BROADCAST_FIRST_CHECK_SECS),
-                    needs_restore_check: false,
-                    resend: None,
-                    last_seen: 0,
-                    confirmation: None,
-                    hex,
-                    first_sent: now,
-                    last_check: now,
-                    checks: 0,
-                },
-            );
-            self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
-            self.clear_alarm(&format!("broadcast-gave-up:{txid}"));
+            if sends.already_confirmed > 0 {
+                return Err(RpcError::new(RPC_VERIFY_ERROR, "missing inputs"));
+            }
+            return Err(most_common(sends.errors).unwrap_or_else(|| {
+                RpcError::new(RPC_VERIFY_REJECTED, "no source accepted the transaction")
+            }));
+        }
+
+        let mut pending = lock(&self.pending);
+        let now = self.now();
+        let mut next_check = now.saturating_add(BROADCAST_FIRST_CHECK_SECS);
+        let mut resend = None;
+        if submission
+            < posts
+                .last_submission
+                .fetch_max(submission, Ordering::Relaxed)
+        {
             return Ok(txid);
         }
-        Err(most_common(errors).unwrap_or_else(|| {
-            RpcError::new(RPC_VERIFY_REJECTED, "no source accepted the transaction")
-        }))
+        if let Some(p) = pending.get_mut(&txid) {
+            // A disconnect replaces the shared POST set.
+            if !Arc::ptr_eq(&posts, &p.posts) {
+                return Ok(txid);
+            }
+            if p.confirmation.is_some() {
+                if watched {
+                    p.first_sent = now;
+                }
+                return Ok(txid);
+            }
+            // A renewal cannot discharge the mandatory disconnect POSTs.
+            if p.hex == hex && p.resend.as_ref().is_some_and(|r| !r.final_send) {
+                p.first_sent = now;
+                self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+                return Ok(txid);
+            }
+            // Keep the first check due even if a sweeper keeps renewing.
+            if p.checks == 0 && p.hex == hex && p.claim.try_lock().is_some() {
+                next_check = next_check.min(p.next_check);
+            }
+            resend = p.resend.take().filter(|r| !r.final_send);
+            // A replacement witness needs its own mandatory POSTs.
+            if let Some(round) = &mut resend {
+                round.answered.clear();
+            }
+        } else {
+            let mut starting = lock(&self.starting_posts);
+            if !starting
+                .get(&txid)
+                .is_some_and(|s| s.ptr_eq(&Arc::downgrade(&posts)))
+            {
+                return Ok(txid);
+            }
+            starting.remove(&txid);
+        }
+        pending.insert(
+            txid,
+            Pending {
+                claim: Default::default(),
+                generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
+                next_check,
+                needs_restore_check: false,
+                resend,
+                last_seen: 0,
+                confirmation: None,
+                hex,
+                posts,
+                first_sent: now,
+                last_check: now,
+                checks: 0,
+            },
+        );
+        self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+        self.clear_alarm(&format!("broadcast-gave-up:{txid}"));
+        Ok(txid)
     }
 
-    async fn send_broadcast(&self, txid: Txid, hex: &str, list: &[usize]) -> BroadcastSends {
+    async fn send_broadcast(
+        &self,
+        txid: Txid,
+        hex: &Arc<str>,
+        posts: &BroadcastPosts,
+        list: &[usize],
+    ) -> BroadcastSends {
         let results = join_all(
             list.iter()
-                .map(|&i| self.call(i, move |s| async move { s.broadcast(hex).await })),
+                .map(|&i| self.post_to_source(txid, hex, posts, i)),
         )
         .await;
-        // A transport failure can happen before a POST reaches the explorer.
-        // Only a source response establishes that the final send was tried.
-        let mut answered = BTreeSet::new();
-        let mut accepted = 0;
-        let mut errors: Vec<RpcError> = Vec::new();
-        for (&i, r) in list.iter().zip(results) {
-            if !matches!(
-                r,
-                Err(SourceError::Cooling
-                    | SourceError::RateLimited { .. }
-                    | SourceError::Transport(_))
-            ) {
-                answered.insert(i);
+        let mut sends = BroadcastSends {
+            answered: Default::default(),
+            accepted: 0,
+            already_confirmed: 0,
+            errors: Vec::new(),
+        };
+        for (&i, answer) in list.iter().zip(results) {
+            if !matches!(answer, PostAnswer::Unavailable(_)) {
+                sends.answered.insert(i);
             }
-            match r {
-                Ok(t) if t == txid => accepted += 1,
-                Ok(t) => self.mark_bad(
-                    i,
-                    format!("answered broadcast of {txid} with a different txid {t}"),
-                ),
-                Err(SourceError::Http { body, .. }) => {
-                    let e = parse_reject(&body);
-                    if e.message.contains("already-in-mempool")
-                        || e.message.contains("txn-already-known")
-                    {
-                        accepted += 1;
-                    } else {
-                        errors.push(e);
-                    }
+            match answer {
+                PostAnswer::Accepted if self.usable(i, self.now()) => sends.accepted += 1,
+                PostAnswer::AlreadyConfirmed if self.usable(i, self.now()) => {
+                    sends.already_confirmed += 1;
                 }
-                Err(e) => errors.push(RpcError::new(RPC_MISC_ERROR, e.to_string())),
+                PostAnswer::Refused(e) | PostAnswer::Unavailable(e) => sends.errors.push(e),
+                _ => {}
             }
         }
-        BroadcastSends {
-            answered,
-            accepted,
-            errors,
+        sends
+    }
+
+    async fn post_to_source(
+        &self,
+        txid: Txid,
+        hex: &Arc<str>,
+        posts: &BroadcastPosts,
+        i: usize,
+    ) -> PostAnswer {
+        let key = (i, hex.clone());
+        let slot = {
+            let mut sources = lock(&posts.sources);
+            let now = Instant::now();
+            sources.retain(|_, post| {
+                post.slot.strong_count() > 0
+                    && now.saturating_duration_since(post.started) < BROADCAST_SHARE_LIMIT
+            });
+            sources
+                .get(&key)
+                .and_then(|post| post.slot.upgrade())
+                .unwrap_or_else(|| {
+                    let slot = Arc::new(PostSlot::new(None));
+                    sources.insert(
+                        key.clone(),
+                        InFlightPost {
+                            slot: Arc::downgrade(&slot),
+                            started: now,
+                        },
+                    );
+                    slot
+                })
+        };
+        // Waiters share even a refusal. If the sender is cancelled, a waiter
+        // takes its place, and a slot with no remaining callers expires.
+        let mut result = slot.lock().await;
+        if let Some(answer) = result.as_ref() {
+            return answer.clone();
+        }
+        let answer = self.post_once(i, txid, hex).await;
+        let mut sources = lock(&posts.sources);
+        // A slow answer may arrive after a newer POST has taken this key.
+        if sources
+            .get(&key)
+            .is_some_and(|post| post.slot.ptr_eq(&Arc::downgrade(&slot)))
+        {
+            sources.remove(&key);
+        }
+        *result = Some(answer.clone());
+        answer
+    }
+
+    async fn post_once(&self, i: usize, txid: Txid, hex: &str) -> PostAnswer {
+        let result = self
+            .call(i, |s| async move {
+                // Source implementations may return a raw HTTP rejection. Reduce
+                // it to local text before call() records the source's last_error.
+                let answer = s.broadcast(hex).await.map_err(|e| match e {
+                    SourceError::Http { status, body } => broadcast_rejection(status, &body),
+                    SourceError::NotFound => broadcast_rejection(404, ""),
+                    SourceError::Invalid(_) => SourceError::Invalid("bad broadcast answer".into()),
+                    SourceError::Transport(_) => {
+                        SourceError::Transport("broadcast request failed".into())
+                    }
+                    other => other,
+                });
+                if matches!(
+                    answer,
+                    Err(SourceError::BroadcastRejected {
+                        status: 400,
+                        reason: "already in mempool" | "already known",
+                        ..
+                    })
+                ) {
+                    info!(%txid, source = %self.name(i), "explorer already had it");
+                    Ok(txid)
+                } else {
+                    answer
+                }
+            })
+            .await;
+        match result {
+            Err(SourceError::BroadcastRejected {
+                status,
+                code,
+                reason,
+            }) => {
+                warn!(%txid, source = %self.name(i), code, %reason, "explorer refused broadcast");
+                if status == 400 && reason == ALREADY_CONFIRMED_MESSAGE {
+                    PostAnswer::AlreadyConfirmed
+                } else {
+                    PostAnswer::Refused(rejection_rpc_error(code, reason))
+                }
+            }
+            Ok(t) if t == txid => PostAnswer::Accepted,
+            Ok(_) => {
+                self.mark_bad(
+                    i,
+                    format!("answered broadcast of {txid} with a different txid"),
+                );
+                PostAnswer::WrongTxid
+            }
+            Err(e) => {
+                let error = RpcError::new(RPC_MISC_ERROR, e.to_string());
+                if matches!(
+                    e,
+                    SourceError::Cooling
+                        | SourceError::RateLimited { .. }
+                        | SourceError::Transport(_)
+                ) {
+                    PostAnswer::Unavailable(error)
+                } else {
+                    PostAnswer::Refused(error)
+                }
+            }
         }
     }
 
@@ -3727,7 +3978,7 @@ impl Node {
     async fn check_broadcast(&self, txid: Txid, generation: u64) {
         let list = self.usable_list();
         let started = self.now();
-        let (hex, resend, status_sources) = {
+        let (hex, posts, resend, status_sources) = {
             let pending = lock(&self.pending);
             let Some(p) = pending.get(&txid).filter(|p| p.generation == generation) else {
                 return;
@@ -3741,16 +3992,16 @@ impl Node {
             if p.resend.as_ref().is_some_and(|r| r.final_send) {
                 check.clear();
             }
-            (p.hex.clone(), post, check)
+            (p.hex.clone(), p.posts.clone(), post, check)
         };
         let ready = self.is_ready();
         let checks = join_all(
             status_sources
                 .into_iter()
-                .map(|i| self.check_broadcast_source(i, txid, generation, &hex, ready)),
+                .map(|i| self.check_broadcast_source(i, txid, generation, &hex, &posts, ready)),
         );
-        let posts = self.send_broadcast(txid, &hex, &resend);
-        let (sends, sightings) = futures::join!(posts, checks);
+        let resends = self.send_broadcast(txid, &hex, &posts, &resend);
+        let (sends, sightings) = futures::join!(resends, checks);
         let mut pending = lock(&self.pending);
         let Some(p) = pending
             .get_mut(&txid)
@@ -3767,6 +4018,9 @@ impl Node {
                     return;
                 }
                 info!(%txid, tried = round.answered.len(), accepted = sends.accepted, "giving up broadcast after 14 days");
+                // An explicit send may still be awaiting its own answer. Let
+                // that branch's callers install a renewed watch after retirement.
+                lock(&self.starting_posts).insert(txid, Arc::downgrade(&p.posts));
                 pending.remove(&txid);
                 self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
                 if sends.accepted == 0 {
@@ -3826,7 +4080,7 @@ impl Node {
         else {
             return;
         };
-        p.hex = serialize(&tx).to_lower_hex_string();
+        p.hex = serialize(&tx).to_lower_hex_string().into();
         let Some(depth) = chain.confirmations(&block) else {
             self.schedule_disconnect(p);
             return;
@@ -3862,13 +4116,11 @@ impl Node {
         i: usize,
         txid: Txid,
         generation: u64,
-        hex: &str,
+        hex: &Arc<str>,
+        posts: &BroadcastPosts,
         ready: bool,
     ) -> Option<bool> {
-        match self
-            .call(i, move |s| async move { s.tx_status(txid).await })
-            .await
-        {
+        match self.tx_status(i, txid).await {
             Ok(st) => {
                 if ready
                     && st.confirmed
@@ -3889,7 +4141,7 @@ impl Node {
                 {
                     return None;
                 }
-                let accepted = self.send_broadcast(txid, hex, &[i]).await.accepted;
+                let accepted = self.send_broadcast(txid, hex, posts, &[i]).await.accepted;
                 if accepted > 0 {
                     info!(%txid, source = %self.name(i), "re-sent broadcast to a source that didn't have it");
                 }
@@ -4028,25 +4280,83 @@ impl Node {
 /// Esplora forwards bitcoind's rejection, usually as
 /// `sendrawtransaction RPC error: {"code":-26,"message":"..."}`.
 pub fn parse_reject(body: &str) -> RpcError {
+    let (code, reason) = reject_reason(body);
+    rejection_rpc_error(code, reason)
+}
+
+// A single source can report an unknown refusal even when a peer accepts.
+// Only the all-refused RPC response describes the outcome across explorers.
+fn rejection_rpc_error(code: i32, reason: &str) -> RpcError {
+    if reason == ALREADY_CONFIRMED_MESSAGE {
+        return RpcError::new(RPC_VERIFY_ERROR, "missing inputs");
+    }
+    let message = if reason == "other" {
+        "rejected by every explorer"
+    } else {
+        reason
+    };
+    RpcError::new(code, message)
+}
+
+pub(crate) fn broadcast_rejection(status: u16, body: &str) -> SourceError {
+    let (code, reason) = if status == 400 {
+        reject_reason(body)
+    } else {
+        (RPC_VERIFY_REJECTED, "other")
+    };
+    SourceError::BroadcastRejected {
+        status,
+        code,
+        reason,
+    }
+}
+
+fn reject_reason(body: &str) -> (i32, &'static str) {
     #[derive(serde::Deserialize)]
     struct Inner {
-        code: i32,
         message: String,
     }
-    if let Some(start) = body.find('{')
-        && let Ok(inner) = serde_json::from_str::<Inner>(&body[start..])
-    {
-        return RpcError::new(inner.code, crate::source::clean_text(&inner.message));
+    let text = body.trim();
+    let json = text
+        .strip_prefix("sendrawtransaction RPC error:")
+        .unwrap_or(text)
+        .trim();
+    let inner = serde_json::from_str::<Inner>(json).ok();
+    let message = inner.as_ref().map_or(text, |e| e.message.as_str());
+    let lower = message.to_ascii_lowercase();
+    match lower.as_str() {
+        "txn-already-known" | "already known" => (RPC_VERIFY_REJECTED, "already known"),
+        "txn-already-in-mempool" | "already in mempool" => {
+            (RPC_VERIFY_REJECTED, "already in mempool")
+        }
+        "bad-txns-inputs-missingorspent" => (RPC_VERIFY_ERROR, "bad-txns-inputs-missingorspent"),
+        "transaction outputs already in utxo set"
+        | "transaction already in block chain"
+        | "already in block chain"
+        | "already-in-chain"
+        | "txn-already-in-chain"
+        | "txn-already-confirmed" => (RPC_VERIFY_ALREADY_IN_CHAIN, ALREADY_CONFIRMED_MESSAGE),
+        s if s.contains("missingorspent")
+            || s.contains("missing-inputs")
+            || s.contains("missing inputs")
+            || s.contains("already in block chain")
+            || s.contains("already-in-chain") =>
+        {
+            (RPC_VERIFY_ERROR, "missing inputs")
+        }
+        s if s.contains("min relay fee not met") => (RPC_VERIFY_REJECTED, "min relay fee not met"),
+        s if s.contains("mempool min fee not met") => {
+            (RPC_VERIFY_REJECTED, "mempool min fee not met")
+        }
+        s if s.contains("insufficient fee") || s.contains("insufficient absolute fee") => {
+            (RPC_VERIFY_REJECTED, "insufficient fee")
+        }
+        s if s.contains("txn-mempool-conflict") => (RPC_VERIFY_REJECTED, "txn-mempool-conflict"),
+        s if s.contains("non-standard") || s.contains("nonstandard") => {
+            (RPC_VERIFY_REJECTED, "non-standard")
+        }
+        _ => (RPC_VERIFY_REJECTED, "other"),
     }
-    let text = crate::source::clean_text(body);
-    let code = if text.contains("already in block chain") || text.contains("already-in-chain") {
-        RPC_VERIFY_ALREADY_IN_CHAIN
-    } else if text.contains("missingorspent") || text.contains("missing-inputs") {
-        RPC_VERIFY_ERROR
-    } else {
-        RPC_VERIFY_REJECTED
-    };
-    RpcError::new(code, text)
 }
 
 fn most_common(errors: Vec<RpcError>) -> Option<RpcError> {

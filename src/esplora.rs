@@ -96,7 +96,7 @@ impl EsploraSource {
             .send()
             .await
             .map_err(|e| SourceError::Transport(error_chain(&e.without_url())))?;
-        read_body_counted(resp, &self.body_bytes, started).await
+        read_body_counted(resp, &self.body_bytes, started, http_error).await
     }
 
     async fn get_text(&self, path: &str) -> Result<String, SourceError> {
@@ -117,6 +117,7 @@ async fn read_body_counted(
     mut resp: reqwest::Response,
     taken: &AtomicU64,
     started: Option<&AtomicBool>,
+    error: fn(u16, &str) -> SourceError,
 ) -> Result<Vec<u8>, SourceError> {
     let status = resp.status().as_u16();
     let retry_after = resp
@@ -126,7 +127,7 @@ async fn read_body_counted(
         .and_then(|v| v.trim().parse::<u64>().ok());
     // A slow-down needs no body. Returning before reading one means the
     // instruction is recorded even if the caller stops waiting meanwhile.
-    if let Err(e @ SourceError::RateLimited { .. }) = classify(status, retry_after, &[]) {
+    if let Err(e @ SourceError::RateLimited { .. }) = classify(status, retry_after, &[], error) {
         return Err(e);
     }
     if resp.content_length().is_some_and(|l| l as usize > MAX_BODY) {
@@ -152,10 +153,25 @@ async fn read_body_counted(
         }
         body.extend_from_slice(&chunk);
     }
-    classify(status, retry_after, &body)
+    classify(status, retry_after, &body, error)
 }
 
-fn classify(status: u16, retry_after: Option<u64>, body: &[u8]) -> Result<Vec<u8>, SourceError> {
+fn http_error(status: u16, body: &str) -> SourceError {
+    if status == 404 {
+        return SourceError::NotFound;
+    }
+    SourceError::Http {
+        status,
+        body: clean_text(body),
+    }
+}
+
+fn classify(
+    status: u16,
+    retry_after: Option<u64>,
+    body: &[u8],
+    error: fn(u16, &str) -> SourceError,
+) -> Result<Vec<u8>, SourceError> {
     match status {
         // Any 2xx counts: mempool.space answers /fee-estimates with 203.
         200..=299 => Ok(body.to_vec()),
@@ -163,11 +179,7 @@ fn classify(status: u16, retry_after: Option<u64>, body: &[u8]) -> Result<Vec<u8
         // A 503 that says when to come back is asking us to slow down too
         // (RFC 9110 section 10.2.3).
         503 if retry_after.is_some() => Err(SourceError::RateLimited { retry_after }),
-        404 => Err(SourceError::NotFound),
-        s => Err(SourceError::Http {
-            status: s,
-            body: clean_text(&String::from_utf8_lossy(body)),
-        }),
+        s => Err(error(s, &String::from_utf8_lossy(body))),
     }
 }
 
@@ -178,17 +190,17 @@ mod tests {
     #[test]
     fn retry_after_on_a_503_is_a_rate_limit() {
         assert!(matches!(
-            classify(503, Some(600), b""),
+            classify(503, Some(600), b"", http_error),
             Err(SourceError::RateLimited {
                 retry_after: Some(600)
             })
         ));
         assert!(matches!(
-            classify(503, None, b"busy"),
+            classify(503, None, b"busy", http_error),
             Err(SourceError::Http { status: 503, .. })
         ));
         assert!(matches!(
-            classify(429, None, b""),
+            classify(429, None, b"", http_error),
             Err(SourceError::RateLimited { retry_after: None })
         ));
     }
@@ -466,7 +478,13 @@ impl Source for EsploraSource {
             .send()
             .await
             .map_err(|e| SourceError::Transport(error_chain(&e.without_url())))?;
-        let bytes = read_body_counted(resp, &self.body_bytes, None).await?;
+        let bytes = read_body_counted(
+            resp,
+            &self.body_bytes,
+            None,
+            crate::node::broadcast_rejection,
+        )
+        .await?;
         let text = String::from_utf8_lossy(&bytes);
         parse(&text, "txid")
     }

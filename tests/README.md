@@ -247,11 +247,29 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (63)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (82)
 | Test | Checks |
 |---|---|
+| explicit_retries_post_to_every_usable_explorer_and_renew_the_watch | After both explorers accept, a retry sends to both again and renews the saved lifetime. The original first check stays due. |
+| a_corrected_witness_goes_to_both_explorers | Both explorers receive the original and corrected bytes for the same txid. The pending entry holds the correction. |
+| a_status_sighting_never_suppresses_an_explicit_post | One explorer sees a transaction in its index after refusing the POST. Both explorers still receive every explicit retry. |
+| concurrent_identical_sends_share_each_sources_answer | Two callers share the slow POST, including a refusal. The explorer that has already answered receives both calls. |
+| a_retry_starts_fresh_after_a_post_has_hung_for_35_seconds | A retry sends after 35 seconds of a 90-second stall and finishes within three seconds when its own POST answers. |
+| a_late_post_leaves_the_newer_in_flight_post_shareable | A retry shares the slow POST at 29 seconds and sends fresh at 30. After the old POST finishes, another caller still shares the newer POST. |
+| an_acceptance_stops_counting_if_its_source_is_disqualified | A source accepts, then serves a bad block before its peer refuses. Both the waiting call and a retry report refusal. |
+| a_late_first_submission_cannot_replace_a_newer_witness | While one first submission waits, both explorers receive a corrected witness. The late answer leaves the corrected bytes in the watch. |
+| a_correction_is_saved_even_when_the_original_finishes_first | Both submissions overlap. The original finishes first, then the correction reaches both explorers and its bytes are saved for restart. |
+| broadcast_rpc_chooses_each_rejection_code_and_message_locally | Both explorers supply −27 for every reason. Their messages determine the RPC error. Two exact chain claims yield Core’s −27, while unrelated text containing `txn-already-confirmed` yields −26. |
+| two_confirmed_rejections_return_core_error_unless_a_peer_accepts | Two explorers report confirmation using different messages. The RPC returns −27 with Core’s exact UTXO message when the third explorer refuses, and the txid when it accepts. |
+| one_confirmed_rejection_returns_missing_inputs | One HTTP 400 chain claim yields −25 missing inputs when the other explorer supplies −27 with unrelated text or a confirmation message on HTTP 404 or 500. |
+| only_http_400_duplicate_replies_count_as_already_known | Each of the four duplicate messages succeeds on HTTP 400 and logs at info. HTTP 404 and 500 with the same messages fail. |
+| a_status_failure_records_only_a_local_description | A failed transaction-status GET records the HTTP status and a fixed local description in the source’s last error. |
+| header_mismatch_diagnostics_omit_the_unverified_candidate_hash | A false tip and mismatched header produce a warning and a source alarm. Both omit the explorer’s candidate hash. |
+| refusal_diagnostics_only_expose_locally_chosen_reasons | Each refusal warns with the txid, configured source, code and local reason. Logs, status and the RPC response keep the explorer's text and witness-sized secret private. |
+| only_a_synced_best_chain_watch_answers_already_in_chain | A synced watch answers −27 locally. A stale node relays, and both explorers receive the transaction after a reorg. |
+| a_late_rpc_answer_preserves_the_disconnect_resend | A slow RPC carrying another witness spans confirmation and a disconnect. The saved bytes still match the proven transaction and both explorers receive the mandatory resend. |
 | broadcast_goes_to_every_source_and_succeeds_if_any_accepts | Every source is sent it; one acceptance is success |
-| when_every_source_rejects_the_error_is_bitcoinds_own | bitcoind's error code and message come through; bad hex is -22 |
+| when_every_source_rejects_the_error_is_bitcoinds_own | The caller receives the locally chosen Core-compatible missing-inputs code and reason. Bad hex returns -22. |
 | a_source_that_forgets_a_broadcast_gets_it_again | Re-sent after the 60 s check |
 | a_404_after_35_seconds_still_triggers_a_resend | Both explorers evict the transaction. Each takes 35 seconds to return a 404 and another 35 seconds to accept the re-send. Both acceptances count toward clearing the alarm. |
 | too_few_sources_seeing_a_broadcast_raises_a_critical_alarm | Fewer than two after 5 min means an alarm |
@@ -270,6 +288,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | final_rejections_count_once_and_rate_limits_wait | A 429 and a cooling source leave the final send due. Each explorer's rejection counts once across retries. |
 | a_slow_source_cannot_delay_another_sources_resend | A healthy explorer gets the missing transaction within two seconds while another explorer takes 80 seconds to answer. The next check is due ten minutes after the first one started. |
 | a_renewal_during_a_status_request_gets_a_fresh_first_check | An old result cannot alarm or postpone an RPC renewal. The fresh entry gets checked at 60 seconds. |
+| an_accepted_renewal_survives_a_concurrent_final_round | A renewal starts before day 14. With either the renewal or the final round finishing first, the saved transaction keeps its new lifetime. |
 | expiry_waits_until_a_final_send_can_go_on_the_wire | The transaction survives expiry while every source is cooling or unreachable. The first reachable final send retires it. |
 | expiry_replaces_the_unseen_alarm_only_if_every_final_send_failed | Retirement clears the unseen alarm. If every final send was rejected, the txid gets a warning. |
 | a_stale_checkpoint_is_catching_up_until_a_live_poll_finishes | At startup and restore, an old local tip reports critical catch-up until a poll reaches a source’s tip, including when a source supplies only the tip hash. |
@@ -306,7 +325,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | the_unsupported_list_is_capped | At most 64 distinct names are kept |
 | params_never_appear_on_status | Request params never reach `/status` |
 | an_oversize_batch_gets_one_error_and_nothing_is_processed_or_listed | A batch over 256 requests gets one -32600 error and nothing is run or listed; 256 still works |
-| unsupported_means_not_in_our_list_whatever_the_answer_was | A supported method with an upstream -32601 isn't listed; an unknown one asked during warm-up (-28) is |
+| unsupported_means_not_in_our_list_whatever_the_answer_was | A supported method receives local −26 when an explorer supplies −32601. Only the unknown method asked during warm-up appears on the list. |
 | the_log_names_the_method_but_never_the_params | Captured logs contain the method name and never the params |
 | a_full_unsupported_list_warns_once | Reaching 64 names logs one "list is full" warning; the list never grows past 64 |
 | an_unauthenticated_unknown_method_gets_401_and_is_not_listed | Over HTTP, no or wrong login gets 401 and the name isn't listed; a good login lists it |
@@ -366,4 +385,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 303 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 322 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

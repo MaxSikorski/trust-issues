@@ -172,6 +172,88 @@ In Zeus, open **Settings → Wallets → + → Scan**, select **LND (REST)**, ch
 
 **Rescan or revoke.** Use `scripts/zeus-qr.sh --macaroon NAME.macaroon` to rescan an existing file. The built-in `readonly.macaroon` shares root ID 0, exposes account xpubs through ListAccounts and can generate addresses via NextAddr. You cannot revoke it per phone. The built-in `admin.macaroon` grants full control. For a lost phone with a dedicated credential, run `docker compose exec lnd lncli --network=signet deletemacaroonid ID` with its recorded ID. This invalidates all copies under that ID. Deleting the file alone leaves copies usable. [LND macaroon commands](https://github.com/lightningnetwork/lnd/blob/v0.21.8-beta/cmd/commands/cmd_macaroon.go#L239-L275)
 
+### Connect BlueWallet (signet, through LNDHub)
+
+LNDHub is an account server in front of LND. **A hub balance is only what was paid into that account's hub invoices, less payments and fees. The hub's macaroon can spend all of LND's Lightning balance.** A new account starts at zero even when LND has channel funds. The optional lndhub.go image runs as a separate GPL-3.0 service. Treat hub logs as private. They can contain account logins and invoice details.
+
+The helper bakes the hub macaroon under a dedicated nonzero root key ID and records it in `$TI_WALLETS/lndhub/macaroon-root-id` (mode `0600`). Keep manual root-ID bakes separate in time from the helper. To revoke every copy of this hub credential, run `docker compose exec lnd lncli --network=signet deletemacaroonid <id>` with the recorded ID, then rerun `scripts/bluewallet-setup.sh macaroon` and recreate lndhub. For an existing root-0 bake, run `scripts/bluewallet-setup.sh macaroon --replace` and recreate lndhub to mount the replacement. Old root-0 copies remain usable. Revoking them also revokes the admin macaroon. If you replace a dedicated credential before revoking it, keep its old ID for revocation.
+
+Start **after the breach test**, from this checkout, with the existing Zeus stack and Compose project. Set `TI_WALLETS` to the existing absolute wallet folder outside the checkout, including when LND uses named volumes. BlueWallet requires the Zeus overlay first because Compose replaces LND's command and Zeus assigns its backend address. The helper uses Bash, jq, curl and uvx. Select the file list for your storage layout.
+
+```bash
+# Wallet bind mounts (set TI_WALLET_OVERRIDE if the override lives elsewhere)
+export COMPOSE_FILE="compose.yaml:${TI_WALLET_OVERRIDE:-compose.override.yaml}:examples/compose.zeus-lnd.yaml:examples/compose.bluewallet.yaml"
+```
+
+```bash
+# Stock named volumes
+export COMPOSE_FILE=compose.yaml:examples/compose.zeus-lnd.yaml:examples/compose.bluewallet.yaml
+```
+
+```bash
+export COMPOSE_PROFILES=lnd,cln,bluewallet
+docker compose config --quiet
+scripts/bluewallet-setup.sh init  # first setup only
+docker compose up -d --no-deps --wait lnd postgres
+# If LND asks for its wallet password:
+docker compose exec lnd lncli --network=signet unlock
+scripts/bluewallet-setup.sh macaroon
+docker compose up -d --no-deps --force-recreate lndhub
+docker compose port lndhub 3000
+```
+
+The last command must show `127.0.0.1:3000`. The dedicated `hub_publish` bridge lets Docker Desktop publish that loopback port. Only lndhub joins it. Outbound masquerading is disabled, so the hub has no Internet egress on the stock network. LND and Postgres are reachable on internal bridges. On native Linux with Docker Engine before 28, hosts on the same LAN may reach the published port via the bridge despite the loopback bind. Use Engine 28 or newer, or block LAN forwarding to `hub_publish`, before pairing. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#publishing-ports)
+
+Use a private, unrecorded terminal. On the Mac choose **Add wallet → Import wallet** and scan the local QR. For manual import on the same screen, use `lndhub://<login>:<password>@http://localhost:3000` with the values from the private `$TI_WALLETS/lndhub/account.json`. BlueWallet's Apple transport settings allow HTTP for `localhost`. Press **Enter** after scanning to clear the screen and scrollback. Clear any separate terminal or multiplexer history that retained the QR.
+
+```bash
+curl --disable --noproxy '*' -fsS --retry 10 --retry-connrefused --max-time 5 http://127.0.0.1:3000/ >/dev/null
+scripts/bluewallet-setup.sh account
+docker compose up -d --no-deps --force-recreate lndhub
+```
+
+After provisioning, `account` sets `ALLOW_ACCOUNT_CREATION=false` and removes `ADMIN_TOKEN` from `hub.env`. The token also authorizes user updates. The pinned server accepts an unset token at startup. Recreating lndhub applies both changes. The mode-`0600` file `$TI_WALLETS/lndhub/registration.txt` describes how to re-enable registration with a fresh token. [Pinned server configuration](https://github.com/getAlby/lndhub.go/blob/a0f7607eafda/lib/service/config.go)
+
+For iPhone, activate the hub onion after locking registration. `account --onion` authenticates the saved account over loopback and requires HTTP 404 from both registration routes (`POST /create` and `POST /v2/users`) and the admin update route. If the check fails, apply the recreate above and rerun the helper. Connect Orbot in VPN mode and scan the same account at its onion address in **Import wallet**. Press **Enter** to clear this QR too.
+
+```bash
+docker compose up -d --no-deps --wait tor
+scripts/bluewallet-setup.sh account --onion
+```
+
+**Back up the ledger.** Use `pg_dump` for a consistent backup while Postgres is running. A live copy of `pgdata` can be inconsistent. The following command creates a fresh mode-`0600` dump. Keep a successful dump with your wallet backup and the other private hub configuration and credential files.
+
+```bash
+(
+  set -e
+  umask 077
+  dump=$(mktemp "$TI_WALLETS/lndhub/ledger.sql.XXXXXX")
+  if docker compose exec -T postgres pg_dump -U lndhub lndhub > "$dump"; then
+    printf 'Ledger backup saved to %s\n' "$dump"
+  else
+    rm -f "$dump"
+    exit 1
+  fi
+)
+```
+
+**Test a signet payment.** Stock BlueWallet cannot decode signet's `lntbs` invoices. Its Receive screen can create an invoice and then fail to display the QR. Its Send screen also fails during preview. Use the helper to request a 10-sat hub invoice. CLN must be running with a route and outbound liquidity to LND. The LND→CLN channel from the breach test is closed. If you need a new route, start CLN with its existing funded signet wallet, check `listfunds` for confirmed funds covering 100,000 sats plus fees, and open a CLN→LND channel. The address below is LND's fixed backend IP in the stock overlay.
+
+```bash
+docker compose up -d --no-deps cln
+docker compose exec cln lightning-cli --network=signet listfunds
+lnd_id=$(docker compose exec -T lnd lncli --network=signet getinfo | jq -er .identity_pubkey)
+docker compose exec cln lightning-cli --network=signet connect "$lnd_id" 172.31.250.240 9735
+docker compose exec cln lightning-cli --network=signet fundchannel "$lnd_id" 100000
+docker compose exec cln lightning-cli --network=signet listpeerchannels "$lnd_id"
+```
+
+Once the channel reaches `CHANNELD_NORMAL` with enough spendable balance, request the invoice. The helper decodes it with signet LND and checks both the exact amount and LND's destination public key before printing the invoice to stdout and the CLN pay command to stderr. Run the printed command, then refresh BlueWallet to see the credit.
+
+```bash
+scripts/bluewallet-setup.sh invoice 10
+```
+
 ### LND login across restarts
 
 Run only one Trust Issues instance per data folder.
@@ -216,4 +298,4 @@ The tests use fake explorers, a hand-set clock and local sockets. Every one is l
 If it's a security issue, please report it privately. [SECURITY.md](SECURITY.md) says how. For anything else, open an issue. I'd especially love to hear where you think the threat model is wrong.
 
 ## Licence
-Apache-2.0 ([LICENSE](LICENSE)). It's free to use, change and share, and it includes a patent grant. Dependencies are permissive only, checked by `cargo deny`.
+Apache-2.0 ([LICENSE](LICENSE)). It's free to use, change and share, and it includes a patent grant. `cargo deny` checks that the Rust crate dependencies use permissive licences.

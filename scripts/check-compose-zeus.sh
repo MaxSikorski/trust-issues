@@ -2,13 +2,14 @@
 set -euo pipefail
 [[ $# == 1 && $1 == --self-test ]] || { echo 'Usage: check-compose-zeus.sh --self-test' >&2; exit 2; }
 if ! docker compose version >/dev/null 2>&1; then
-    echo 'SKIP Zeus Compose checks (docker compose unavailable)'
+    echo 'SKIP Zeus and BlueWallet Compose checks (docker compose unavailable)'
     exit 0
 fi
 cd "$(dirname "$0")/.."
 export TI_WALLETS=/tmp/ti-zeus-compose-test
 uv run --no-project python -I - <<'PY'
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -65,4 +66,65 @@ for storage, extra in storage_configs.items():
     assert tor_mounts == mounts(base["tor"]), "Tor storage changed or stock has a fragment"
     assert conf["type"] == "bind" and conf["source"] == str(fragment) and conf["read_only"]
     print(f"PASS stock and Zeus Compose configs ({storage})")
+
+    combined = config([*files, overlay, "examples/compose.bluewallet.yaml"])
+    services = combined["services"]
+    assert services.keys() == phone.keys() | {"lndhub", "postgres"}
+    for name in phone:
+        assert services[name]["networks"] == phone[name]["networks"]
+        if name != "tor":
+            assert mounts(services[name]) == mounts(phone[name])
+    assert services["lnd"]["command"] == phone["lnd"]["command"] + [
+        "--rpclisten=127.0.0.1:10009", f"--rpclisten={ip}:10009",
+        "--tlsextradomain=lnd", "--tlsautorefresh",
+    ], "BlueWallet LND command drift"
+    for name, service in services.items():
+        if name != "lndhub":
+            assert not service.get("ports"), f"{name} publishes a port"
+
+    hub, db = services["lndhub"], services["postgres"]
+    assert hub["profiles"] == db["profiles"] == ["bluewallet"]
+    port, = hub["ports"]
+    assert (port["host_ip"], str(port["published"]), port["target"], port["protocol"]) == (
+        "127.0.0.1", "3000", 3000, "tcp"
+    )
+    assert set(hub["networks"]) == {"backend", "hub_db", "hub_publish"}
+    assert hub["networks"]["backend"]["ipv4_address"] == "172.31.250.242"
+    assert set(db["networks"]) == {"hub_db"}
+    assert {k for k, v in services.items() if "hub_db" in v["networks"]} == {"lndhub", "postgres"}
+    assert all(combined["networks"][n].get("internal") for n in ("backend", "hub_db"))
+    # Only the hub may join the one non-internal network, which carries the loopback port.
+    assert {k for k, v in services.items() if "hub_publish" in v["networks"]} == {"lndhub"}
+    assert not combined["networks"]["hub_publish"].get("internal")
+    # Live check 2026-11-30: with masquerade off the port still publishes and egress times out.
+    assert combined["networks"]["hub_publish"].get("driver_opts") == {
+        "com.docker.network.bridge.enable_ip_masquerade": "false"
+    }, "hub_publish must not NAT outbound traffic"
+    assert hub["platform"] == "linux/amd64"
+    assert hub["image"] == "ghcr.io/getalby/lndhub.go:main-a0f7607@sha256:4dc147e54f611939359e7550f488a473aa5ce9478d8da599afc399c585197446"
+    assert db["image"] == "postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37"
+    assert hub["working_dir"] == "/run/hub" and not hub.get("environment")
+    wallet = Path(os.environ["TI_WALLETS"]) / "lndhub"
+    hub_files = mounts(hub)
+    for src, dst in [("hub.env", ".env"), ("tls.cert", "tls.cert"), ("lndhub.macaroon", "lndhub.macaroon")]:
+        v = hub_files.pop(f"/run/hub/{dst}")
+        assert v["type"] == "bind" and v["source"] == str(wallet / src) and v["read_only"]
+        assert not v["bind"]["create_host_path"]
+    assert not hub_files
+    assert db["environment"] == {"POSTGRES_PASSWORD_FILE": "/run/secrets/db_password",
+                                 "POSTGRES_DB": "lndhub", "POSTGRES_USER": "lndhub"}
+    assert db["secrets"][0]["source"] == "db_password"
+    assert combined["secrets"]["db_password"]["file"] == str(wallet / "db_password")
+    assert mounts(db)["/var/lib/postgresql/data"]["source"] == str(wallet / "pgdata")
+
+    tor_mounts = mounts(services["tor"])
+    bw = tor_mounts.pop("/etc/tor/torrc.d/bluewallet.conf")
+    assert tor_mounts == mounts(phone["tor"]), "Zeus fragment or Tor data changed"
+    fragment_bw = Path("docker/tor/bluewallet.conf").resolve()
+    assert bw["source"] == str(fragment_bw) and bw["read_only"] and not bw["bind"]["create_host_path"]
+    assert fragment_bw.read_text().splitlines() == [
+        "HiddenServiceDir /var/lib/tor/bluewallet", "HiddenServiceVersion 3",
+        "HiddenServicePort 80 172.31.250.242:3000",
+    ]
+    print(f"PASS BlueWallet Compose command, loopback port, disabled outbound NAT and private mounts ({storage})")
 PY

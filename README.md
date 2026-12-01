@@ -80,9 +80,7 @@ Then point LND (`bitcoind.rpchost=127.0.0.1:38332`, `bitcoind.rpccookie=<data_di
 
 **Old blocks:** LND's wallet looks up blocks from long before Trust Issues's starting point (it searches from block 0 for its "birthday"). For those, two explorers must agree on the block, its header must check out, and a disagreement is refused and reported. That's cross-checked, not proven like the chain from the starting point on, so they're reported with 0 confirmations. The tip, which keeps your channels safe, always comes from the proven chain.
 
-For a signet Electrum wallet on the same machine, uncomment `electrum_bind = "127.0.0.1:50001"` in the signet config. For a wallet on your trusted home LAN, set the host part to the node’s private LAN IP and restart Trust Issues. In the wallet’s Electrum settings, enter that IP, select TCP, set port `50001`, and connect. The listener has no password.
-
-For address history, Trust Issues asks its configured explorers for each wallet scripthash. Each address lookup uses a fresh Tor circuit per explorer. Explorers still see the requested scripthash. Two explorers at our current tip must finish their lists before the wallet gets a balance. A pending payment or spend also needs two independent mempool reports and verified funding outputs. Trust Issues checks transaction bytes, matching outputs and spends, and confirmation proofs, and checks subscribed addresses again when the tip changes. So an incoming unconfirmed payment shows up in the wallet when the next block arrives, or when you refresh the wallet.
+To connect a signet wallet, see [Use it as your wallet's Electrum server](#use-it-as-your-wallets-electrum-server).
 
 ## Run it with Docker
 This starts Tor, Trust Issues and one Lightning node together. It's signet only.
@@ -98,7 +96,7 @@ The Lightning node starts only after Trust Issues says it's synced, so the first
   `docker compose exec lnd lncli --network=signet create`
 - **CLN address:** `docker compose exec cln lightning-cli --network=signet newaddr`
 - **Where data lives:** four Docker volumes: `tor-data`, `trust-issues-data`, `cln-data`, `lnd-data`. To keep wallets in folders you choose, copy `examples/compose.override.example.yaml` to `compose.override.yaml` and set `TI_WALLETS`. Never put them inside the repo or in a temp folder.
-- **Nothing is published to the host.** There are two Docker networks. `backend` is internal (subnet `172.31.250.0/24`) and holds Tor, Trust Issues and the Lightning node. Trust Issues is only on `backend`, so it can't reach anything except Tor. Tor and the Lightning node are also on `egress`, which has internet. Use `docker compose exec` to talk to the node.
+- **The base stack publishes no host ports.** There are two Docker networks. `backend` is internal (subnet `172.31.250.0/24`) and holds Tor, Trust Issues and the Lightning node. Trust Issues is only on `backend`, so it can't reach the internet directly. Tor and the Lightning node are also on `egress`, which has internet. Use `docker compose exec` to talk to the node.
 - **Linux caveat:** on Linux the host itself can still reach containers on a Docker bridge by their IP. Don't run untrusted software on that machine.
 - **LND and clearnet:** LND's own peer bootstrapping uses DNS seeds over clearnet unless you add `--nobootstrap`. That's Lightning peers, not explorer lookups, and I haven't changed it.
 - **Login:** the Lightning node reads Trust Issues’s private `.cookie` through a read-only mount.
@@ -279,6 +277,45 @@ bitcoind.rpcpass=<same generated password>
 ```
 
 Give each config file mode `0600`, make its service user the owner, and mount each file read-only in its own container. After an exposure, rotate both credentials independently. Generate a new fixed password for both config files and follow the cookie rotation steps above. Keep credentials out of Compose YAML, command-line arguments, the environment and git. Trust Issues deliberately ignores `TRUST_ISSUES_RPC_USER` and `TRUST_ISSUES_RPC_PASSWORD` because container inspection can display them.
+
+## Use it as your wallet's Electrum server
+
+**Start the server.** Add `examples/compose.electrum.yaml` at the end of your `COMPOSE_FILE` list. Trust Issues itself stays on the internal network with no route out; a tiny forwarder container (`docker/electrum-forward`, only `socat`, no secrets) relays port 50001 to it. With stock named volumes:
+
+```bash
+export COMPOSE_FILE=compose.yaml:examples/compose.electrum.yaml
+```
+
+If you already have a `COMPOSE_FILE` list (wallet storage, Zeus, BlueWallet), append to it instead, so the earlier onions stay:
+
+```bash
+export COMPOSE_FILE="$COMPOSE_FILE:examples/compose.electrum.yaml"
+```
+
+The overlay gives Trust Issues the fixed address `172.31.250.243`. Before the first start, keep it out of Docker's dynamic pool: put the `/25` `ip_range` shown under "Reserve LND's address" above in your `compose.override.yaml` and make sure that file is in your list (`compose.yaml:compose.override.yaml:…:examples/compose.electrum.yaml`). Then start it:
+
+```bash
+docker compose up -d --build tor trust-issues electrum-forward
+```
+ If you run Trust Issues directly, uncomment `electrum_bind = "127.0.0.1:50001"` in `examples/signet.toml` for a wallet on the same machine. To accept wallets on your home network, use your node's private LAN IP in that setting and restart Trust Issues.
+
+**At home.** In your wallet's Electrum server settings, enter your node's LAN IP (for example, `192.168.1.10`), set the port to **50001**, select **TCP** (SSL off), and click **Connect**. There's no login or certificate to set up.
+
+- **Sparrow** — start it on signet: on a Mac, `open /Applications/Sparrow.app --args -n signet`; elsewhere `Sparrow -n signet`. In the server settings choose **Private Electrum** and enter the details above.
+- **Electrum desktop** — start it with `--signet`, choose manual server selection in the network settings, and enter your node's IP as `192.168.1.10:50001:t`. The final `t` selects TCP. [Electrum server address format](https://github.com/spesmilo/electrum/blob/master/electrum/commands.py#L2323-L2325) **Not yet:** Electrum desktop downloads every header from the start of the chain, and Trust Issues can't serve header ranges below its starting point yet, so a fresh Electrum desktop connects but doesn't finish syncing. Sparrow and BlueWallet don't need those ranges.
+- **BlueWallet** — its on-chain wallet appears to lack signet support. Use Sparrow to test on signet.
+
+**Away from home.** Run `scripts/electrum-onion.sh` with the same Compose file list. It prints your Electrum server as `hostname.onion:50001`. Enter that hostname and port in the wallet, keep SSL off, and connect through Tor. On a phone, you can route the wallet through Orbot.
+
+**Who can use it?** Electrum has no password. Anyone who can reach port 50001 can read chain data, ask about any address through your node, and send signet transactions through it. By default that means every network this machine is on: your home network, any VPN it's connected to, and a public IPv6 address if it has one, even without router port forwarding. Anyone who knows the onion can do the same. On the LAN the traffic is plain TCP, so other devices on the network could see which addresses your wallet asks about. Each lookup spends some of your explorer request budget; LND always gets priority. Only enable this on a home network you trust, never on a shared or guest network, and never forward port 50001 on your router. To limit it to one interface, change the port line in the overlay to `"192.168.1.10:50001:50001"` (your LAN IP), or `"127.0.0.1:50001:50001"` to keep the TCP port on this machine only (the onion still works; to turn it off, leave `docker/tor/electrum.conf` out by not using this overlay).
+
+**How many wallets?** Every LAN connection reaches Trust Issues through the forwarder, and every onion connection through Tor, and Trust Issues allows 4 connections from one address. So about 4 wallet connections at once from the LAN and 4 over the onion, which is plenty for one person's wallets.
+
+**Who sees my addresses?** Your wallet tells your own node which addresses it cares about. Your node then asks at least two explorers about each address over Tor. Each lookup uses a fresh circuit per explorer. Tor hides your IP, but the explorers see the address hashes and can infer which ones belong to one anonymous wallet from the timing. A full node with electrs or Fulcrum looks up the addresses locally and reveals none of them to explorers.
+
+**What gets checked?** Trust Issues verifies the transaction bytes, checks that each transaction pays the address or spends one of its outputs, and verifies confirmed transactions with Merkle proofs against the node's headers. To cross-check completeness, it requires full lists from two explorers at the node's current tip and keeps every proven entry from either list. It also scans recent verified blocks locally. A pending payment or spend needs two independent mempool reports and verified funding outputs. The node checks watched addresses again at each new block, so an incoming unconfirmed payment shows up at the next block or when you refresh your wallet.
+
+**Check the fee before sending.** Wallets use the node's fee estimates. When only two explorers answer and one quotes a very high fee, the node uses the higher estimate for urgent transactions. I'm still deciding how to handle that case for wallets.
 
 ## What's unsafe for real money
 Signet and regtest are what it's for right now. With real money, these are unsafe:

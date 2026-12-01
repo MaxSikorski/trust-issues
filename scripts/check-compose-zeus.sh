@@ -2,7 +2,7 @@
 set -euo pipefail
 [[ $# == 1 && $1 == --self-test ]] || { echo 'Usage: check-compose-zeus.sh --self-test' >&2; exit 2; }
 if ! docker compose version >/dev/null 2>&1; then
-    echo 'SKIP Zeus and BlueWallet Compose checks (docker compose unavailable)'
+    echo 'SKIP Zeus, BlueWallet and Electrum Compose checks (docker compose unavailable)'
     exit 0
 fi
 cd "$(dirname "$0")/.."
@@ -28,6 +28,48 @@ def config(files):
 
 def mounts(service):
     return {v["target"]: v for v in service["volumes"]}
+
+
+def check_electrum(files, original, description):
+    rendered = config([*files, "examples/compose.electrum.yaml"])
+    services = rendered["services"]
+    node = services["trust-issues"]
+    assert services.keys() == original["services"].keys() | {"electrum-forward"}
+    for name in original["services"].keys() - {"tor", "trust-issues"}:
+        assert services[name] == original["services"][name], f"Electrum changed {name}"
+    assert node["environment"]["TRUST_ISSUES_NETWORK"] == "signet"
+    assert node["environment"]["TRUST_ISSUES_ELECTRUM_BIND"] == "0.0.0.0:50001"
+    # Trust Issues itself stays on the internal network only: no route out.
+    assert set(node["networks"]) == {"backend"}
+    assert node["networks"]["backend"]["ipv4_address"] == "172.31.250.243"
+    assert rendered["networks"]["backend"]["internal"]
+    assert "ports" not in node
+    assert mounts(node) == mounts(original["services"]["trust-issues"])
+    fwd = services["electrum-forward"]
+    assert set(fwd["networks"]) == {"backend", "electrum_publish"}
+    assert fwd["read_only"] and fwd["cap_drop"] == ["ALL"]
+    assert "volumes" not in fwd and "environment" not in fwd
+    port, = fwd["ports"]
+    assert port.get("host_ip") in (None, "0.0.0.0")
+    assert (str(port["published"]), port["target"], port["protocol"]) == ("50001", 50001, "tcp")
+    dockerfile = Path("docker/electrum-forward/Dockerfile").read_text()
+    assert "TCP:172.31.250.243:50001" in dockerfile and "@sha256:" in dockerfile
+    bridge = rendered["networks"]["electrum_publish"]
+    assert bridge.get("driver", "bridge") == "bridge" and not bridge.get("internal")
+    assert bridge["driver_opts"]["com.docker.network.bridge.enable_ip_masquerade"] == "false"
+    assert {name for name, svc in services.items() if "electrum_publish" in svc["networks"]} == {"electrum-forward"}
+
+    tor_mounts = mounts(services["tor"])
+    conf = tor_mounts.pop("/etc/tor/torrc.d/electrum.conf")
+    assert tor_mounts == mounts(original["services"]["tor"]), "existing Tor mounts changed"
+    source = Path("docker/tor/electrum.conf").resolve()
+    assert conf["type"] == "bind" and conf["source"] == str(source)
+    assert conf["read_only"] and not conf["bind"]["create_host_path"]
+    assert source.read_text().splitlines() == [
+        "HiddenServiceDir /var/lib/tor/electrum", "HiddenServiceVersion 3",
+        "HiddenServicePort 50001 172.31.250.243:50001",
+    ]
+    print(f"PASS Electrum LAN port via the forwarder, Trust Issues backend-only, Tor mapping ({description})")
 
 
 settings = [line for line in fragment.read_text().splitlines() if line and not line.startswith("#")]
@@ -68,7 +110,8 @@ for storage, extra in storage_configs.items():
     assert conf["type"] == "bind" and conf["source"] == str(fragment) and conf["read_only"]
     print(f"PASS stock and Zeus Compose configs ({storage})")
 
-    combined = config([*files, overlay, "examples/compose.bluewallet.yaml"])
+    phone_files = [*files, overlay, "examples/compose.bluewallet.yaml"]
+    combined = config(phone_files)
     services = combined["services"]
     assert services.keys() == phone.keys() | {"lndhub", "postgres"}
     for name in phone:
@@ -128,4 +171,6 @@ for storage, extra in storage_configs.items():
         "HiddenServicePort 80 172.31.250.242:3000",
     ]
     print(f"PASS BlueWallet Compose command, loopback port, disabled outbound NAT and private mounts ({storage})")
+    check_electrum(files, stock, f"{storage}, standalone")
+    check_electrum(phone_files, combined, f"{storage}, Zeus + BlueWallet")
 PY

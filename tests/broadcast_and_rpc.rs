@@ -4,12 +4,14 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bitcoin::hex::DisplayHex;
 use common::*;
 use serde_json::{Value, json};
 use trust_issues::node::{
-    BROADCAST_ALARM_SECS, BROADCAST_FIRST_CHECK_SECS, ManualClock, Node, header_hex,
+    BROADCAST_ALARM_SECS, BROADCAST_FIRST_CHECK_SECS, BROADCAST_GIVE_UP_SECS, MAX_WALK,
+    ManualClock, Node, TIP_WARN_SECS, header_hex,
 };
 use trust_issues::rpc::{Auth, process_body, router, to_core_json};
 use trust_issues::source::{Source, SourceError};
@@ -87,13 +89,16 @@ async fn too_few_sources_seeing_a_broadcast_raises_a_critical_alarm() {
     b.with(|s| s.forget_broadcasts = true);
     let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
     node.broadcast(&tx_hex(&tx)).await.unwrap();
-    clock.advance(BROADCAST_ALARM_SECS);
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert!(!has_alarm(&node, "broadcast-not-seen"));
+    clock.advance(BROADCAST_ALARM_SECS - BROADCAST_FIRST_CHECK_SECS);
     node.recheck_broadcasts().await;
     assert!(has_alarm(&node, "broadcast-not-seen"));
 }
 
 #[tokio::test]
-async fn a_confirmed_broadcast_is_forgotten_once_proven() {
+async fn a_proven_broadcast_is_watched_until_six_confirmations() {
     let mut blocks = build_chain(3, 1);
     let a = FakeSource::honest("a", &blocks);
     let b = FakeSource::honest("b", &blocks);
@@ -107,6 +112,592 @@ async fn a_confirmed_broadcast_is_forgotten_once_proven() {
     clock.advance(BROADCAST_FIRST_CHECK_SECS);
     node.tick().await;
     assert!(node.our_mempool().is_empty());
+    assert_eq!(a.with(|s| s.status_calls), 1, "reuse the confirmed status");
+    for height in 5..=9 {
+        let saved = trust_issues::state::decode(&node.save_state().unwrap()).unwrap();
+        assert_eq!(saved.pending.len(), 1, "keep bytes below six confirmations");
+        blocks.push(mine(
+            &blocks.last().unwrap().header,
+            height,
+            vec![],
+            1,
+            REGTEST_BITS,
+        ));
+        a.set_chain(&blocks);
+        node.tick().await;
+    }
+    assert!(
+        trust_issues::state::decode(&node.save_state().unwrap())
+            .unwrap()
+            .pending
+            .is_empty()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_broadcast_is_resent_during_a_long_tip_poll() {
+    let mut blocks = build_chain(MAX_WALK as u32 + 2, 1);
+    let a = FakeSource::honest("a", &blocks[..=1]);
+    let b = FakeSource::honest("b", &blocks[..=1]);
+    let mut config = settings(Some((1, blocks[1].block_hash())));
+    config.requests_per_sec = 1.0;
+    config.burst = 1.0;
+    let clock = Arc::new(ManualClock::new(
+        u64::from(blocks.last().unwrap().header.time) + 600,
+    ));
+    let node = Node::new(config, vec![a.clone(), b.clone()], clock.clone());
+    node.start().await.unwrap();
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let hex = tx_hex(&tx);
+    let txid = node.broadcast(&hex).await.unwrap();
+
+    // B lost the transaction. A has it in a block just above B's tip,
+    // which the node can't prove until it catches up.
+    b.set_chain(&blocks);
+    b.with(|s| s.mempool.clear());
+    blocks.push(mine(
+        &blocks.last().unwrap().header,
+        blocks.len() as u32,
+        vec![tx],
+        1,
+        REGTEST_BITS,
+    ));
+    a.set_chain(&blocks);
+    for s in [&a, &b] {
+        s.with(|st| st.header_delay = Some(Duration::from_secs(1)));
+    }
+    clock.advance(BROADCAST_ALARM_SECS);
+    let headers_before = b.with(|s| s.header_calls);
+    let start = tokio::time::Instant::now();
+    tokio::select! {
+        () = node.tick() => panic!("catch-up finished before the resend was observed"),
+        () = async {
+            while b.with(|s| s.received.len()) == 1 {
+                assert!(start.elapsed() < Duration::from_secs(12), "still waiting for the resend");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        } => {}
+    }
+    assert!(b.with(|s| s.header_calls) > headers_before);
+    assert_eq!(b.with(|s| s.received.clone()), [hex.clone(), hex.clone()]);
+    assert_eq!(a.with(|s| s.received.clone()), [hex]);
+    assert_eq!(
+        node.status()["pending_broadcasts"],
+        json!([txid.to_string()])
+    );
+    assert!(!has_alarm(&node, "broadcast-not-seen"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_tip_is_reported_while_the_round_is_polling() {
+    let blocks = build_chain(4, 1);
+    let a = FakeSource::honest("a", &blocks[..=3]);
+    let b = FakeSource::honest("b", &blocks[..=3]);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks[..=3]).await;
+    for s in [a, b] {
+        s.set_chain(&blocks);
+        s.with(|st| st.header_delay = Some(Duration::from_secs(1)));
+    }
+    clock.advance(TIP_WARN_SECS);
+    assert!(!has_alarm(&node, "tip-stale"));
+    let mut round = std::pin::pin!(node.tick());
+    assert!(futures::poll!(&mut round).is_pending());
+    assert!(
+        has_alarm(&node, "tip-stale"),
+        "old tip during the header request"
+    );
+    round.await;
+    assert!(
+        !has_alarm(&node, "tip-stale"),
+        "new tip at the end of the round"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expiring_broadcast_gets_one_last_send_to_every_usable_source() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let mut config = settings(Some((0, genesis().block_hash())));
+    config.burst = 1.0;
+    let clock = Arc::new(ManualClock::new(u64::from(blocks[3].header.time)));
+    let node = Node::new(config, vec![a.clone(), b.clone()], clock.clone());
+    node.start().await.unwrap();
+    let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
+    let txid = node.broadcast(&hex).await.unwrap();
+    clock.advance(BROADCAST_GIVE_UP_SECS - 1);
+    node.recheck_broadcasts().await;
+    assert_eq!(
+        node.status()["pending_broadcasts"],
+        json!([txid.to_string()])
+    );
+
+    // Expiry is due even though the regular ten-minute check isn't.
+    b.with(|s| s.reject_body = Some("rejected".into()));
+    clock.advance(1);
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    let mut final_check = std::pin::pin!(node.recheck_broadcasts());
+    assert!(futures::poll!(&mut final_check).is_pending());
+    assert_eq!(
+        node.status()["pending_broadcasts"],
+        json!([txid.to_string()])
+    );
+    futures::join!(final_check, node.recheck_broadcasts());
+    assert_eq!(node.status()["pending_broadcasts"], json!([]));
+    for s in [a, b] {
+        assert_eq!(s.with(|st| st.received.clone()), [hex.clone(), hex.clone()]);
+    }
+    let log = sink.text();
+    assert!(log.lines().any(|line| line.contains("INFO")
+        && line.contains(&txid.to_string())
+        && line.contains("tried=2")
+        && line.contains("accepted=1")));
+    assert!(log.contains("giving up"));
+    assert!(!log.contains(&hex));
+}
+
+async fn resend_due_during_poll(submit_mid_round: bool) {
+    let blocks = build_chain(5, 1);
+    let a = FakeSource::honest("a", &blocks[..=3]);
+    let b = FakeSource::honest("b", &blocks[..=3]);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks[..=3]).await;
+    a.set_chain(&blocks);
+    a.with(|s| s.header_delay = Some(Duration::from_secs(90)));
+    b.with(|s| s.forget_broadcasts = true);
+    let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
+    if !submit_mid_round {
+        node.broadcast(&hex).await.unwrap();
+        clock.advance(59);
+    }
+    let round = node.tick();
+    tokio::pin!(round);
+    assert!(futures::poll!(&mut round).is_pending());
+    if submit_mid_round {
+        assert_eq!(
+            rpc(&node, "sendrawtransaction", json!([hex])).await.1["error"],
+            Value::Null
+        );
+    }
+    for _ in 0..(if submit_mid_round { 85 } else { 30 }) {
+        clock.advance(1);
+        tokio::select! {
+            () = &mut round => panic!("poll finished before resend"),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        if b.with(|s| s.received.len()) == 2 {
+            return;
+        }
+    }
+    panic!("first resend missed its deadline during catch-up");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broadcast_aged_59_seconds_is_checked_during_the_poll() {
+    resend_due_during_poll(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_rpc_broadcast_during_the_poll_gets_its_first_check() {
+    resend_due_during_poll(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_proof_on_the_replaced_branch_resumes_follow_up() {
+    let branch = build_chain(5, 1);
+    let tx = spend(&branch[1].txdata[0], 0, 4000, 8);
+    let mut old = branch[..=3].to_vec();
+    old.push(mine(&old[3].header, 4, vec![tx.clone()], 2, REGTEST_BITS));
+    let a = FakeSource::honest("a", &old);
+    let b = FakeSource::honest("b", &old);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &old).await;
+    let hex = tx_hex(&tx);
+    let txid = node.broadcast(&hex).await.unwrap();
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    // Both transaction indexes still name the old block, while B serves
+    // the heavier branch's tip and headers.
+    b.with(|s| {
+        s.tip_lie = Some(branch[5].block_hash());
+        s.extra_headers
+            .extend(branch.iter().map(|b| (b.block_hash(), b.header)));
+        s.header_delay = Some(Duration::from_secs(40));
+    });
+    let mut round = std::pin::pin!(node.tick());
+    assert!(futures::poll!(&mut round).is_pending());
+    assert_eq!(node.with_chain(|c| c.tip_hash()), old[4].block_hash());
+    assert_eq!(
+        rpc(&node, "getrawmempool", json!([])).await.1["result"],
+        json!([])
+    );
+    assert_eq!(node.status()["pending_broadcasts"], json!([]));
+    assert_eq!(
+        node.our_spender_of(branch[1].txdata[0].compute_txid(), 0),
+        None
+    );
+    // Our verified block decides the RPC answer.
+    a.with(|s| s.fail = Some(SourceError::NotFound));
+    let (_, reported) = node.get_tx(txid).await.unwrap();
+    assert_eq!(reported, Some((old[4].block_hash(), 4)));
+    a.with(|s| {
+        s.fail = None;
+        s.fail_next.push_back(SourceError::RateLimited {
+            retry_after: Some(120),
+        });
+    });
+    round.await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), branch[5].block_hash());
+    node.recheck_broadcasts().await;
+    assert_eq!(
+        b.with(|s| s.received.len()),
+        2,
+        "resent after the proof disconnected"
+    );
+    assert_eq!(
+        node.status()["pending_broadcasts"],
+        json!([txid.to_string()])
+    );
+
+    assert_eq!(a.with(|s| s.received.len()), 1, "A is cooling");
+    tokio::time::advance(Duration::from_secs(120)).await;
+    node.recheck_broadcasts().await;
+    assert_eq!(
+        a.with(|s| s.received.len()),
+        2,
+        "A gets its deferred resend"
+    );
+    assert_eq!(b.with(|s| s.received.len()), 2, "B was already sent it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn forty_due_transactions_leave_room_for_headers_and_resends() {
+    let blocks = build_chain(2, 1);
+    let a = FakeSource::honest("a", &blocks[..=1]);
+    let mut config = settings(Some((1, blocks[1].block_hash())));
+    config.requests_per_sec = 1.0;
+    config.burst = 1.0;
+    let clock = Arc::new(ManualClock::new(u64::from(blocks[2].header.time)));
+    let node = Node::new(config, vec![a.clone()], clock.clone());
+    node.start().await.unwrap();
+    for tag in 0..40 {
+        node.broadcast(&tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, tag)))
+            .await
+            .unwrap();
+    }
+    a.set_chain(&blocks);
+    a.with(|s| s.mempool.clear());
+    let before = a.with(|s| s.header_calls);
+    clock.advance(60);
+    let mut round = std::pin::pin!(node.tick());
+    tokio::select! {
+        () = &mut round => panic!("forty checks should still be running"),
+        () = tokio::time::sleep(Duration::from_millis(7500)) => {}
+    }
+    assert!(
+        a.with(|s| s.header_calls) > before,
+        "header queued behind status checks"
+    );
+    assert!(
+        a.with(|s| s.received.len()) > 40,
+        "404 resend queued behind status checks"
+    );
+    round.await;
+    assert_eq!(a.with(|s| s.received.len()), 80);
+}
+
+#[tokio::test]
+async fn a_confirmed_watch_rejects_testmempoolaccept_locally() {
+    let mut blocks = build_chain(3, 1);
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    blocks.push(mine(
+        &blocks[3].header,
+        4,
+        vec![tx.clone()],
+        2,
+        REGTEST_BITS,
+    ));
+    let a = FakeSource::honest("a", &blocks);
+    let (node, clock) = started_node(std::slice::from_ref(&a), &blocks).await;
+    let hex = tx_hex(&tx);
+    node.broadcast(&hex).await.unwrap();
+    clock.advance(60);
+    node.recheck_broadcasts().await;
+    let before = a.with(|s| s.calls);
+    let (_, response) = rpc(&node, "testmempoolaccept", json!([[hex]])).await;
+    assert_eq!(response["result"][0]["reject-reason"], "txn-already-known");
+    assert_eq!(response["result"][0]["allowed"], false);
+    assert_eq!(a.with(|s| s.calls), before);
+}
+
+#[tokio::test]
+async fn a_witness_cannot_hide_a_64_byte_merkle_leaf() {
+    let mut blocks = build_chain(3, 1);
+    let mut tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    tx.output[0].script_pubkey = bitcoin::ScriptBuf::from_bytes(vec![0x51; 4]);
+    assert_eq!(tx.base_size(), 64);
+    blocks.push(mine(
+        &blocks[3].header,
+        4,
+        vec![tx.clone()],
+        2,
+        REGTEST_BITS,
+    ));
+    tx.input[0].witness.push([42]);
+    let a = FakeSource::honest("a", &blocks);
+    let (node, clock) = started_node(&[a], &blocks).await;
+    let txid = node.broadcast(&tx_hex(&tx)).await.unwrap();
+    clock.advance(60);
+    node.recheck_broadcasts().await;
+    assert_eq!(
+        node.status()["pending_broadcasts"],
+        json!([txid.to_string()])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_all_cooling_check_stays_due() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let (node, clock) = started_node(std::slice::from_ref(&a), &blocks).await;
+    let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
+    node.broadcast(&hex).await.unwrap();
+    a.with(|s| {
+        s.mempool.clear();
+        s.fail_next.push_back(SourceError::RateLimited {
+            retry_after: Some(10),
+        });
+    });
+    node.poll_round().await;
+    let saved = || {
+        trust_issues::state::decode(&node.save_state().unwrap())
+            .unwrap()
+            .pending
+            .remove(0)
+    };
+    let before = saved();
+    clock.advance(BROADCAST_ALARM_SECS);
+    node.recheck_broadcasts().await;
+    assert_eq!(saved(), before);
+    assert!(has_alarm(&node, "broadcast-not-seen"));
+    tokio::time::advance(Duration::from_secs(10)).await;
+    node.recheck_broadcasts().await;
+    assert_eq!(saved().checks, 1);
+    assert_eq!(a.with(|s| s.received.len()), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_rejections_count_once_and_rate_limits_wait() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
+    node.broadcast(&hex).await.unwrap();
+    let limit = SourceError::RateLimited {
+        retry_after: Some(10),
+    };
+    b.with(|s| s.fail_next.push_back(limit.clone()));
+    node.poll_round().await; // B is cooling before the final send.
+    a.with(|s| s.fail_next.push_back(limit));
+    clock.advance(BROADCAST_GIVE_UP_SECS);
+    node.recheck_broadcasts().await;
+    assert_eq!(node.our_mempool().len(), 1, "429 plus cooling");
+    tokio::time::advance(Duration::from_secs(10)).await;
+    a.with(|s| s.reject_body = Some("rejected".into()));
+    b.with(|s| {
+        s.fail_next.push_back(SourceError::RateLimited {
+            retry_after: Some(10),
+        })
+    });
+    node.recheck_broadcasts().await;
+    assert_eq!(node.our_mempool().len(), 1, "only one final rejection");
+    tokio::time::advance(Duration::from_secs(10)).await;
+    b.with(|s| s.reject_body = Some("rejected".into()));
+    node.recheck_broadcasts().await;
+    assert!(node.our_mempool().is_empty());
+    assert_eq!(a.with(|s| s.received.len()), 2);
+    assert_eq!(b.with(|s| s.received.len()), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_source_cannot_delay_another_sources_resend() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("slow", &blocks);
+    let b = FakeSource::honest("lost", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
+    node.broadcast(&hex).await.unwrap();
+    b.with(|s| s.mempool.clear());
+    a.with(|s| s.request_delay = Some(Duration::from_secs(80)));
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    let mut check = std::pin::pin!(node.recheck_broadcasts());
+    tokio::select! {
+        () = &mut check => panic!("slow source answered early"),
+        () = tokio::time::sleep(Duration::from_secs(2)) => {}
+    }
+    assert_eq!(b.with(|s| s.received.len()), 2);
+    clock.advance(80);
+    check.await;
+    a.with(|s| s.request_delay = None);
+    clock.advance(trust_issues::node::BROADCAST_RECHECK_SECS - 80 - 1);
+    node.recheck_broadcasts().await;
+    assert_eq!(b.with(|s| s.status_calls), 1);
+    clock.advance(1);
+    node.recheck_broadcasts().await;
+    assert_eq!(
+        b.with(|s| s.status_calls),
+        2,
+        "ten minutes since the check started"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewal_during_a_status_request_gets_a_fresh_first_check() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
+    node.broadcast(&hex).await.unwrap();
+    clock.advance(BROADCAST_ALARM_SECS);
+    a.with(|s| s.request_delay = Some(Duration::from_secs(80)));
+    b.with(|s| {
+        s.mempool.clear();
+        s.reject_body = Some("dropped".into());
+    });
+    let mut old = std::pin::pin!(node.recheck_broadcasts());
+    assert!(futures::poll!(&mut old).is_pending());
+    assert_eq!(a.with(|s| s.status_calls), 1);
+    a.with(|s| s.request_delay = None);
+    node.broadcast(&hex).await.unwrap();
+    old.await;
+    assert!(
+        !has_alarm(&node, "broadcast-not-seen"),
+        "the old result raised an alarm"
+    );
+    let before = b.with(|s| s.received.len());
+    clock.advance(BROADCAST_FIRST_CHECK_SECS - 1);
+    node.recheck_broadcasts().await;
+    assert_eq!(b.with(|s| s.received.len()), before);
+    clock.advance(1);
+    node.recheck_broadcasts().await;
+    assert_eq!(b.with(|s| s.received.len()), before + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_waits_until_a_final_send_can_go_on_the_wire() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
+    node.broadcast(&hex).await.unwrap();
+    for source in [&a, &b] {
+        source.with(|s| {
+            s.fail_next.push_back(SourceError::RateLimited {
+                retry_after: Some(120),
+            })
+        });
+    }
+    clock.advance(BROADCAST_GIVE_UP_SECS - 1);
+    node.recheck_broadcasts().await;
+    clock.advance(1);
+    node.recheck_broadcasts().await;
+    assert_eq!(node.our_mempool().len(), 1, "all sources cooling");
+    for source in [&a, &b] {
+        assert_eq!(source.with(|s| s.received.len()), 1);
+    }
+    tokio::time::advance(Duration::from_secs(121)).await;
+    for source in [&a, &b] {
+        source.with(|s| {
+            s.fail_next
+                .push_back(SourceError::Transport("offline".into()))
+        });
+    }
+    node.recheck_broadcasts().await;
+    assert_eq!(node.our_mempool().len(), 1, "still no reachable source");
+    tokio::time::advance(Duration::from_secs(20)).await;
+    node.recheck_broadcasts().await;
+    assert!(node.our_mempool().is_empty());
+    for source in [&a, &b] {
+        assert_eq!(source.with(|s| s.received.len()), 2);
+    }
+}
+
+#[tokio::test]
+async fn expiry_replaces_the_unseen_alarm_only_if_every_final_send_failed() {
+    for final_accepted in [true, false] {
+        let blocks = build_chain(3, 1);
+        let a = FakeSource::honest("a", &blocks);
+        let b = FakeSource::honest("b", &blocks);
+        let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+        let txid = node
+            .broadcast(&tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8)))
+            .await
+            .unwrap();
+        b.with(|s| {
+            s.mempool.clear();
+            s.reject_body = Some("dropped".into());
+        });
+        clock.advance(BROADCAST_ALARM_SECS);
+        node.recheck_broadcasts().await;
+        assert!(has_alarm(&node, "broadcast-not-seen"));
+        if !final_accepted {
+            a.with(|s| s.reject_body = Some("dropped".into()));
+        }
+        clock.advance(BROADCAST_GIVE_UP_SECS - BROADCAST_ALARM_SECS);
+        node.recheck_broadcasts().await;
+        assert!(node.our_mempool().is_empty());
+        assert!(!has_alarm(&node, "broadcast-not-seen"));
+        let alarms = node.alarms();
+        let terminal = alarms.get(&format!("broadcast-gave-up:{txid}"));
+        assert_eq!(terminal.is_some(), !final_accepted);
+        if let Some(a) = terminal {
+            assert_eq!(a.level, trust_issues::node::AlarmLevel::Warning);
+            assert!(a.message.contains("14 days"));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_checkpoint_is_catching_up_until_a_live_poll_finishes() {
+    let blocks = build_chain(2, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let clock = Arc::new(ManualClock::new(
+        u64::from(blocks[2].header.time) + 4 * 3600,
+    ));
+    let make = || {
+        Node::new(
+            settings(Some((0, genesis().block_hash()))),
+            vec![a.clone()],
+            clock.clone(),
+        )
+    };
+    let mut saved: Option<Vec<u8>> = None;
+    for _ in 0..2 {
+        let node = make();
+        if let Some(bytes) = &saved {
+            node.load_state(bytes).unwrap();
+        }
+        node.start().await.unwrap();
+        saved = node.save_state();
+        a.with(|s| s.tip_lie = Some(build_chain(1, 33)[1].block_hash()));
+        node.poll_round().await;
+        assert!(
+            node.alarms()["tip-stale"].message.contains("catching up"),
+            "tip hash without its header"
+        );
+        a.with(|s| s.tip_lie = None);
+        a.with(|s| s.header_delay = Some(Duration::from_secs(60)));
+        let mut round = std::pin::pin!(node.tick());
+        assert!(futures::poll!(&mut round).is_pending());
+        let alarm = node.alarms()["tip-stale"].clone();
+        assert!(alarm.message.contains("catching up"), "{}", alarm.message);
+        assert!(!alarm.message.contains("hiding"));
+        assert_eq!(alarm.level, trust_issues::node::AlarmLevel::Critical);
+        assert!(!node.is_synced());
+        round.await;
+        assert!(node.alarms()["tip-stale"].message.contains("hiding"));
+    }
 }
 
 #[tokio::test]
@@ -258,7 +849,7 @@ async fn send_then_see_it_in_our_mempool_and_spending_lookup() {
     );
     assert_eq!(
         rpc(&node, "getrawmempool", json!([])).await.1["result"],
-        json!([txid])
+        json!([txid.to_string()])
     );
     let prev = blocks[1].txdata[0].compute_txid().to_string();
     let v = rpc(

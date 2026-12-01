@@ -169,6 +169,8 @@ pub struct FakeState {
     pub received: Vec<String>,
     pub mempool: HashMap<Txid, Transaction>,
     pub calls: usize,
+    pub request_delay: Option<Duration>,
+    pub status_calls: usize,
     /// How many times `raw_block` was asked.
     pub raw_block_calls: usize,
     /// `raw_block` waits this long before answering (a slow download).
@@ -242,7 +244,11 @@ impl FakeSource {
         &s.blocks[..=(s.visible as usize).min(s.blocks.len() - 1)]
     }
 
-    fn guard(&self) -> Result<std::sync::MutexGuard<'_, FakeState>, SourceError> {
+    async fn guard(&self) -> Result<std::sync::MutexGuard<'_, FakeState>, SourceError> {
+        let delay = self.with(|s| s.request_delay);
+        if let Some(d) = delay {
+            crate::time::sleep(d).await;
+        }
         let mut s = self.state.lock().unwrap();
         s.calls += 1;
         if let Some(e) = &s.fail {
@@ -271,7 +277,7 @@ impl Source for FakeSource {
     }
 
     async fn tip_hash(&self) -> Result<BlockHash, SourceError> {
-        let s = self.guard()?;
+        let s = self.guard().await?;
         if let Some(h) = s.tip_lie {
             return Ok(h);
         }
@@ -280,7 +286,7 @@ impl Source for FakeSource {
 
     async fn tip_height(&self) -> Result<u32, SourceError> {
         self.with(|s| s.tip_height_calls += 1);
-        let s = self.guard()?;
+        let s = self.guard().await?;
         if let Some(e) = &s.tip_height_error {
             return Err(e.clone());
         }
@@ -298,7 +304,7 @@ impl Source for FakeSource {
         if let Some(d) = delay {
             crate::time::sleep(d).await;
         }
-        let s = self.guard()?;
+        let s = self.guard().await?;
         if let Some((at, error)) = &s.hash_at_error
             && *at == height
         {
@@ -330,7 +336,7 @@ impl Source for FakeSource {
         if let Some(d) = delay {
             crate::time::sleep(d).await;
         }
-        let s = self.guard()?;
+        let s = self.guard().await?;
         if s.missing_header == Some(hash) {
             return Err(SourceError::NotFound);
         }
@@ -356,7 +362,7 @@ impl Source for FakeSource {
         if let Some(d) = delay {
             crate::time::sleep(d).await;
         }
-        let s = self.guard()?;
+        let s = self.guard().await?;
         if s.withheld_blocks.contains(&hash) {
             return Err(SourceError::NotFound);
         }
@@ -373,14 +379,15 @@ impl Source for FakeSource {
     }
 
     async fn raw_tx(&self, txid: Txid) -> Result<Vec<u8>, SourceError> {
-        let s = self.guard()?;
+        let s = self.guard().await?;
         Self::find_tx(&s, txid)
             .map(|(t, _)| serialize(&t))
             .ok_or(SourceError::NotFound)
     }
 
     async fn tx_status(&self, txid: Txid) -> Result<TxStatus, SourceError> {
-        let s = self.guard()?;
+        self.with(|s| s.status_calls += 1);
+        let s = self.guard().await?;
         match Self::find_tx(&s, txid) {
             Some((_, Some((h, _)))) => Ok(TxStatus {
                 confirmed: true,
@@ -397,7 +404,7 @@ impl Source for FakeSource {
     }
 
     async fn merkle_proof(&self, txid: Txid) -> Result<MerkleProof, SourceError> {
-        let s = self.guard()?;
+        let s = self.guard().await?;
         match Self::find_tx(&s, txid) {
             Some((_, Some((h, pos)))) => Ok(MerkleProof {
                 block_height: h,
@@ -409,7 +416,7 @@ impl Source for FakeSource {
     }
 
     async fn outspend(&self, txid: Txid, vout: u32) -> Result<Outspend, SourceError> {
-        let s = self.guard()?;
+        let s = self.guard().await?;
         if let Some(o) = s.outspend_lie.get(&(txid, vout)) {
             return Ok(o.clone());
         }
@@ -434,12 +441,12 @@ impl Source for FakeSource {
     }
 
     async fn fee_estimates(&self) -> Result<FeeMap, SourceError> {
-        let s = self.guard()?;
+        let s = self.guard().await?;
         Ok(s.fees.clone())
     }
 
     async fn broadcast(&self, tx_hex: &str) -> Result<Txid, SourceError> {
-        let mut s = self.guard()?;
+        let mut s = self.guard().await?;
         s.received.push(tx_hex.to_string());
         if let Some(body) = &s.reject_body {
             return Err(SourceError::Http {

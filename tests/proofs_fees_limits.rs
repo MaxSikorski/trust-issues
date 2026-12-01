@@ -54,10 +54,19 @@ fn verified_tx_must_match_txid_and_not_be_64_bytes() {
         verify_tx(&raw, other.compute_txid()).unwrap_err(),
         ProofError::WrongHash
     );
-    assert_eq!(
-        verify_tx(&[0u8; 64], tx.compute_txid()).unwrap_err(),
-        ProofError::SuspiciousSize
-    );
+    let mut small = tx;
+    small.output[0].script_pubkey = bitcoin::ScriptBuf::from_bytes(vec![0x51; 4]);
+    assert_eq!(small.base_size(), 64);
+    for witness in [
+        bitcoin::Witness::new(),
+        bitcoin::Witness::from_slice(&[[1; 32]]),
+    ] {
+        small.input[0].witness = witness;
+        assert_eq!(
+            verify_tx(&serialize(&small), small.compute_txid()).unwrap_err(),
+            ProofError::SuspiciousSize
+        );
+    }
 }
 
 #[test]

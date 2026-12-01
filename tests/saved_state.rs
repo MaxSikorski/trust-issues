@@ -140,6 +140,123 @@ async fn a_pending_broadcast_survives_a_restart() {
 }
 
 #[tokio::test]
+async fn a_version_one_file_resumes_its_pending_send() {
+    use bitcoin::consensus::Encodable;
+    use bitcoin::hashes::{Hash, sha256d};
+    use trust_issues::node::BROADCAST_FIRST_CHECK_SECS;
+
+    let blocks = slow_chain(3);
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let txid = tx.compute_txid();
+    let when = u64::from(blocks[3].header.time) + 60;
+    // Write the original layout independently of the current encoder.
+    let mut bytes = b"TISTATE1".to_vec();
+    bytes.extend(bitcoin::Network::Regtest.magic().to_bytes());
+    0u32.consensus_encode(&mut bytes).unwrap();
+    blocks[0].header.consensus_encode(&mut bytes).unwrap();
+    bytes.extend([0, 0, 1]); // no walked or best headers, one pending send
+    txid.consensus_encode(&mut bytes).unwrap();
+    bitcoin::consensus::serialize(&tx)
+        .consensus_encode(&mut bytes)
+        .unwrap();
+    when.consensus_encode(&mut bytes).unwrap();
+    when.consensus_encode(&mut bytes).unwrap();
+    0u32.consensus_encode(&mut bytes).unwrap();
+    let sum = sha256d::Hash::hash(&bytes);
+    bytes.extend(&sum.as_byte_array()[..4]);
+
+    let a = source("a", &blocks);
+    let (node, clock) = node_over(std::slice::from_ref(&a), &blocks, 0);
+    node.load_state(&bytes).unwrap();
+    node.start().await.unwrap();
+    assert_eq!(node.save_state().unwrap(), bytes);
+    assert_eq!(node.our_mempool(), [(txid, tx_hex(&tx).len() / 2)]);
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert_eq!(a.with(|s| s.received.clone()), [tx_hex(&tx)]);
+    let saved = node.save_state().unwrap();
+    assert_eq!(&saved[..8], b"TISTATE1");
+    assert_eq!(state::decode(&saved).unwrap().pending[0].checks, 1);
+}
+
+#[tokio::test]
+async fn a_saved_watch_returns_as_pending_and_is_proven_again() {
+    let mut blocks = slow_chain(30);
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    blocks.push(mine(
+        &blocks[30].header,
+        31,
+        vec![tx.clone()],
+        1,
+        REGTEST_BITS,
+    ));
+    let a = source("a", &blocks);
+    let (node, clock) = node_over(std::slice::from_ref(&a), &blocks, 20);
+    node.start().await.unwrap();
+    node.tick().await;
+    let txid = node.broadcast(&tx_hex(&tx)).await.unwrap();
+    clock.advance(60);
+    node.recheck_broadcasts().await;
+    assert!(node.our_mempool().is_empty());
+    let saved = node.save_state().unwrap();
+    assert_eq!(&saved[..8], b"TISTATE1");
+    let mut state = state::decode(&saved).unwrap();
+    assert_eq!(state.pending[0].raw, bitcoin::consensus::serialize(&tx));
+    // A txid does not commit to the witness. A checksummed file with the
+    // same txid must never supply the bytes we report as confirmed.
+    let mut edited = tx.clone();
+    edited.input[0].witness.push([42]);
+    state.pending[0].raw = bitcoin::consensus::serialize(&edited);
+    let (again, clock) = node_over(std::slice::from_ref(&a), &blocks, 20);
+    again.load_state(&state::encode(&state)).unwrap();
+    again.start().await.unwrap();
+    assert_eq!(
+        again.status()["pending_broadcasts"],
+        serde_json::json!([txid.to_string()])
+    );
+    clock.advance(60);
+    let calls = a.with(|s| s.status_calls);
+    again.recheck_broadcasts().await;
+    assert!(a.with(|s| s.status_calls) > calls);
+    assert!(again.our_mempool().is_empty());
+    assert_eq!(
+        again.get_tx(txid).await.unwrap(),
+        (tx.clone(), Some((blocks[31].block_hash(), 31)))
+    );
+    assert_eq!(a.with(|s| s.received.clone()), [tx_hex(&tx)]);
+}
+
+#[tokio::test]
+async fn restoring_a_queue_staggers_the_first_checks() {
+    let blocks = slow_chain(3);
+    let a = source("a", &blocks);
+    let make = || node_over(std::slice::from_ref(&a), &blocks, 0);
+    let (node, _) = make();
+    node.start().await.unwrap();
+    for i in 0..40 {
+        node.broadcast(&tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, i)))
+            .await
+            .unwrap();
+    }
+    let (again, clock) = make();
+    clock.advance(3600);
+    again.load_state(&node.save_state().unwrap()).unwrap();
+    again.start().await.unwrap();
+    again.recheck_broadcasts().await;
+    let first = a.with(|s| s.status_calls);
+    assert!(
+        (1..40).contains(&first),
+        "expected a partial first scan, got {first}"
+    );
+    clock.advance(15);
+    again.recheck_broadcasts().await;
+    assert!((first + 1..40).contains(&a.with(|s| s.status_calls)));
+    clock.advance(45);
+    again.recheck_broadcasts().await;
+    assert_eq!(a.with(|s| s.status_calls), 40);
+}
+
+#[tokio::test]
 async fn a_tampered_saved_chain_is_discarded_and_the_node_starts_fresh() {
     let blocks = slow_chain(30);
     let (a, b) = (source("a", &blocks), source("b", &blocks));
@@ -343,12 +460,30 @@ async fn too_few_answers_keep_the_saved_state_for_the_next_round() {
         (n.save_state().unwrap(), txid)
     };
     b.with(|st| st.fail = Some(trust_issues::source::SourceError::Transport("down".into())));
-    let (n, _) = bootstrapping_node(&[a.clone(), b.clone()], &blocks);
-    n.load_state(&saved).unwrap();
+    a.with(|s| s.mempool.clear());
+    let (n, clock) = bootstrapping_node(&[a.clone(), b.clone()], &blocks);
+    let mut state = state::decode(&saved).unwrap();
+    state.pending[0].first_sent -= trust_issues::node::BROADCAST_GIVE_UP_SECS;
+    n.load_state(&state::encode(&state)).unwrap();
+    assert_eq!(
+        n.status()["pending_broadcasts"],
+        serde_json::json!([txid.to_string()])
+    );
+    clock.advance(60);
+    n.recheck_broadcasts().await;
+    assert_eq!(a.with(|s| s.received.len()), 1, "genesis not checked yet");
     assert!(n.start().await.is_err(), "can't prove it yet");
     assert_eq!(n.our_mempool().len(), 1, "the broadcast is back at once");
     assert_eq!(n.our_mempool()[0].0, txid);
     assert!(!n.alarms().contains_key("saved-state-discarded"));
+    n.tick().await;
+    assert!(!n.is_ready());
+    assert_eq!(a.with(|s| s.received.len()), 2, "relayed during warm-up");
+    assert_eq!(b.with(|s| s.received.len()), 1);
+    assert_eq!(
+        n.status()["pending_broadcasts"],
+        serde_json::json!([txid.to_string()])
+    );
     b.with(|st| st.fail = None);
     // (Past the backoff b's failure earned.)
     tokio::time::advance(trust_issues::limits::BACKOFF_CAP * 2).await;

@@ -196,10 +196,10 @@ pub fn verify_block_for(
 
 /// Decode a raw transaction and check it is the one `expected` names.
 pub fn verify_tx(raw: &[u8], expected: Txid) -> Result<Transaction, ProofError> {
-    if raw.len() == 64 {
+    let tx: Transaction = deserialize(raw).map_err(|_| ProofError::Undecodable)?;
+    if tx.base_size() == 64 {
         return Err(ProofError::SuspiciousSize);
     }
-    let tx: Transaction = deserialize(raw).map_err(|_| ProofError::Undecodable)?;
     if tx.compute_txid() != expected {
         return Err(ProofError::WrongHash);
     }

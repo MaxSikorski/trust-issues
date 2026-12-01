@@ -349,11 +349,15 @@ async fn fees_use_btc_per_kb_and_signal_missing_estimates() {
     let mut client = Client::connect(node.clone());
     let fee = "blockchain.estimatefee";
     assert_eq!(client.call(fee, json!([6])).await["result"], -1);
-    for source in sources {
+    for source in &sources {
         source.with(|s| s.fees.insert(6, 10.0));
     }
     node.refresh_fees().await;
     assert_eq!(client.call(fee, json!([6])).await["result"], 0.0001);
+    sources[0].with(|s| s.fees.insert(6, 1.0));
+    sources[1].with(|s| s.fees.insert(6, 3899.0));
+    node.refresh_fees().await;
+    assert_eq!(client.call(fee, json!([6])).await["result"], 0.01);
 }
 
 #[tokio::test(start_paused = true)]

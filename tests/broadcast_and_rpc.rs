@@ -2427,6 +2427,169 @@ fn every_supported_method_is_known_to_the_dispatcher() {
 mod http;
 
 #[tokio::test]
+async fn raspiblitz_stop_requires_cookie_and_replies_during_warmup() {
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use futures::StreamExt;
+    use http::{basic, request};
+    use tower::ServiceExt;
+
+    let node = Arc::new(Node::new(
+        settings(None),
+        vec![],
+        Arc::new(ManualClock::new(1)),
+    ));
+    assert!(!node.is_ready());
+    let app = router(
+        node.clone(),
+        Auth {
+            cookie_password: "c00k1e".into(),
+            user: None,
+            password: None,
+        },
+    );
+    let body = r#"{"id":7,"method":"stop"}"#;
+    let mut shutdown = std::pin::pin!(node.wait_for_shutdown());
+    assert_eq!(request(&app, "/", None, body).await.0.as_u16(), 401);
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    let request = Request::post("/")
+        .header(header::AUTHORIZATION, basic(b"__cookie__:c00k1e"))
+        .body(Body::from(body))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    let mut stream = response.into_body().into_data_stream();
+    let bytes = stream.next().await.unwrap().unwrap();
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        reply,
+        json!({"result": "Bitcoin Core stopping", "error": null, "id": 7})
+    );
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    assert!(stream.next().await.is_none());
+    assert!(futures::poll!(&mut shutdown).is_ready());
+    assert!(futures::poll!(std::pin::pin!(node.wait_for_shutdown())).is_ready());
+}
+
+#[tokio::test]
+async fn raspiblitz_validateaddress_checks_network_checksums_and_scripts() {
+    use bitcoin::Network;
+
+    let hash = "0102030405060708090a0b0c0d0e0f1011121314";
+    let program = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+    let signet = [
+        "tb1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5r7fxez",
+        "tb1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusqnfe5xq",
+        "tb1pqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusqe7ea7u",
+    ];
+    let regtest = [
+        "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt",
+        "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusq7snjn6",
+        "bcrt1pqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusq58nmtx",
+    ];
+    for (network, addresses, wrong_hrp) in [
+        (Network::Signet, signet, regtest[0]),
+        (Network::Regtest, regtest, signet[0]),
+    ] {
+        let node = Node::new(
+            trust_issues::node::Settings {
+                network,
+                ..settings(None)
+            },
+            vec![],
+            Arc::new(ManualClock::new(1)),
+        );
+        for (address, script, isscript, witness) in [
+            (addresses[0], format!("0014{hash}"), false, Some((0, hash))),
+            (
+                addresses[1],
+                format!("0020{program}"),
+                true,
+                Some((0, program)),
+            ),
+            (
+                addresses[2],
+                format!("5120{program}"),
+                true,
+                Some((1, program)),
+            ),
+            (
+                "mfcHP2WMCVLsVZA8yrovmhMgxNFW9r98xw",
+                format!("76a914{hash}88ac"),
+                false,
+                None,
+            ),
+            (
+                "2MsLZ5FqqYpjM1Q1W4X81zMVZTF9gdbhVwd",
+                format!("a914{hash}87"),
+                true,
+                None,
+            ),
+        ] {
+            let (status, reply) = rpc(&node, "validateaddress", json!([address])).await;
+            let mut expected = json!({
+                "isvalid": true, "address": address, "scriptPubKey": script,
+                "isscript": isscript, "iswitness": witness.is_some(),
+            });
+            if let Some((version, program)) = witness {
+                expected["witness_version"] = json!(version);
+                expected["witness_program"] = json!(program);
+            }
+            assert_eq!(status, 200, "{network} {address}: {reply}");
+            assert_eq!(reply["result"], expected, "{network} {address}");
+        }
+        let wrong_checksum = format!("{}q", &addresses[0][..addresses[0].len() - 1]);
+        for address in [
+            "bc1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5fcj4z3",
+            wrong_hrp,
+            "garbage",
+            &wrong_checksum,
+        ] {
+            let (status, reply) = rpc(&node, "validateaddress", json!({"address": address})).await;
+            assert_eq!(status, 200, "{network} {address}: {reply}");
+            let result = &reply["result"];
+            assert_eq!(result["isvalid"], false, "{network} {address}");
+            assert!(
+                result["error"]
+                    .as_str()
+                    .is_some_and(|error| !error.is_empty())
+            );
+            assert_eq!(result["error_locations"], json!([]));
+            assert_eq!(result.as_object().unwrap().len(), 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn raspiblitz_getnettotals_has_cores_unlimited_upload_shape() {
+    let node = Node::new(
+        settings(None),
+        vec![],
+        Arc::new(ManualClock::new(1_800_000_000)),
+    );
+    let (status, reply) = rpc(&node, "getnettotals", json!([])).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "totalbytesrecv": 0,
+            "totalbytessent": 0,
+            "timemillis": 1_800_000_000_000_u64,
+            "uploadtarget": {
+                "timeframe": 86400, "target": 0, "target_reached": false,
+                "serve_historical_blocks": true, "bytes_left_in_cycle": 0, "time_left_in_cycle": 0,
+            },
+        })
+    );
+    let (_, help) = rpc(&node, "help", json!([])).await;
+    let help = help["result"].as_str().unwrap();
+    for method in ["stop", "validateaddress", "getnettotals"] {
+        assert!(help.contains(method), "missing {method} in {help}");
+    }
+}
+
+#[tokio::test]
 async fn basic_auth_matches_only_complete_credential_pairs() {
     use http::{basic, request};
     let blocks = build_chain(2, 1);

@@ -136,15 +136,23 @@ pub const IN_FLIGHT_WAIT: Duration = Duration::from_secs(10);
 /// Unix seconds. Injected so tests can move time deterministically.
 pub trait Clock: Send + Sync {
     fn now(&self) -> u64;
+
+    fn now_millis(&self) -> u64 {
+        self.now().saturating_mul(1000)
+    }
 }
 
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> u64 {
+        self.now_millis() / 1000
+    }
+
+    fn now_millis(&self) -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0)
     }
 }
@@ -713,6 +721,8 @@ pub struct Node {
     sources: Vec<Handle>,
     chain: RwLock<HeaderChain>,
     ready: AtomicBool,
+    #[cfg(feature = "server")]
+    shutdown_requested: tokio::sync::watch::Sender<bool>,
     blocks: Mutex<BlockCache>,
     #[cfg(feature = "server")]
     recent_changed: std::sync::OnceLock<tokio::sync::Notify>,
@@ -1097,6 +1107,8 @@ impl Node {
             clock,
             sources: handles,
             ready: AtomicBool::new(false),
+            #[cfg(feature = "server")]
+            shutdown_requested: tokio::sync::watch::Sender::new(false),
             blocks: Mutex::new(BlockCache::default()),
             #[cfg(feature = "server")]
             recent_changed: Default::default(),
@@ -1649,6 +1661,26 @@ impl Node {
 
     pub fn now(&self) -> u64 {
         self.clock.now()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn now_millis(&self) -> u64 {
+        self.clock.now_millis()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn request_shutdown(&self) {
+        self.shutdown_requested.send_replace(true);
+    }
+
+    /// Wait for an RPC to request graceful shutdown, even if it already did.
+    #[cfg(feature = "server")]
+    pub async fn wait_for_shutdown(&self) {
+        self.shutdown_requested
+            .subscribe()
+            .wait_for(|requested| *requested)
+            .await
+            .expect("the node holds the shutdown sender");
     }
 
     pub fn uptime(&self) -> u64 {

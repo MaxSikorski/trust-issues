@@ -287,8 +287,8 @@ async fn health_check(bind: std::net::SocketAddr, require_synced: bool) -> ! {
     }
 }
 
-/// Wait for Ctrl-C or SIGTERM (what systemd and Docker send to stop us).
-async fn shutdown_signal() {
+/// Wait for Ctrl-C, SIGTERM (systemd and Docker), or an authenticated RPC stop.
+async fn shutdown_signal(node: &Node) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -306,6 +306,7 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = term => {},
+        _ = node.wait_for_shutdown() => {},
     }
     systemd::stopping();
     info!("shutting down");
@@ -785,9 +786,10 @@ async fn main() -> Result<()> {
         cfg.rpc_bind,
         status_line(&node)
     ));
+    let shutdown_node = node.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            shutdown_signal(&shutdown_node).await;
             if let Some(task) = electrum {
                 task.abort();
                 let _ = task.await;

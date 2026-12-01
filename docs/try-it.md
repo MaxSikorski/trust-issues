@@ -81,10 +81,10 @@ source "$HOME/trust-issues-signet/env" && docker compose down --rmi local
 
 If you tried Level 3, back up anything you want to keep first, such as an LND wallet's `channel.backup`. Docker created some of these files, so they may need `sudo` to copy.
 
-Then remove only what the quickstart created in its folder. This leaves anything else alone and stops with an error if the folder holds something unexpected. Docker owns some of these files, so your computer may ask for your login password. If you chose a custom folder, use its exact path instead.
+Then remove only what the quickstart created in its folder. This leaves anything else alone and stops with an error if the folder holds something unexpected. Docker owns some of these files, so your computer may ask for your login password. If you chose a custom folder, put its exact path at the end instead.
 
 ```bash
-cd "$HOME/trust-issues-signet" && sudo rm -rf -- tor trust-issues cln lnd env env.bak-* compose.override.yaml* compose.electrum-local.yaml* .quickstart.* .trust-issues-quickstart && cd .. && rmdir trust-issues-signet
+sudo bash -c 'cd "$1" && rm -rf -- tor trust-issues cln lnd env env.bak-* compose.override.yaml* compose.electrum-local.yaml* .quickstart.* .trust-issues-quickstart && cd .. && rmdir "$1"' _ "$HOME/trust-issues-signet"
 ```
 
 You can now delete the downloaded checkout using Finder or your file manager. If you also want to erase the practice wallet from Level 2, delete that wallet separately in Sparrow.

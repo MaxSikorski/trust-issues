@@ -2016,7 +2016,6 @@ impl Node {
                     txid: *txid,
                     raw: Vec::<u8>::from_hex(&p.hex).ok()?,
                     first_sent: p.first_sent,
-                    unseen_since: p.unseen_since,
                     last_check: p.last_check,
                     checks: p.checks,
                 })
@@ -2049,7 +2048,6 @@ impl Node {
             txid.hash(&mut b);
             p.hex.hash(&mut b);
             p.first_sent.hash(&mut b);
-            p.unseen_since.hash(&mut b);
             p.checks.hash(&mut b);
             p.last_check.hash(&mut b);
         }
@@ -2257,7 +2255,9 @@ impl Node {
                 hex: b.raw.to_lower_hex_string().into(),
                 posts: Default::default(),
                 first_sent: b.first_sent,
-                unseen_since: b.unseen_since,
+                // Not saved: after a restart the not-seen clock starts again, and
+                // the restore check decides before any alarm.
+                unseen_since: self.now(),
                 last_check: b.last_check,
                 checks: b.checks,
             });
@@ -4499,10 +4499,15 @@ impl Node {
                     accepted,
                     already_confirmed,
                 }) => {
-                    let repeated = p.missed.contains_key(&i);
+                    // Only an earlier re-send it took (or answered "already in the
+                    // block chain") makes this a repeat. Either answer counts once:
+                    // said again without the explorer showing us the transaction,
+                    // it's only a claim, and two liars could hide a dropped penalty.
+                    let took = accepted || already_confirmed;
+                    let repeated = p.missed.get(&i).is_some_and(|c| *c > 0);
                     let count = p.missed.entry(i).or_default();
-                    *count = count.saturating_add(u32::from(accepted));
-                    seen += usize::from(already_confirmed || (accepted && !repeated));
+                    *count = count.saturating_add(u32::from(took));
+                    seen += usize::from(took && !repeated);
                 }
                 Some(BroadcastSighting::Unverified) | None => {}
             }
@@ -4544,6 +4549,16 @@ impl Node {
         p.last_check = started;
         p.next_check = started.saturating_add(BROADCAST_RECHECK_SECS);
         p.needs_restore_check = !ready;
+        // The not-seen clock: while enough explorers hold it, it keeps
+        // moving; the first check that finds too few starts it there and
+        // looks again in a minute, so one busy round isn't an alarm but an
+        // explorer that really dropped it is caught within five minutes.
+        if seen >= MIN_AGREEING {
+            p.unseen_since = started;
+        } else if p.last_seen >= MIN_AGREEING {
+            p.unseen_since = started;
+            p.next_check = started.saturating_add(BROADCAST_FIRST_CHECK_SECS);
+        }
         p.last_seen = seen;
         self.broadcast_alarm(txid, seen, self.now().saturating_sub(p.unseen_since));
     }

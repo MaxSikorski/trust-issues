@@ -19,9 +19,8 @@ use bitcoin::hashes::{Hash, sha256d};
 use bitcoin::p2p::Magic;
 use bitcoin::{Network, Txid};
 
-/// The first 8 bytes of a version-one state file.
+/// The first 8 bytes of a saved state file, version included.
 pub const MAGIC: &[u8; 8] = b"TISTATE1";
-const MAGIC_WITH_UNSEEN_SINCE: &[u8; 8] = b"TISTATE2";
 
 /// A node's saved state (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +43,6 @@ pub struct SavedBroadcast {
     pub txid: Txid,
     pub raw: Vec<u8>,
     pub first_sent: u64,
-    pub unseen_since: u64,
     pub last_check: u64,
     pub checks: u32,
 }
@@ -77,12 +75,7 @@ fn decode_headers(r: &mut &[u8]) -> Result<Vec<Header>, bitcoin::consensus::enco
 /// The file's bytes for `state`.
 pub fn encode(state: &SavedState) -> Vec<u8> {
     let mut out = Vec::new();
-    let has_unseen_since = state.pending.iter().any(|p| p.unseen_since != p.first_sent);
-    out.extend_from_slice(if has_unseen_since {
-        MAGIC_WITH_UNSEEN_SINCE
-    } else {
-        MAGIC
-    });
+    out.extend_from_slice(MAGIC);
     out.extend_from_slice(&state.network.magic().to_bytes());
     // Writing to a Vec can't fail.
     let w = &mut out;
@@ -99,9 +92,6 @@ pub fn encode(state: &SavedState) -> Vec<u8> {
         p.first_sent.consensus_encode(w).expect("vec");
         p.last_check.consensus_encode(w).expect("vec");
         p.checks.consensus_encode(w).expect("vec");
-        if has_unseen_since {
-            p.unseen_since.consensus_encode(w).expect("vec");
-        }
     }
     let sum = sha256d::Hash::hash(&out);
     out.extend_from_slice(&sum.as_byte_array()[..4]);
@@ -118,11 +108,9 @@ pub fn decode(bytes: &[u8]) -> Result<SavedState, String> {
     if sha256d::Hash::hash(body).as_byte_array()[..4] != *sum {
         return Err("checksum doesn't match (a torn or corrupted file)".into());
     }
-    let has_unseen_since = match &body[..MAGIC.len()] {
-        magic if magic == MAGIC => false,
-        magic if magic == MAGIC_WITH_UNSEEN_SINCE => true,
-        _ => return Err("not a saved state file, or another version".into()),
-    };
+    if &body[..MAGIC.len()] != MAGIC {
+        return Err("not a saved state file, or another version".into());
+    }
     let mut magic = [0u8; 4];
     magic.copy_from_slice(&body[MAGIC.len()..MAGIC.len() + 4]);
     let network = Network::from_magic(Magic::from_bytes(magic))
@@ -136,23 +124,12 @@ pub fn decode(bytes: &[u8]) -> Result<SavedState, String> {
     let n = bitcoin::VarInt::consensus_decode(&mut r).map_err(bad)?.0;
     let mut pending = Vec::new();
     for _ in 0..n {
-        let txid = Txid::consensus_decode(&mut r).map_err(bad)?;
-        let raw = Vec::<u8>::consensus_decode(&mut r).map_err(bad)?;
-        let first_sent = u64::consensus_decode(&mut r).map_err(bad)?;
-        let last_check = u64::consensus_decode(&mut r).map_err(bad)?;
-        let checks = u32::consensus_decode(&mut r).map_err(bad)?;
-        let unseen_since = if has_unseen_since {
-            u64::consensus_decode(&mut r).map_err(bad)?
-        } else {
-            first_sent
-        };
         pending.push(SavedBroadcast {
-            txid,
-            raw,
-            first_sent,
-            unseen_since,
-            last_check,
-            checks,
+            txid: Txid::consensus_decode(&mut r).map_err(bad)?,
+            raw: Vec::<u8>::consensus_decode(&mut r).map_err(bad)?,
+            first_sent: u64::consensus_decode(&mut r).map_err(bad)?,
+            last_check: u64::consensus_decode(&mut r).map_err(bad)?,
+            checks: u32::consensus_decode(&mut r).map_err(bad)?,
         });
     }
     if !r.is_empty() {

@@ -606,6 +606,85 @@ async fn a_source_that_forgets_a_broadcast_gets_it_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_long_held_broadcast_survives_one_check_where_explorers_are_busy() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let code = format!("broadcast-not-seen:{}", pair.tx.compute_txid());
+    // Held by both for an hour of checks (and renewals).
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    for _ in 0..6 {
+        pair.clock.advance(BROADCAST_RECHECK_SECS);
+        pair.send().await;
+        pair.node.recheck_broadcasts().await;
+    }
+    assert!(!has_alarm(&pair.node, &code));
+    // One check where bob is cooling: alice alone holds it this round.
+    pair.b
+        .with(|s| s.fail = Some(SourceError::Transport("busy".into())));
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(
+        !has_alarm(&pair.node, &code),
+        "seen by two minutes ago: one busy round isn't five minutes unseen"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_already_in_the_chain_claims_dont_hide_a_dropped_broadcast() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    // Both drop it and then claim "already in the block chain" to every
+    // re-send, but neither ever shows it to us and it never confirms.
+    for s in [&pair.a, &pair.b] {
+        s.with(|st| {
+            st.mempool.clear();
+            st.reject_body = Some("Transaction outputs already in utxo set".into());
+        });
+    }
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(
+        !has_alarm(&pair.node, &format!("broadcast-not-seen:{txid}")),
+        "the first claim counts (an index can lag its own node)"
+    );
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    for _ in 0..BROADCAST_ALARM_SECS / BROADCAST_FIRST_CHECK_SECS {
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+    }
+    assert!(has_alarm(&pair.node, &format!("broadcast-not-seen:{txid}")));
+    assert!(has_alarm(
+        &pair.node,
+        &format!("broadcast-forgotten:{txid}")
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_resend_then_an_accepted_one_still_counts_as_seen() {
+    let pair = RelayPair::new().await;
+    pair.b.with(|s| s.reject_body = Some("refused".into()));
+    pair.send().await;
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    // Bob takes it on the next re-send: its first accepted one.
+    pair.b.with(|s| s.reject_body = None);
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    let txid = pair.tx.compute_txid();
+    assert!(!has_alarm(
+        &pair.node,
+        &format!("broadcast-forgotten:{txid}")
+    ));
+    assert!(!has_alarm(
+        &pair.node,
+        &format!("broadcast-not-seen:{txid}")
+    ));
+}
+
+#[tokio::test(start_paused = true)]
 async fn minute_by_minute_renewals_preserve_the_unseen_alarm() {
     let mut pair = RelayPair::new().await;
     pair.b.with(|s| s.reject_body = Some("refused".into()));
@@ -643,7 +722,16 @@ async fn minute_by_minute_renewals_preserve_the_unseen_alarm() {
     restored.start().await.unwrap();
     pair.clock.advance(60);
     restored.recheck_broadcasts().await;
-    assert!(has_alarm(&restored, &code), "restore kept the alarm age");
+    assert!(
+        !has_alarm(&restored, &code),
+        "the not-seen clock isn't saved: no alarm before the restore check"
+    );
+    pair.clock.advance(BROADCAST_ALARM_SECS);
+    restored.recheck_broadcasts().await;
+    assert!(
+        has_alarm(&restored, &code),
+        "the restore check still finds only one explorer holding it"
+    );
 
     pair.clock.advance(60);
     pair.node.recheck_broadcasts().await;
@@ -689,21 +777,30 @@ async fn an_explorer_that_keeps_dropping_a_broadcast_stops_counting_as_seen() {
     pair.node.recheck_broadcasts().await;
     assert_eq!(pair.posts(), [1, 3]);
     let alarms = pair.node.alarms();
-    assert!(
-        alarms.contains_key(&unseen),
-        "the second re-send must not count as seen"
-    );
     let warning = &alarms[&forgotten];
     assert_eq!(warning.level, trust_issues::node::AlarmLevel::Warning);
     assert_eq!(
         warning.message,
         format!("bob keeps dropping transaction {txid}; re-sent 2 times")
     );
+    // The second re-send doesn't count: the not-seen clock starts here and
+    // the node looks again every minute; still dropped after five minutes
+    // means the alarm.
+    assert!(!has_alarm(&pair.node, &unseen));
+    for _ in 0..BROADCAST_ALARM_SECS / BROADCAST_FIRST_CHECK_SECS {
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+    }
+    assert!(
+        has_alarm(&pair.node, &unseen),
+        "the repeated re-sends must not count as seen"
+    );
 
     pair.b.with(|s| s.forget_broadcasts = false);
+    let posts = pair.posts()[1];
     pair.clock.advance(BROADCAST_RECHECK_SECS);
     pair.node.recheck_broadcasts().await;
-    assert_eq!(pair.posts(), [1, 4]);
+    assert_eq!(pair.posts()[1], posts + 1);
     assert!(has_alarm(&pair.node, &unseen));
     assert!(
         has_alarm(&pair.node, &forgotten),
@@ -712,12 +809,13 @@ async fn an_explorer_that_keeps_dropping_a_broadcast_stops_counting_as_seen() {
 
     pair.clock.advance(BROADCAST_RECHECK_SECS);
     pair.node.recheck_broadcasts().await;
-    assert_eq!(pair.posts(), [1, 4]);
+    assert_eq!(pair.posts()[1], posts + 1, "held now: no re-send");
     assert!(!has_alarm(&pair.node, &forgotten));
     assert!(!has_alarm(&pair.node, &unseen));
-    for source in [&pair.a, &pair.b] {
-        assert_eq!(source.with(|s| (s.status_calls, s.raw_tx_calls)), (4, 4));
-    }
+    // One status read and one raw read per check: no extra requests.
+    let [a, b] = [&pair.a, &pair.b].map(|s| s.with(|st| (st.status_calls, st.raw_tx_calls)));
+    assert_eq!(a, b);
+    assert_eq!(a.0, a.1);
 }
 
 #[tokio::test(start_paused = true)]

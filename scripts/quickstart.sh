@@ -165,15 +165,46 @@ load_env() {
 port_busy() { (: <>/dev/tcp/127.0.0.1/50001) 2>/dev/null; }
 
 check_resources() {
-    local available
+    local available docker_disk docker_os=''
     # Our own running forwarder owns the port on a rerun; anything else fails late.
     if port_busy && [[ -z $(docker compose ps -q electrum-forward 2>/dev/null) ]]; then
         die 'Port 50001 is already in use by another app (maybe another Electrum server). Stop it, then run the quickstart again.'
     fi
-    available=$(df -Pk "$wallet_dir" | awk 'END {print $4}') || available=''
+    available=$(free_kb "$wallet_dir")
     if [[ ! $available =~ ^[0-9]+$ ]] || (( available < 5 * 1024 * 1024 )); then
-        echo 'Could not confirm 5 GB free. Make room on the wallet disk and in Docker for the build.' >&2
+        echo 'Could not confirm 5 GB free on the wallet disk. Make room there before the build.' >&2
     fi
+    docker_disk=$(docker_disk_dir) || docker_disk=''
+    docker_os=${docker_disk%%|*} docker_disk=${docker_disk#*|}
+    available=''
+    [[ -n $docker_disk ]] && available=$(free_kb "$docker_disk")
+    if [[ ! $available =~ ^[0-9]+$ ]] || (( available < 5 * 1024 * 1024 )); then
+        echo 'Could not confirm 5 GB free for Docker (images and the build). Make room on the disk Docker uses.' >&2
+    fi
+    if [[ $docker_os == 'Docker Desktop'* ]]; then
+        echo 'Docker Desktop also has its own disk limit: Settings, Resources, "Disk usage limit".' >&2
+    fi
+}
+
+free_kb() { df -Pk "$1" 2>/dev/null | awk 'END {print $4}'; }
+
+# Prints "<Docker OS>|<folder on this computer where Docker keeps images>".
+# DockerRootDir is a path inside Docker's virtual machine on macOS (OrbStack,
+# Docker Desktop), so there we measure the Mac folder that holds that disk.
+docker_disk_dir() {
+    local info os root dir='' d
+    info=$(docker info --format '{{.OperatingSystem}}|{{.DockerRootDir}}' 2>/dev/null) || return 1
+    os=${info%%|*} root=${info#*|}
+    case $os in
+        OrbStack*) dir=$HOME ;; # its disk grows inside the Mac's home disk
+        'Docker Desktop'*)
+            dir=$HOME
+            for d in "$HOME/Library/Containers/com.docker.docker" "$HOME/.docker/desktop"; do
+                if [[ -d $d ]]; then dir=$d; break; fi
+            done ;;
+        *) if [[ -n $root && -d $root ]]; then dir=$root; fi ;;
+    esac
+    printf '%s|%s\n' "$os" "$dir"
 }
 
 prepare_mount() {
@@ -517,7 +548,7 @@ self_test() (
     prepare_mount trust-issues trustissues /data
     port_busy() { return 0; }
     df() { printf 'Filesystem 1024-blocks Used Available\nx 1 1 99999999\n'; }
-    check_resources
+    check_resources 2>/dev/null
     running=no
     if (check_resources) >"$fixture/out" 2>&1; then die 'FAIL foreign port owner accepted'; fi
     grep -q 'Port 50001 is already in use' "$fixture/out" || die 'FAIL port message'
@@ -525,6 +556,43 @@ self_test() (
     grep -q 'see the Docker error above' "$fixture/out" || die 'FAIL prepare message'
     unset -f port_busy df
     echo 'PASS rerun while running skips the one-off container, foreign port owner stops early, honest Docker errors'
+
+    # Free space: the wallet disk and Docker's own disk, measured on this computer.
+    local fake_info fake_free real_home=$HOME
+    HOME="$fixture/home"
+    mkdir -p "$HOME/Library/Containers/com.docker.docker" "$fixture/dockerroot"
+    port_busy() { return 1; }
+    docker() {
+        case "$*" in
+            'info --format {{.OperatingSystem}}|{{.DockerRootDir}}') [[ -n $fake_info ]] && echo "$fake_info" ;;
+            *) return 1 ;;
+        esac
+    }
+    df() { echo "$2" >> "$fixture/df-paths"; printf 'Filesystem 1024-blocks Used Available\nx 1 1 %s\n' "$fake_free"; }
+    for c in "OrbStack|/var/lib/docker|$HOME" \
+        "Docker Desktop|/var/lib/docker|$HOME/Library/Containers/com.docker.docker" \
+        "Ubuntu 24.04.1 LTS|$fixture/dockerroot|$fixture/dockerroot"; do
+        fake_info=${c%|*} fake_free=99999999
+        : > "$fixture/df-paths"
+        check_resources 2> "$fixture/out"
+        [[ $(sed -n 2p "$fixture/df-paths") == "${c##*|}" ]] || die "FAIL Docker disk for ${c%%|*}"
+        if [[ $c == 'Docker Desktop'* ]]; then
+            grep -q 'Disk usage limit' "$fixture/out" || die 'FAIL Docker Desktop limit hint'
+        else
+            [[ ! -s $fixture/out ]] || die "FAIL warning with room to spare for ${c%%|*}"
+        fi
+    done
+    fake_info='OrbStack|/var/lib/docker' fake_free=1024
+    check_resources 2> "$fixture/out"
+    grep -q 'on the wallet disk' "$fixture/out" || die 'FAIL low wallet disk not reported'
+    grep -q 'free for Docker' "$fixture/out" || die 'FAIL low Docker disk not reported'
+    fake_info='' fake_free=99999999
+    check_resources 2> "$fixture/out"
+    grep -q 'free for Docker' "$fixture/out" || die 'FAIL unknown Docker disk not reported'
+    grep -q 'on the wallet disk' "$fixture/out" && die 'FAIL wallet disk wrongly reported'
+    HOME=$real_home
+    unset -f port_busy df docker
+    echo 'PASS free space checked on the wallet disk and on Docker'"'"'s own disk (OrbStack, Docker Desktop, Linux), warnings only'
 
     # --lan is remembered by later plain starts; --local turns it off again.
     lan=false; lan_flag=''

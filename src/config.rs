@@ -86,7 +86,7 @@ pub struct SourceSpec {
     pub route: Route,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub network: Network,
     pub rpc_bind: SocketAddr,
@@ -100,7 +100,22 @@ pub struct Config {
     pub sources: Vec<SourceSpec>,
 }
 
-#[derive(Debug, Deserialize)]
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("network", &self.network)
+            .field("rpc_bind", &self.rpc_bind)
+            .field("data_dir", &self.data_dir)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("checkpoint", &self.checkpoint)
+            .field("fee_ceiling_sat_vb", &self.fee_ceiling_sat_vb)
+            .field("requests_per_sec", &self.requests_per_sec)
+            .field("sources", &self.sources)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     network: Option<String>,
@@ -412,6 +427,12 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
                 ConfigError::BadValue("rpc_bind must be an address like 127.0.0.1:38332".into())
             })?;
 
+    if file.rpc_user.as_deref().is_some_and(|u| u.contains(':')) {
+        return Err(ConfigError::BadValue(
+            "rpc_user cannot contain ':' because it separates the Basic username and password"
+                .into(),
+        ));
+    }
     let requests_per_sec = match o.requests_per_sec.as_deref().map(str::trim) {
         Some("") => return Err(blank("requests_per_sec")),
         Some(t) => t

@@ -173,7 +173,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | backoff_doubles_from_five_seconds_to_a_ten_minute_cap | 5, 10, 20 … 600 s, plus jitter |
 | the_coinbase_height_matches_cores_bip34_encoding | BIP34 as Core writes `CScript() << height`: 0 as OP_0, 1 to 16 as OP_1..OP_16 (a one-byte push of them refused), 128 and 255 with a 0x00 sign byte, 32768 and 8388608, the real 331314; trailing bytes allowed, non-minimal or wrong pushes refused |
 
-## config_rules.rs: safety rails (13)
+## config_rules.rs: safety rails (15)
 | Test | Checks |
 |---|---|
 | only_signet_and_regtest_are_allowed | Mainnet, testnet and testnet4 are refused |
@@ -189,6 +189,8 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | source_urls_with_a_login_are_refused_and_never_echoed | `user:password@` in a source URL is refused and never shown in an error |
 | numbers_in_the_file_must_be_finite_and_above_the_floor | `inf`, `nan` and a request rate under 0.01/s are refused |
 | blank_string_overrides_are_refused_by_name | A blank override is an error naming the setting; `tor_socks` must be `host:port` |
+| config_debug_omits_credentials | Both Debug formats omit the configured username and password. |
+| rpc_user_cannot_contain_a_colon | Loading a username with a colon reports the field and delimiter without echoing the login. A colon in the password is accepted. |
 
 ## config_env.rs: settings from flags and environment variables (20)
 | Test | Checks |
@@ -245,7 +247,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (61)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (63)
 | Test | Checks |
 |---|---|
 | broadcast_goes_to_every_source_and_succeeds_if_any_accepts | Every source is sent it; one acceptance is success |
@@ -300,7 +302,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | amounts_are_written_with_eight_decimals_like_bitcoin_core | Amounts go out as `0.00001000`, which Core Lightning's `bcli` requires |
 | an_unknown_method_is_listed_once_on_status_and_still_answers_not_found | An unsupported method still gets -32601; `/status` lists each name once, sorted, batches included |
 | known_methods_never_appear_in_the_unsupported_list | Supported methods are never listed as unsupported |
-| a_dirty_long_method_name_is_cleaned_and_truncated_in_the_list | Control characters are stripped and names cut to 200 characters |
+| invalid_method_names_share_one_value_free_label_in_status_and_logs | Invalid names share one `<invalid>` label in status and logs. Names may contain 1 to 32 lowercase ASCII letters, digits or underscores. All-hex names of 16 or more characters are rejected. |
 | the_unsupported_list_is_capped | At most 64 distinct names are kept |
 | params_never_appear_on_status | Request params never reach `/status` |
 | an_oversize_batch_gets_one_error_and_nothing_is_processed_or_listed | A batch over 256 requests gets one -32600 error and nothing is run or listed; 256 still works |
@@ -309,6 +311,8 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_full_unsupported_list_warns_once | Reaching 64 names logs one "list is full" warning; the list never grows past 64 |
 | an_unauthenticated_unknown_method_gets_401_and_is_not_listed | Over HTTP, no or wrong login gets 401 and the name isn't listed; a good login lists it |
 | every_supported_method_is_known_to_the_dispatcher | Every name in `SUPPORTED` is dispatched (never -32601) |
+| basic_auth_matches_only_complete_credential_pairs | Either complete login works, including a colon in the password. Mixed pairs, partial matches and incomplete fixed-login settings fail. |
+| repeated_login_failures_warn_privately_until_a_quiet_minute | Only failed RPC POSTs with Basic credentials count. A paused monotonic clock controls the rolling window, quiet expiry and log throttle across wall-clock jumps. Status and logs exclude credentials and request bodies. |
 
 ## saved_state.rs: restarts (17)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
@@ -333,11 +337,20 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_restored_node_isnt_synced_until_two_tips_connect | Right after resuming it isn't "synced"; after one round, with both explorers' tips on its chain, it is |
 | the_saved_tip_is_proven_by_another_source_when_one_lies | The first explorer serves a tampered tip block; the second one's copy proves it and the saved chain is kept (427a364 dropped it) |
 
-## src/main.rs: the program itself (3)
+## src/main.rs: the program itself (12)
 | Test | Checks |
 |---|---|
-| the_cookie_is_private_from_the_start_and_replaces_a_stale_tmp | The RPC cookie is created at 0600 (never readable by others, even for a moment) and a leftover `.cookie.tmp` is replaced; cleans up after itself |
-| a_planted_symlink_at_the_tmp_name_is_never_written_through | A symlink planted at `.cookie.tmp` is replaced and the file it points at stays untouched |
+| a_cached_login_survives_clean_shutdown_and_crash | The original Basic header still gets the block count after both restarts. The cookie keeps its bytes, owner and mode 0600. The log records one write and two reuses without the password or header. |
+| deleting_the_cookie_revokes_only_the_cached_cookie_login | After rotation the old header gets 401. The new cookie and the configured login both work. |
+| an_unsafe_cookie_is_refused_and_left_untouched | Public or special permission bits, a second hard link, symlinks (including dangling), a directory and a FIFO all refuse startup with recovery instructions and preserve the entry. |
+| a_cookie_owned_by_another_uid_is_refused | Checking the opened file against a different effective UID fails without disclosing or changing its contents. |
+| concurrent_starts_share_one_complete_cookie | Two starts racing to create a cookie both get the complete login on disk. |
+| losing_exclusive_creation_reuses_the_winner | A valid cookie appears after the initial open. Exclusive creation fails and startup reuses the winner’s bytes. |
+| malformed_private_cookies_are_replaced_and_warn_once | Empty, partial, oversized, non-UTF-8, uppercase and wrongly prefixed cookies are replaced with a private single-link file. Each replacement logs the restart hint once. |
+| a_new_cookie_with_the_wrong_owner_stays_empty | The pre-write descriptor check refuses a mismatched UID and leaves the file empty. |
+| a_new_cookie_recovers_owner_write_permission_after_umask | A newly created descriptor with mode 0400 is set to 0600 before writing. The next startup reuses the cookie. |
+| a_recent_empty_cookie_can_finish_writing | Startup waits for a delayed creator to fill an empty cookie and reuses its password. |
+| a_changed_cookie_path_is_left_for_reuse | If the path changes after the inode check, the replacement cookie survives. |
 | the_state_file_is_private_and_replaced_in_one_step | `state.bin` is written at 0600 through `state.bin.tmp` (a leftover is replaced) and swapped in whole |
 
 ## src/esplora.rs: unit tests (3)
@@ -353,4 +366,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 290 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 303 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

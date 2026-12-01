@@ -26,6 +26,7 @@ server = [
     "dep:toml",
     "dep:base64",
     "dep:getrandom",
+    "dep:libc",
     "dep:anyhow",
     "dep:clap",
     "dep:tracing-subscriber",
@@ -57,5 +58,9 @@ futures = { version = "0.3", default-features = false, features = ["std", "async
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"], optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
+tower = { version = "0.5", features = ["util"] }

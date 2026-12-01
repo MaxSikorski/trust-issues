@@ -1607,16 +1607,45 @@ async fn known_methods_never_appear_in_the_unsupported_list() {
 }
 
 #[tokio::test]
-async fn a_dirty_long_method_name_is_cleaned_and_truncated_in_the_list() {
+async fn invalid_method_names_share_one_value_free_label_in_status_and_logs() {
     let blocks = build_chain(2, 1);
     let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
-    let dirty = format!("  evil\n\u{1b}[31m{}  ", "x".repeat(500));
-    rpc(&node, &dirty, json!([])).await;
-    let list = unsupported_list(&node);
-    assert_eq!(list.len(), 1);
-    assert!(list[0].starts_with("evil[31mxxx"));
-    assert!(list[0].chars().count() <= 200);
-    assert!(!list[0].chars().any(|c| c.is_control()));
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    let longest = "a0_b".repeat(8);
+    let hex = "0123456789abcdef";
+    for method in [
+        "",
+        "UPPER",
+        " leading",
+        "trailing ",
+        "non_ascii_é",
+        "a\nb",
+        "user:secret",
+        &"x".repeat(33),
+        hex,
+        &hex.repeat(2),
+    ] {
+        rpc(&node, method, json!([])).await;
+    }
+    let short_hex = &hex[..15];
+    for method in ["0", short_hex, &longest] {
+        rpc(&node, method, json!([])).await;
+    }
+    assert!(unsupported_list(&node) == ["0", short_hex, "<invalid>", &longest]);
+    let text = sink.text();
+    assert!(text.contains(&longest) && text.contains("<invalid>"));
+    for part in [
+        "UPPER",
+        "leading",
+        "trailing",
+        "non_ascii",
+        "user:secret",
+        &"x".repeat(33),
+        hex,
+    ] {
+        assert!(!text.contains(part));
+    }
 }
 
 #[tokio::test]
@@ -1699,33 +1728,9 @@ async fn unsupported_means_not_in_our_list_whatever_the_answer_was() {
     assert_eq!(unsupported_list(&cold), vec!["nope_warmup"]);
 }
 
-#[derive(Clone, Default)]
-struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogSink {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl LogSink {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-    fn capture(&self) -> tracing::subscriber::DefaultGuard {
-        let sink = self.clone();
-        let sub = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .with_writer(move || sink.clone())
-            .finish();
-        tracing::subscriber::set_default(sub)
-    }
-}
+#[path = "common/log.rs"]
+mod log;
+use log::LogSink;
 
 #[tokio::test]
 async fn the_log_names_the_method_but_never_the_params() {
@@ -1828,4 +1833,169 @@ fn every_supported_method_is_known_to_the_dispatcher() {
         }
         assert!(unsupported_list(&node).is_empty());
     });
+}
+
+#[path = "common/http.rs"]
+mod http;
+
+#[tokio::test]
+async fn basic_auth_matches_only_complete_credential_pairs() {
+    use http::{basic, request};
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    for (user, password, enabled) in [
+        (Some("client"), Some("p:ass"), true),
+        (None, Some("p:ass"), false),
+        (Some("client"), None, false),
+        (None, None, false),
+        (Some("client:p"), Some("ass"), false),
+    ] {
+        let app = router(
+            node.clone(),
+            Auth {
+                cookie_password: "cookie-fixture".into(),
+                user: user.map(str::to_owned),
+                password: password.map(str::to_owned),
+            },
+        );
+        for (login, accepted) in [
+            ("__cookie__:cookie-fixture", true),
+            ("client:p:ass", enabled),
+            ("client:p:as", false),
+            ("xclient:p:ass", false),
+            ("client:cookie-fixture", false),
+            ("__cookie__:p:ass", false),
+            ("__cookie__:cookie-fixture!", false),
+            (":", false),
+            ("", false),
+        ] {
+            let (status, _) = request(&app, "/status", Some(&basic(login.as_bytes())), "").await;
+            assert_eq!(status.as_u16(), if accepted { 200 } else { 401 });
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_login_failures_warn_privately_until_a_quiet_minute() {
+    use http::{basic, request};
+    let blocks = build_chain(2, 1);
+    let (node, clock) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    clock.set(0);
+    let app = router(
+        node,
+        Auth {
+            cookie_password: "fixture-cookie-private".into(),
+            user: None,
+            password: None,
+        },
+    );
+    let good = basic(b"__cookie__:fixture-cookie-private");
+    let stale = basic(b"fixture-client:fixture-stale-password");
+    let other = basic(b"another-client:another-stale-password");
+    let body = r#"{"id":1,"method":"getblockcount","params":["fixture-private-body"]}"#;
+    let code = "rpc-login-failures";
+    let hint = "Repeated RPC login failures. Check for stale client credentials, e.g. restart LND if it was started before Trust Issues changed its cookie.";
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+
+    for _ in 0..3 {
+        for (path, login) in [
+            ("/status", Some(stale.as_str())),
+            ("/", None),
+            ("/", Some("Bearer fixture")),
+            ("/", Some("Basic ")),
+            ("/", Some("Basic %%%")),
+        ] {
+            assert_eq!(request(&app, path, login, "").await.0, 401);
+        }
+    }
+    assert!(
+        !request(&app, "/status", Some(&good), "")
+            .await
+            .1
+            .to_string()
+            .contains(code)
+    );
+    assert_eq!(request(&app, "/", Some(&stale), body).await.0, 401);
+    clock.advance(10);
+    assert_eq!(
+        request(&app, "/", Some(&other), body).await,
+        (axum::http::StatusCode::UNAUTHORIZED, Value::Null)
+    );
+    assert_eq!(request(&app, "/", Some(&good), body).await.0, 200);
+    let (_, before) = request(&app, "/status", Some(&good), "").await;
+    assert!(!before.to_string().contains(code));
+    clock.advance(10);
+    assert_eq!(request(&app, "/", Some(&stale), body).await.0, 401);
+    assert_eq!(sink.text().matches(hint).count(), 1);
+    clock.advance(3600);
+    // More failures from either client during this burst get only one warning.
+    assert_eq!(request(&app, "/", Some(&other), body).await.0, 401);
+    assert_eq!(request(&app, "/", Some(&good), body).await.0, 200);
+
+    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+    // Status polling and anonymous requests cannot extend an active episode.
+    assert_eq!(request(&app, "/status", Some(&other), "").await.0, 401);
+    assert_eq!(request(&app, "/", None, "").await.0, 401);
+    let (status, detail) = request(&app, "/status", Some(&good), "").await;
+    assert_eq!(status, 200);
+    let alarms: Vec<_> = detail["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["code"] == code)
+        .collect();
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(
+        alarms[0],
+        &json!({"code":code,"level":"warning","message":hint,"since":20})
+    );
+    let (_, network_info) = request(
+        &app,
+        "/",
+        Some(&good),
+        r#"{"id":1,"method":"getnetworkinfo"}"#,
+    )
+    .await;
+    assert!(!network_info.to_string().contains(hint));
+    let (status, health) = request(&app, "/health", None, "").await;
+    assert_eq!(status, 200);
+    assert_eq!(health, json!({"status":"ok","ready":true,"synced":false}));
+
+    clock.set(0);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let (_, after) = request(&app, "/status", Some(&good), "").await;
+    assert!(!after.to_string().contains(code));
+    let logs = sink.text();
+    assert_eq!(
+        logs.lines()
+            .filter(|line| line.contains("WARN") && line.contains(hint))
+            .count(),
+        1
+    );
+    for secret in [
+        "fixture-cookie-private",
+        "fixture-client",
+        "fixture-stale-password",
+        "another-stale-password",
+        "fixture-private-body",
+        &stale[6..],
+        &other[6..],
+        &good[6..],
+    ] {
+        assert!(!logs.contains(secret));
+        assert!(!detail.to_string().contains(secret));
+    }
+    // An old failure outside the rolling window cannot trigger the next alarm.
+    assert_eq!(request(&app, "/", Some(&other), "").await.0, 401);
+    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+    assert_eq!(request(&app, "/", Some(&other), "").await.0, 401);
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    assert_eq!(request(&app, "/", Some(&other), "").await.0, 401);
+    let (_, after) = request(&app, "/status", Some(&good), "").await;
+    assert!(!after.to_string().contains(code));
+    assert_eq!(request(&app, "/", Some(&other), "").await.0, 401);
+    let (_, next) = request(&app, "/status", Some(&good), "").await;
+    assert!(next.to_string().contains(code));
+    assert_eq!(sink.text().matches(hint).count(), 2);
 }

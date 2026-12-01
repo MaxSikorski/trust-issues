@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use base64::Engine;
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::{deserialize, serialize};
+use bitcoin::hashes::{Hash, cmp::fixed_time_eq, sha256};
 use bitcoin::hex::DisplayHex;
 use bitcoin::{Block, BlockHash, Network, Transaction, Txid};
 use serde_json::{Value, json};
@@ -44,47 +45,50 @@ pub struct Auth {
     pub password: Option<String>,
 }
 
-impl Auth {
-    fn allows(&self, headers: &HeaderMap) -> bool {
-        let Some(value) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        else {
-            return false;
+struct CredentialDigests {
+    cookie: sha256::Hash,
+    fixed: sha256::Hash,
+}
+
+impl From<Auth> for CredentialDigests {
+    fn from(auth: Auth) -> Self {
+        let cookie = sha256::Hash::hash(format!("__cookie__:{}", auth.cookie_password).as_bytes());
+        // A Basic username cannot contain a colon. With no usable fixed
+        // login, check the cookie in both slots.
+        let fixed = match (auth.user, auth.password) {
+            (Some(user), Some(pass)) if !user.contains(':') => {
+                sha256::Hash::hash(format!("{user}:{pass}").as_bytes())
+            }
+            _ => cookie,
         };
-        let Some(b64) = value.strip_prefix("Basic ") else {
-            return false;
-        };
-        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
-            return false;
-        };
-        let Ok(text) = String::from_utf8(decoded) else {
-            return false;
-        };
-        let Some((u, p)) = text.split_once(':') else {
-            return false;
-        };
-        let cookie_ok = u == "__cookie__" && constant_eq(p, &self.cookie_password);
-        let user_ok = match (&self.user, &self.password) {
-            (Some(eu), Some(ep)) => constant_eq(u, eu) && constant_eq(p, ep),
-            _ => false,
-        };
-        cookie_ok || user_ok
+        Self { cookie, fixed }
     }
 }
 
-fn constant_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
+impl CredentialDigests {
+    fn allows(&self, credential: &[u8]) -> bool {
+        let digest = sha256::Hash::hash(credential);
+        fixed_time_eq(digest.as_byte_array(), self.cookie.as_byte_array())
+            | fixed_time_eq(digest.as_byte_array(), self.fixed.as_byte_array())
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn basic_credentials(headers: &HeaderMap) -> Option<Vec<u8>> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, encoded) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()
+        .filter(|pair| pair.contains(&b':'))
 }
 
 #[derive(Clone)]
 struct AppState {
     node: Arc<Node>,
-    auth: Arc<Auth>,
+    auth: Arc<CredentialDigests>,
 }
 
 pub fn router(node: Arc<Node>, auth: Auth) -> Router {
@@ -94,7 +98,7 @@ pub fn router(node: Arc<Node>, auth: Auth) -> Router {
         .route("/health", get(handle_health))
         .with_state(AppState {
             node,
-            auth: Arc::new(auth),
+            auth: Arc::new(auth.into()),
         })
 }
 
@@ -120,14 +124,18 @@ async fn handle_health(State(s): State<AppState>) -> Response {
 }
 
 async fn handle_status(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    if !s.auth.allows(&headers) {
+    if !basic_credentials(&headers).is_some_and(|pair| s.auth.allows(&pair)) {
         return unauthorized();
     }
     axum::Json(s.node.status()).into_response()
 }
 
 async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if !s.auth.allows(&headers) {
+    let Some(pair) = basic_credentials(&headers) else {
+        return unauthorized();
+    };
+    if !s.auth.allows(&pair) {
+        s.node.record_rpc_login_failure();
         return unauthorized();
     }
     let (status, value) = process_body(&s.node, &body).await;
@@ -250,13 +258,13 @@ async fn process_one(node: &Node, req: Value) -> (StatusCode, Value) {
         );
     };
     let params = req.get("params").cloned().unwrap_or(Value::Array(vec![]));
-    let clean_method = crate::source::clean_text(method);
+    let clean_method = crate::node::rpc_method_label(method);
     debug!(method = %clean_method, "rpc call");
     // "Unsupported" is decided from our own list, before dispatch, so neither
     // an upstream error code nor warm-up can change it.
     let unsupported = !SUPPORTED.contains(&method);
     let result = dispatch(node, method, &params).await;
-    if unsupported && node.note_unsupported_rpc(&clean_method) {
+    if unsupported && node.note_unsupported_rpc(clean_method) {
         warn!(
             method = %clean_method,
             "a client asked for an RPC method Trust Issues doesn't support yet"

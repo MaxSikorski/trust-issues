@@ -22,7 +22,7 @@ Two examples are not tests:
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
 
-## chain_rules.rs: the header chain (65)
+## chain_rules.rs: the header chain (85)
 | Test | Checks |
 |---|---|
 | valid_chain_extends_from_checkpoint | A valid run of headers extends the chain; heights, confirmations, next block |
@@ -79,6 +79,26 @@ Two examples are not tests:
 | an_old_block_vote_is_checked_against_headers_walked_while_it_waited | Paused time: two explorers slowly name another block at 15 while a round walks back past it: the proven block is answered and both are marked bad (c8b7481 took the vote) |
 | the_walk_finishes_even_when_every_explorer_is_slower_than_a_round | Paused time: two explorers take 21 s per old header: the round limit doubles after a round that proves nothing (at most 120 s), and the walk finishes (95a01d5 never did) |
 | many_lookups_of_the_checkpoints_parent_fetch_its_header_once | Paused time: 100 lookups at once of the checkpoint's parent, 1 s explorers: one header fetch (95a01d5: 100) |
+| a_hung_old_block_vote_stops_at_the_deadline | One explorer answers and one stalls for ten minutes. The wallet gets a retryable error after 45 seconds. |
+| an_unsent_lookup_leaves_the_next_token_for_the_tip | At 0.01 requests/s, tip polls queue before and after the cutoff. The first reaches the source at 100 s and the second waits for another token. A lookup already sent stays charged. |
+| a_queued_broadcast_keeps_its_turn_during_old_block_lookups | With one token per second, the fake explorer receives the actual broadcast in the second slot while old-block lookups keep arriving. |
+| cancelling_a_reservation_cannot_double_book_a_later_slot | A broadcast is canceled with another already queued. The next two transactions reach the fake explorer in their own slots, one second apart. |
+| a_broadcast_sees_cooling_even_with_tip_polls_queued | Both explorers return a ten-minute retry time while tip polls wait for tokens. A broadcast reports cooldown immediately. |
+| an_impossible_vote_is_blamed_before_its_peer_times_out | A names genesis at height 5 and is marked bad while B's vote is still pending. |
+| the_deadline_checks_completed_votes_against_the_walk | A votes before the walk proves height 15. At cutoff the wallet gets the proven hash, A is marked bad, and the stalled B stays usable. |
+| a_slow_old_block_voter_still_serves_tips_and_broadcasts | After a vote times out, the other two sources answer the next old-block lookup. The slow voter still answers its tip poll and receives the transaction. |
+| a_conflict_at_cutoff_warns_and_only_a_long_outstanding_vote_backs_off | Two voters disagree and the third stalls. The warning appears at cutoff and clears on agreement. A vote outstanding for 20 seconds loses priority on the next lookup. One outstanding for 19 seconds keeps its turn. |
+| proof_during_the_first_disagreement_spares_the_third_source | The walk settles the first two votes. The source on our chain is marked bad, the one on a fork gets a warning, and the third receives no vote request. |
+| a_header_ready_at_the_old_block_deadline_is_accepted | The original first voter is asked for the header even though its vote arrived second. Its header arrives at exactly 45 s and wins the timer tie. |
+| a_vote_at_the_cutoff_cannot_start_a_header_request | The second agreeing vote arrives at exactly 45 seconds. Neither explorer receives a new header request. |
+| a_queued_old_block_lookup_has_its_own_deadline | A second lookup starts five seconds later and gets 45 seconds in total, including its time in the queue. |
+| the_old_block_retry_uses_the_time_left_after_the_first_vote | The first vote and its backoff leave ten seconds for the retry. |
+| a_cut_off_header_fetch_leaves_the_next_lookup_a_fresh_vote | A header fetch stalls after two sources agree. The cache stays empty. A fresh vote succeeds after backoff. |
+| a_source_that_served_a_wrong_header_stays_bad_after_the_deadline | The first voter sends block 4's header for block 5. Its status shows it is bad while the second fetch is pending and after the deadline. The slow voter stays usable. |
+| a_proven_old_hash_answers_even_if_its_header_hangs | The hash RPC returns the checkpoint's proven parent at 45 s. Two concurrent header RPCs share one fresh download, verify the returned bytes, and a later call uses the cache. |
+| a_proven_header_rpc_has_its_own_deadline | A header RPC for the proven parent stops at 45 s. An unproven, uncached hash makes no explorer request. |
+| a_proven_header_that_no_source_serves_is_retryable | The proven parent returns the retryable header error both when every source refuses and when all are already cooling. |
+| getblockhash_then_getblock_serves_the_proven_parent | After the hash RPC times out fetching the parent header, the raw block RPC rejects a tampered body and serves the verified copy. A verbose call finds its height and header without another download. |
 | an_explorer_on_another_branch_isnt_banned_for_naming_its_own_block | Paused time: an explorer whose chain forks below our checkpoint names its own block at 15 while the walk proves ours: warned (`old-block-other-branch`), not marked bad (95a01d5 banned it) |
 | the_last_proof_check_sees_every_vote_and_answers_when_voters_cant | Paused time: a minority vote for another block at 15 is blamed when the walk proves 15 during the header fetch, and the proven block is answered although its voters can't serve the header (95a01d5: unblamed, then an error) |
 | an_explorer_that_errors_on_walk_headers_backs_off_like_one_that_misses | Paused time: one explorer answers 403 after 50 s, the other serves headers in 85 s: the failing one backs off and the walk finishes (65d91d8 stalled) |
@@ -129,7 +149,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | two_stalled_downloads_dont_hold_up_a_third_ready_source | Paused time, three explorers, two stalled on the download: the ready one has the block followed within the 10 s wait plus a second, at most 3 downloads (c8b7481 waited behind both) |
 | many_callers_across_many_explorers_make_at_most_three_downloads_of_a_block | Paused time: 20 `getblock` calls for one block across 5 slow explorers (whose own limits would allow 10) make at most 3 downloads |
 
-## proofs_fees_limits.rs: proofs, fees, politeness (10)
+## proofs_fees_limits.rs: proofs, fees, politeness (12)
 | Test | Checks |
 |---|---|
 | verified_block_must_match_hash_and_merkle_root | Wrong hash, edited transaction, garbage: all refused |
@@ -140,6 +160,8 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | one_source_cannot_set_the_fee_alone | With 3+ sources the top figure counts only up to 2× the next (the live 1,999 sat/vB outlier answers 1.93); with 2, the higher one (a low liar can't reach the floor); spikes, agreement, ceiling, four sources |
 | fee_disagreement_is_more_than_double | The 2× alarm threshold |
 | token_bucket_allows_a_burst_then_the_rate | Burst then rate; asking for more than 2/s is clamped |
+| refunding_one_token_preserves_the_fraction_already_earned | Returning one token after a quarter of the interval keeps that credit and preserves the spacing of subsequent takes. |
+| cancelling_all_queued_slots_restores_the_budget_in_any_order | Three slots are returned in different orders. At two requests per second, the next two callers still get the half-second and one-second slots. |
 | backoff_doubles_from_five_seconds_to_a_ten_minute_cap | 5, 10, 20 … 600 s, plus jitter |
 | the_coinbase_height_matches_cores_bip34_encoding | BIP34 as Core writes `CScript() << height`: 0 as OP_0, 1 to 16 as OP_1..OP_16 (a one-byte push of them refused), 128 and 255 with a 0x00 sign byte, 32768 and 8388608, the real 331314; trailing bytes allowed, non-minimal or wrong pushes refused |
 
@@ -295,4 +317,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 232 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 254 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

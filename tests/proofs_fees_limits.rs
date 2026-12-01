@@ -195,6 +195,36 @@ async fn token_bucket_allows_a_burst_then_the_rate() {
 }
 
 #[test]
+fn refunding_one_token_preserves_the_fraction_already_earned() {
+    let start = tokio::time::Instant::now();
+    let mut bucket = TokenBucket::new(0.01, 1.0, start);
+    assert_eq!(bucket.take(start), Duration::ZERO);
+    let later = start + Duration::from_secs(25);
+    assert_eq!(bucket.take(later), Duration::from_secs(75));
+    bucket.refund(bucket.last_ticket());
+    assert_eq!(bucket.take(later), Duration::from_secs(75));
+    assert_eq!(bucket.take(later), Duration::from_secs(175));
+}
+
+#[test]
+fn cancelling_all_queued_slots_restores_the_budget_in_any_order() {
+    let start = tokio::time::Instant::now();
+    for order in [[0, 2, 1], [1, 0, 2], [2, 1, 0]] {
+        let mut bucket = TokenBucket::new(2.0, 1.0, start);
+        assert_eq!(bucket.take(start), Duration::ZERO);
+        let tickets = [500, 1000, 1500].map(|ms| {
+            assert_eq!(bucket.take(start), Duration::from_millis(ms));
+            bucket.last_ticket()
+        });
+        for i in order {
+            bucket.refund(tickets[i]);
+        }
+        assert_eq!(bucket.take(start), Duration::from_millis(500));
+        assert_eq!(bucket.take(start), Duration::from_millis(1000));
+    }
+}
+
+#[test]
 fn backoff_doubles_from_five_seconds_to_a_ten_minute_cap() {
     let secs: Vec<u64> = (1..=9).map(|n| backoff(n, 0.0).as_secs()).collect();
     assert_eq!(secs, vec![5, 10, 20, 40, 80, 160, 320, 600, 600]);

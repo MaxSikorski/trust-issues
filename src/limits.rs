@@ -1,5 +1,6 @@
 //! Politeness: a per-source request budget and backoff after failures.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use crate::time::Instant;
@@ -18,6 +19,9 @@ pub struct TokenBucket {
     tokens: f64,
     rate: f64,
     last: Instant,
+    last_ticket: u64,
+    dispatched: u64,
+    returned: BTreeSet<u64>,
 }
 
 impl TokenBucket {
@@ -29,12 +33,16 @@ impl TokenBucket {
             tokens: capacity,
             rate,
             last: now,
+            last_ticket: 0,
+            dispatched: 0,
+            returned: BTreeSet::new(),
         }
     }
 
     /// Take one token. Returns how long the caller must wait before sending
     /// (zero if a token was available).
     pub fn take(&mut self, now: Instant) -> Duration {
+        self.last_ticket += 1;
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
         self.tokens = (self.tokens + elapsed * self.rate).min(self.capacity);
@@ -45,7 +53,48 @@ impl TokenBucket {
             Duration::from_secs_f64(-self.tokens / self.rate)
         }
     }
+
+    /// Identifies the slot just taken, while the caller still holds the lock.
+    pub fn last_ticket(&self) -> u64 {
+        self.last_ticket
+    }
+
+    pub(crate) fn dispatch(&mut self, ticket: u64) {
+        self.dispatched = self.dispatched.max(ticket);
+        while self.returned.first().is_some_and(|&t| t <= self.dispatched) {
+            self.returned.pop_first();
+        }
+    }
+
+    /// Return an unused slot. Only trailing returns can shorten the schedule:
+    /// an earlier hole cannot move another caller's already assigned send time.
+    pub fn refund(&mut self, ticket: u64) {
+        if ticket <= self.dispatched || ticket > self.last_ticket {
+            return;
+        }
+        if ticket != self.last_ticket {
+            // A hole in the middle of the queue waits until it becomes the
+            // last slot. Keep at most RETURNED_MAX of them: forgetting one
+            // only means not reusing a slot, which is more polite, never less.
+            self.returned.insert(ticket);
+            if self.returned.len() > RETURNED_MAX {
+                self.returned.pop_first();
+            }
+            return;
+        }
+        loop {
+            self.tokens = (self.tokens + 1.0).min(self.capacity);
+            self.last_ticket -= 1;
+            if !self.returned.remove(&self.last_ticket) {
+                break;
+            }
+        }
+    }
 }
+
+/// The most cancelled slots in the middle of a source's queue we remember
+/// for reuse (see [`TokenBucket::refund`]).
+const RETURNED_MAX: usize = 64;
 
 pub const BACKOFF_START: Duration = Duration::from_secs(5);
 pub const BACKOFF_CAP: Duration = Duration::from_secs(600);

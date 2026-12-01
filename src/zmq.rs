@@ -14,6 +14,10 @@ use tracing::debug;
 use zeromq::{Endpoint, PubSocket, Socket, SocketSend, ZmqMessage};
 
 const HWM: usize = 1000;
+/// After a long catch-up only the newest blocks are announced (bitcoind skips
+/// rawblock during initial sync). LND fetches any gap over RPC when it sees
+/// a block whose parent it lacks, so the tip must never be the one dropped.
+pub(crate) const MAX_CATCH_UP_BLOCKS: u32 = 16;
 
 enum Event {
     Block(BlockHash),
@@ -123,19 +127,13 @@ impl Sockets {
                         debug!(%hash,"skipping ZMQ block without a verified body");
                         continue;
                     };
-                    if self.block.is_some() {
-                        send(
-                            &mut self.sockets[0],
-                            "rawblock",
-                            Bytes::copy_from_slice(&raw),
-                            &mut block_seq,
-                        )
-                        .await;
-                    }
+                    // Like bitcoind (BlockConnected): the block's transactions
+                    // first, then the block itself.
                     if self.tx.is_some() {
                         // Keep full-block decoding and transaction serialization off Tokio workers.
+                        let bytes = raw.clone();
                         let transactions = tokio::task::spawn_blocking(move || {
-                            let block = consensus::deserialize::<Block>(&raw)?;
+                            let block = consensus::deserialize::<Block>(&bytes)?;
                             Ok::<_, consensus::encode::Error>(
                                 block
                                     .txdata
@@ -155,6 +153,15 @@ impl Sockets {
                                 debug!(%hash,"could not decode verified block for ZMQ transactions")
                             }
                         }
+                    }
+                    if self.block.is_some() {
+                        send(
+                            &mut self.sockets[0],
+                            "rawblock",
+                            Bytes::copy_from_slice(&raw),
+                            &mut block_seq,
+                        )
+                        .await;
                     }
                 }
                 Event::Transaction(hex) => {
@@ -182,8 +189,10 @@ async fn send(socket: &mut PubSocket, topic: &'static str, body: Bytes, seq: &mu
     let mut msg = ZmqMessage::from(Bytes::from_static(topic.as_bytes()));
     msg.push_back(body);
     msg.push_back(Bytes::copy_from_slice(&seq.to_le_bytes()));
+    // Like bitcoind, the sequence only moves on a message that went out.
     if socket.send(msg).await.is_err() {
         debug!(topic, "ZMQ send failed");
+        return;
     }
     *seq = seq.wrapping_add(1);
 }

@@ -156,12 +156,13 @@ async fn zmq_wire_follows_connections_reorgs_and_first_acceptance() {
         }
         node.tick().await;
         for b in &blocks[first..] {
-            expect(&mut sub, "rawblock", serialize(b), block_seq).await;
-            block_seq += 1;
+            // bitcoind's order: the block's transactions, then the block.
             for tx in &b.txdata {
                 expect(&mut sub, "rawtx", serialize(tx), tx_seq).await;
                 tx_seq += 1;
             }
+            expect(&mut sub, "rawblock", serialize(b), block_seq).await;
+            block_seq += 1;
         }
     }
 }
@@ -207,4 +208,27 @@ async fn zmq_separate_endpoints_work_without_a_subscriber() {
         .await
         .unwrap();
     assert_eq!(node.with_chain(|c| c.tip_height()), 2);
+}
+
+#[tokio::test]
+async fn zmq_a_long_catch_up_announces_only_the_newest_blocks_ending_at_the_tip() {
+    let (node, sources) = fixture().await;
+    let addr = Some("127.0.0.1:0".parse().unwrap());
+    let mut sockets = Sockets::bind(addr, None).await.unwrap();
+    let endpoint = format!("tcp://{}", sockets.block.unwrap());
+    let mut sub = subscriber(&mut sockets.sockets[0], &endpoint).await;
+    sockets.start(&node).unwrap();
+    // 40 new blocks in one poll: only the newest 16 go out, in order, and the
+    // last one is the tip (LND fetches the gap over RPC).
+    let chain = build_chain(40, 1);
+    for s in &sources {
+        s.set_chain(&chain);
+    }
+    node.tick().await;
+    let tip = node.with_chain(|c| c.tip_height()) as usize;
+    assert_eq!(tip, 40);
+    let first = tip + 1 - crate::zmq::MAX_CATCH_UP_BLOCKS as usize;
+    for (seq, b) in chain[first..=tip].iter().enumerate() {
+        expect(&mut sub, "rawblock", serialize(b), seq as u32).await;
+    }
 }

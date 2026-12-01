@@ -2678,7 +2678,10 @@ impl Node {
                     if let Some(publisher) = self.zmq.get() {
                         // Enqueue in commit order. Only hashes cross the chain lock.
                         let fork = old_tip - change.reorg_depth;
-                        for height in fork + 1..=chain.tip_height() {
+                        let tip = chain.tip_height();
+                        let first =
+                            (fork + 1).max(tip.saturating_sub(crate::zmq::MAX_CATCH_UP_BLOCKS - 1));
+                        for height in first..=tip {
                             publisher.connected(chain.hash_at(height).expect("best chain height"));
                         }
                     }

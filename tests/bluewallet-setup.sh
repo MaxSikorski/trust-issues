@@ -5,6 +5,8 @@
 
 self_test() (
     local fixture wallet_root fixture_host mode=normal network=signet port=127.0.0.1:3000
+    local node_id open_route=create probe_status=401
+    node_id=$(printf '02%064d' 1)
     fixture=$(mktemp -d /tmp/ti-bluewallet-test.XXXXXX)
     fixture=$(cd "$fixture" && pwd -P)
     trap 'rm -rf "$fixture"' EXIT
@@ -18,14 +20,21 @@ self_test() (
         case "$*" in
             'compose port lndhub 3000') printf '%s\n' "$port" ;;
             'compose exec -T lnd lncli --network=signet getinfo')
-                printf '{"chains":[{"chain":"bitcoin","network":"%s"}]}' "$network" ;;
+                printf '{"chains":[{"chain":"bitcoin","network":"%s"}],"identity_pubkey":"%s"}' "$network" "$node_id" ;;
+            'compose exec -T lnd lncli --network=signet decodepayreq lntbs100n1qqqq')
+                local sats=10 msat=10000 dest=$node_id
+                case $mode in
+                    decode_failure) return 1 ;;
+                    wrong_amount) sats=11; msat=11000 ;;
+                    fractional) msat=10001 ;;
+                    wrong_dest) dest=$(printf '03%064d' 2) ;;
+                esac
+                printf '{"num_satoshis":"%s","num_msat":"%s","destination":"%s"}' "$sats" "$msat" "$dest" ;;
             'compose exec -T tor cat /var/lib/tor/bluewallet/hostname') printf '%s\n' "$fixture_host" ;;
             'compose exec -T lnd cat /root/.lnd/tls.cert') cat "$fixture/cert" ;;
-            'compose exec -T lnd cat /root/.lnd/data/chain/bitcoin/signet/lndhub.macaroon')
-                cat "$fixture/chain/lndhub.macaroon" ;;
-            'compose exec -T lnd sh -ec '*)
-                [[ ${9} == /root/.lnd/data/chain/bitcoin/signet ]] || die 'FAIL LND wallet directory'
-                PATH="$fixture/bin:$PATH" sh -ec "$7" sh "$fixture/chain" ;;
+            'compose exec -T -w /root/.lnd/data/chain/bitcoin/signet lnd bash -se -o pipefail -- '*)
+                shift 6
+                (cd "$fixture/chain" && PATH="$fixture/bin:$PATH" "$@") ;;
             *) die 'FAIL unexpected Docker command' ;;
         esac
     }
@@ -38,6 +47,9 @@ self_test() (
         [[ $1 == --disable && $2 == --noproxy && $3 == '*' && $4 == --proto && $5 == '=http' &&
             $6 == --silent && $7 == --show-error && $8 == --max-time && $9 == 15 ]] || die 'FAIL curl transport'
         shift 9
+        [[ $1 == --request ]] || die 'FAIL request method'
+        local method=$2
+        shift 2
         [[ $1 == --header && $2 == 'Content-Type: application/json' && $3 == --data-binary && $4 == @"$wallet_root/"* ]] ||
             die 'FAIL curl body arguments'
         local body=${4#@} header='' response
@@ -48,9 +60,30 @@ self_test() (
             private_file "$header"
             shift 2
         fi
+        if [[ $body == "$wallet_root/.setup-lock/probe" ]]; then
+            [[ $1 == --retry && $2 == 1 && $3 == --retry-delay && $4 == 1 ]] || die 'FAIL probe retry'
+            shift 4
+        fi
         [[ $# == 5 && $1 == --output && $2 == "$wallet_root/.setup-lock/"* && $3 == --write-out &&
             $4 == '%{http_code}' ]] || die 'FAIL curl output arguments'
         response=$2
+        if [[ $body == "$wallet_root/.setup-lock/probe" ]]; then
+            local route=${5#http://127.0.0.1:3000/}
+            case "$method $route" in
+                'POST create'|'POST v2/users'|'PUT v2/admin/users') ;;
+                *) die 'FAIL probe route' ;;
+            esac
+            [[ $(cat "$header") == 'Authorization: Bearer example.access.token' &&
+                $(cat "$body") == '{' ]] || die 'FAIL lock probe'
+            if [[ $route == "$open_route" ]]; then
+                [[ $probe_status != offline ]] || return 28
+                printf '%s' "$probe_status"
+            else
+                printf 404
+            fi
+            return
+        fi
+        [[ $method == POST ]] || die 'FAIL hub POST'
         case "$5" in
             http://127.0.0.1:3000/create)
                 sed -n 's/^ADMIN_TOKEN=/Authorization: Bearer /p' "$wallet_root/hub.env" | cmp -s - "$header" ||
@@ -90,6 +123,8 @@ self_test() (
     }
     refused
     refused init extra
+    refused macaroon --rotate
+    refused macaroon --replace extra
     refused account --mac
     refused account --onion extra
     refused invoice
@@ -144,35 +179,81 @@ self_test() (
 set -eu
 [ "$1" = --network=signet ]
 case "$2" in
+    listmacaroonids) cat ids ;;
     bakemacaroon)
-        [ ! -e baked ] && [ "$(umask)" = 0077 ] || exit 1
-        dest=${3#--save_to=}
-        shift 3
+        [ "$(umask)" = 0077 ] || exit 1
+        id=${3#--root_key_id=}
+        dest=${4#--save_to=}
+        shift 4
         [ "$*" = 'info:read invoices:read invoices:write offchain:read offchain:write' ]
-        printf '\000\373\377' > "$dest"
-        touch baked ;;
+        jq -e --arg id "$id" '($id | test("^[1-9][0-9]*$")) and (.root_key_ids | index($id) == null)' ids >/dev/null
+        printf '%s\n\000\373\377' "$id" > "$dest"
+        [ ! -e fail-bake ] || exit 1
+        jq --arg id "$id" '.root_key_ids += [$id]' ids > next && mv next ids ;;
     printmacaroon)
-        [ "$3" = --macaroon_file=lndhub.macaroon ]
-        cat permissions ;;
+        id=$(head -1 "${3#--macaroon_file=}")
+        jq --arg id "$id" '. + {root_key_id:$id}' permissions ;;
+    --macaroonpath=*) [ "$3" = getinfo ] && [ ! -e revoked ] ;;
     *) exit 1 ;;
 esac
 MOCK
-    chmod 0700 "$fixture/bin/lncli"
+    cat > "$fixture/bin/flock" <<'MOCK'
+#!/bin/sh
+[ "$*" = '-n 9' ] && [ -d /dev/fd/9 ] && [ ! -e busy ]
+MOCK
+    chmod 0700 "$fixture/bin/"*
+    printf '{"root_key_ids":["1","0","18446744073709551615","3"]}' > "$fixture/chain/ids"
     printf '{"permissions":["invoices:write","info:read","invoices:read","offchain:read","offchain:write"]}' > "$fixture/chain/permissions"
     printf 'X509v3 Subject Alternative Name:\n    DNS:lnd\n' > "$fixture/cert"
     openssl() { [[ $* == 'x509 -noout -text' ]] && cat; }
-    main macaroon
-    main macaroon
+    touch "$fixture/chain/busy"
+    refused macaroon
+    rm "$fixture/chain/busy"
+    main macaroon > "$fixture/out"
+    grep -qx '2  lndhub.macaroon' "$fixture/out"
+    [[ $(wc -l < "$fixture/out") -eq 1 ]]
+    main macaroon > "$fixture/out"
     private_file "$wallet_root/tls.cert"
     private_file "$wallet_root/lndhub.macaroon"
-    printf '\000\373\377' | cmp -s - "$wallet_root/lndhub.macaroon"
+    private_file "$wallet_root/macaroon-root-id"
+    grep -qx 2 "$wallet_root/macaroon-root-id"
+    printf '2\n\000\373\377' | cmp -s - "$wallet_root/lndhub.macaroon"
     cmp -s "$fixture/cert" "$wallet_root/tls.cert"
+    touch "$fixture/chain/revoked"
+    refused macaroon
+    rm "$fixture/chain/revoked"
+    touch "$fixture/chain/fail-bake"
+    refused macaroon --replace
+    grep -qx 2 "$wallet_root/macaroon-root-id"
+    cmp -s "$fixture/chain/lndhub.macaroon" "$wallet_root/lndhub.macaroon"
+    rm "$fixture/chain/fail-bake"
+    printf '0\nlegacy' > "$fixture/chain/lndhub.macaroon"
+    refused macaroon
+    grep -q 'root 0.*macaroon --replace' "$fixture/err"
+    rm "$wallet_root/macaroon-root-id"
+    refused macaroon
+    grep -q 'root 0.*macaroon --replace' "$fixture/err"
+    touch "$fixture/chain/fail-bake"
+    refused macaroon --replace
+    grep -qx 0 "$fixture/chain/lndhub.macaroon"
+    printf '2\n\000\373\377' | cmp -s - "$wallet_root/lndhub.macaroon"
+    rm "$fixture/chain/fail-bake"
+    main macaroon --replace > "$fixture/out"
+    grep -qx '4  lndhub.macaroon' "$fixture/out"
+    grep -qx 4 "$wallet_root/macaroon-root-id"
+    cmp -s "$fixture/chain/lndhub.macaroon" "$wallet_root/lndhub.macaroon"
+    printf '{"root_key_ids":["0","1","2","3"]}' > "$fixture/chain/ids"
+    main macaroon > "$fixture/out"
+    grep -qx 5 "$wallet_root/macaroon-root-id"
+    printf '{"root_key_ids":[5]}' > "$fixture/chain/ids"
+    refused macaroon --replace
+    printf '{"root_key_ids":["5"]}' > "$fixture/chain/ids"
     printf '{"permissions":["onchain:write"]}' > "$fixture/chain/permissions"
     refused macaroon
     printf 'X509v3 Subject Alternative Name:\n    DNS:localhost\n' > "$fixture/cert"
     refused macaroon
     grep -qx '    DNS:lnd' "$wallet_root/tls.cert"
-    printf '%s\n' 'PASS least-privilege bake, reuse, binary copy and failed refresh'
+    printf '%s\n' 'PASS dedicated root ID, private receipt, binary copy, legacy replacement, revocation and failed bake'
 
     local scenario
     for scenario in normal lost bad_json; do
@@ -182,13 +263,28 @@ MOCK
             private_file "$wallet_root/account.pending"
             [[ ! -e $wallet_root/account.json ]]
         fi
-        main account > "$fixture/out" 2> "$fixture/err"
-        [[ $(cat "$fixture/out") == 'fixture QR' ]]
+        main account > "$fixture/out" 2> "$fixture/err" <<< ''
+        local clear=$'\033[3J\033[H\033[2J'
+        [[ $(cat "$fixture/out") == 'Warning: scrollback'*$'\nfixture QR\nPress Enter'*"$clear" ]]
+        private_file "$wallet_root/hub.env"
+        private_file "$wallet_root/registration.txt"
+        grep -q 'fresh random ADMIN_TOKEN' "$wallet_root/registration.txt"
+        if grep -q '^ADMIN_TOKEN=' "$wallet_root/hub.env"; then die 'FAIL retained admin token'; fi
+        sed -e '/^ADMIN_TOKEN=/d' -e 's/ALLOW_ACCOUNT_CREATION=true/ALLOW_ACCOUNT_CREATION=false/' "$fixture/original" |
+            cmp -s - "$wallet_root/hub.env"
         private_file "$wallet_root/account.json"
         jq -jr '"lndhub://\(.login):\(.password)@http://localhost:3000"' "$fixture/server-account" |
             cmp -s - "$fixture/qr-input"
         grep -qx ALLOW_ACCOUNT_CREATION=false "$wallet_root/hub.env"
-        main account --onion > "$fixture/out" 2> "$fixture/err"
+        rm "$fixture/qr-input"
+        for open_route in create v2/users v2/admin/users; do
+            refused account --onion
+            grep -q 'force-recreate lndhub' "$fixture/err"
+            [[ ! -e $fixture/qr-input ]]
+        done
+        open_route=''
+        main account --onion > "$fixture/out" 2> "$fixture/err" <<< ''
+        [[ $(cat "$fixture/out") == 'Warning: scrollback'*$'\nfixture QR\nPress Enter'*"$clear" ]]
         jq -jr --arg host "$fixture_host" '"lndhub://\(.login):\(.password)@http://\($host)"' "$fixture/server-account" |
             cmp -s - "$fixture/qr-input"
         if [[ $scenario != bad_json ]]; then
@@ -196,18 +292,39 @@ MOCK
             cp "$fixture/original" "$wallet_root/hub.env"
         fi
     done
+    # Upgrade an already-locked deployment that still has the old admin token.
+    sed 's/ALLOW_ACCOUNT_CREATION=true/ALLOW_ACCOUNT_CREATION=false/' "$fixture/original" > "$wallet_root/hub.env"
+    open_route=v2/admin/users
+    refused account --onion
+    grep -q 'force-recreate lndhub' "$fixture/err"
+    if grep -q '^ADMIN_TOKEN=' "$wallet_root/hub.env"; then die 'FAIL legacy admin token'; fi
+    open_route=create
+    for probe_status in 200 400 500 offline; do
+        refused account --onion
+        grep -q 'retry account --onion' "$fixture/err"
+    done
+    open_route=''
+    port=''
+    refused account --onion
+    port=127.0.0.1:3000
+    if main account </dev/null > "$fixture/out" 2> "$fixture/err"; then die 'FAIL accepted closed input'; fi
+    [[ $(cat "$fixture/out") == *"$clear" ]]
+    printf '%s\n' 'PASS registration and admin route checks, upgrade, QR warning, Enter and clear'
     printf '%s\n' 'PASS private create, lost/malformed reply recovery and both QR payloads'
     printf '%s' '{"login":"test@another.host","password":"example"}' > "$wallet_root/account.json"
     refused account
     cp "$fixture/server-account" "$wallet_root/account.json"
     mode=bad_token
     refused invoice 10
-    mode=wrong_invoice
-    refused invoice 10
+    refused account --onion
+    for mode in wrong_invoice decode_failure wrong_amount wrong_dest fractional; do
+        refused invoice 10
+        if grep -q 'lightning-cli.*pay' "$fixture/err"; then die 'FAIL unsafe payment command'; fi
+    done
     mode=normal
     main invoice 10 > "$fixture/out" 2> "$fixture/err"
     grep -qx lntbs100n1qqqq "$fixture/out"
     grep -qx 'docker compose exec cln lightning-cli --network=signet pay lntbs100n1qqqq' "$fixture/err"
     [[ $(wc -l < "$fixture/out") -eq 1 && $(wc -l < "$fixture/err") -eq 1 ]]
-    printf '%s\n' 'PASS authenticated signet invoice, separate CLN command and wrong-network refusal'
+    printf '%s\n' 'PASS authenticated signet invoice, CLN command and network, decode, amount and destination refusals'
 )

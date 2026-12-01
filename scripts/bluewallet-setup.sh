@@ -10,10 +10,10 @@ unset db_password jwt_secret admin_token value login password
 script_dir=$(cd "$(dirname "$0")" && pwd -P)
 
 die() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { die 'Usage: bluewallet-setup.sh init | macaroon | account [--onion] | invoice <sats> | --self-test'; }
+usage() { die 'Usage: bluewallet-setup.sh init | macaroon [--replace] | account [--onion] | invoice <sats> | --self-test'; }
 inside() { docker compose exec -T "$@"; }
 render_qr() { uvx --from 'qrcode==8.2' qr --ascii; }
-private_terminal() { [[ -t 1 ]]; }
+private_terminal() { [[ -t 0 && -t 1 ]]; }
 private_file() {
     [[ -f $1 && ! -L $1 && -O $1 && -n $(find "$1" -prune -perm 0600 -links 1 -print) ]] ||
         die "Expected a private, owner-only (0600) regular file: $1"
@@ -53,13 +53,19 @@ has_lnd_san() {
 }
 
 require_signet() {
-    inside lnd lncli --network=signet getinfo |
-        jq -e '.chains == [{"chain":"bitcoin","network":"signet"}]' >/dev/null ||
+    inside lnd lncli --network=signet getinfo > "$work/getinfo.json" || die 'Could not read signet LND getinfo.'
+    jq -e '.chains == [{"chain":"bitcoin","network":"signet"}]' "$work/getinfo.json" >/dev/null ||
         die 'Expected an unlocked Bitcoin signet LND. Check the wallet and Compose files.'
 }
 
 copy_macaroon() {
-    local chain_dir=/root/.lnd/data/chain/bitcoin/signet dest
+    local chain_dir=/root/.lnd/data/chain/bitcoin/signet dest id replace=${1:-}
+    for dest in tls.cert lndhub.macaroon macaroon-root-id; do
+        if [[ -e $wallet/$dest || -L $wallet/$dest ]]; then private_file "$wallet/$dest"; fi
+    done
+    if [[ -e $wallet/lndhub.macaroon && ! -e $wallet/macaroon-root-id && $replace != --replace ]]; then
+        die 'Existing hub macaroon has no dedicated root ID record and may use root 0. Run macaroon --replace.'
+    fi
     require_signet
     inside lnd cat /root/.lnd/tls.cert > "$work/tls.cert"
     local -a ssl=(openssl)
@@ -76,31 +82,62 @@ copy_macaroon() {
     "${ssl[@]}" x509 -noout -text < "$work/tls.cert" > "$work/cert.txt"
     has_lnd_san < "$work/cert.txt" || die 'Missing DNS:lnd in the certificate. Start LND with the BlueWallet overlay and rerun macaroon.'
 
-    # Stage the bake in the same filesystem so an interrupted write never leaves
-    # a partial credential at the reusable filename.
-    # shellcheck disable=SC2016
-    inside lnd sh -ec '
-        umask 077
-        cd "$1"
-        name=lndhub.macaroon
-        [ ! -L "$name" ]
-        if [ ! -e "$name" ]; then
-            stage=$(mktemp -d .hub-bake.XXXXXX)
-            trap '\''rm -rf "$stage"'\'' EXIT
-            lncli --network=signet bakemacaroon --save_to="$stage/$name" \
-                info:read invoices:read invoices:write offchain:read offchain:write >/dev/null
-            ln "$stage/$name" "$name"
-        fi
-        [ -f "$name" ] && [ -s "$name" ] || exit 1
-        lncli --network=signet printmacaroon --macaroon_file="$name"
-    ' sh "$chain_dir" | jq -e '.permissions | sort == ["info:read","invoices:read","invoices:write","offchain:read","offchain:write"]' >/dev/null ||
-        die 'Could not verify the five hub macaroon permissions.'
-    inside lnd cat "$chain_dir/lndhub.macaroon" > "$work/lndhub.macaroon"
+    # Share the signet directory lock with Zeus. Stream the ID and the exact
+    # bytes it identifies while still holding the lock, including on a rescan.
+    inside -w "$chain_dir" lnd bash -se -o pipefail -- "$replace" > "$work/bake" <<'BAKE' || die 'Hub macaroon setup failed.'
+umask 077
+exec 9< .
+flock -n 9 || { echo 'Another signet macaroon bake is running.' >&2; exit 1; }
+name=lndhub.macaroon
+[[ ! -L $name && ( ! -e $name || -f $name ) ]] || exit 1
+cli=(lncli --network=signet)
+inspect() {
+    "${cli[@]}" printmacaroon --macaroon_file="$1" | jq -er '
+        select((.permissions | sort) == ["info:read","invoices:read","invoices:write","offchain:read","offchain:write"])
+        | .root_key_id | strings | select(test("^(0|[1-9][0-9]*)\\z"))'
+}
+ids=$("${cli[@]}" listmacaroonids | jq -ce '
+    .root_key_ids | select(type == "array" and all(.[]; type == "string" and test("^(0|[1-9][0-9]*)\\z")))')
+previous=''
+if [[ -e $name ]]; then
+    previous=$(inspect "$name") || { echo 'Could not verify hub macaroon permissions or root ID.' >&2; exit 1; }
+    if [[ $previous == 0 && $1 != --replace ]]; then
+        echo 'Existing hub macaroon uses root 0. Run macaroon --replace.' >&2
+        exit 1
+    fi
+fi
+if [[ $1 != --replace && -n $previous ]] && jq -e --arg id "$previous" 'index($id) != null' <<< "$ids" >/dev/null; then
+    # An ID can be reassigned after revocation. Check the credential itself.
+    "${cli[@]}" --macaroonpath="$PWD/$name" getinfo >/dev/null ||
+        { echo 'Existing hub macaroon failed authentication. Run macaroon --replace.' >&2; exit 1; }
+    id=$previous
+else
+    id=$(jq -er --arg previous "$previous" '. + [$previous] | INDEX(.[]; .) as $used
+        | first(range(1; length + 2) | select($used[tostring] == null))' <<< "$ids")
+    staged=$(mktemp .hub-bake.XXXXXX)
+    trap 'rm -f "$staged"' EXIT
+    "${cli[@]}" bakemacaroon --root_key_id="$id" --save_to="$staged" \
+        info:read invoices:read invoices:write offchain:read offchain:write >/dev/null
+    [[ -s $staged && $(inspect "$staged") == "$id" ]] || exit 1
+    mv -f "$staged" "$name"
+fi
+printf '%s\n' "$id"
+cat "$name"
+BAKE
+    {
+        IFS= read -r id && [[ $id =~ ^[1-9][0-9]*$ ]] || die 'Missing dedicated root ID.'
+        cat > "$work/lndhub.macaroon"
+    } < "$work/bake"
     [[ -s $work/lndhub.macaroon ]] || die 'Empty macaroon.'
-    for dest in tls.cert lndhub.macaroon; do
-        if [[ -e $wallet/$dest || -L $wallet/$dest ]]; then private_file "$wallet/$dest"; fi
-    done
-    mv "$work/tls.cert" "$work/lndhub.macaroon" "$wallet/"
+    printf '%s\n' "$id" > "$work/macaroon-root-id"
+    mv "$work/tls.cert" "$wallet/tls.cert"
+    # A crash between renames must not leave an old revocation ID beside a new key.
+    if [[ -f $wallet/macaroon-root-id ]] && ! cmp -s "$work/macaroon-root-id" "$wallet/macaroon-root-id"; then
+        rm "$wallet/macaroon-root-id"
+    fi
+    mv "$work/lndhub.macaroon" "$wallet/lndhub.macaroon"
+    mv "$work/macaroon-root-id" "$wallet/macaroon-root-id"
+    printf '%s  lndhub.macaroon\n' "$id"
 }
 
 endpoint() {
@@ -117,11 +154,11 @@ require_loopback() {
 }
 
 # The status code is the only curl output. Bodies (including errors) stay private.
-post() {
-    local route=$1 body=$2 response=$3
-    shift 3
+hub_request() {
+    local method=$1 route=$2 body=$3 response=$4
+    shift 4
     curl --disable --noproxy '*' --proto '=http' --silent --show-error --max-time 15 \
-        --header 'Content-Type: application/json' --data-binary "@$body" "$@" \
+        --request "$method" --header 'Content-Type: application/json' --data-binary "@$body" "$@" \
         --output "$response" --write-out '%{http_code}' "http://127.0.0.1:3000/$route"
 }
 
@@ -132,7 +169,7 @@ valid_account() {
 
 auth() {
     local status
-    status=$(post 'auth?type=auth' "$1" "$work/auth.json") || die 'Could not reach the local hub.'
+    status=$(hub_request POST 'auth?type=auth' "$1" "$work/auth.json") || die 'Could not reach the local hub.'
     [[ $status != 401 ]] || return 1
     [[ $status == 200 ]] || die 'Local hub authentication failed.'
     jq -ers 'select(length == 1) | .[0].access_token | strings |
@@ -156,7 +193,7 @@ provision() {
     fi
     sed -nE 's/^ADMIN_TOKEN=([0-9a-f]{64})$/Authorization: Bearer \1/p' "$wallet/hub.env" > "$work/admin.header"
     [[ $(wc -l < "$work/admin.header") -eq 1 ]] || die 'Invalid admin token in hub.env.'
-    status=$(post create "$pending" "$work/created.json" --header "@$work/admin.header") ||
+    status=$(hub_request POST create "$pending" "$work/created.json" --header "@$work/admin.header") ||
         die 'Create reply lost. Rerun account to recover using the saved credentials.'
     if [[ $status != 200 ]] || ! valid_account "$work/created.json" ||
         ! jq -e --slurpfile expected "$pending" '. == $expected[0]' "$work/created.json" >/dev/null; then
@@ -176,14 +213,51 @@ account() {
     fi
     private_file "$wallet/account.json"
     valid_account "$wallet/account.json" || die 'Invalid saved hub account.'
-    if grep -qx 'ALLOW_ACCOUNT_CREATION=true' "$wallet/hub.env"; then
-        sed 's/^ALLOW_ACCOUNT_CREATION=true$/ALLOW_ACCOUNT_CREATION=false/' "$wallet/hub.env" > "$work/hub.env"
+    local recreate='docker compose up -d --no-deps --force-recreate lndhub'
+    if grep -Eq '^(ALLOW_ACCOUNT_CREATION=true$|ADMIN_TOKEN=)' "$wallet/hub.env"; then
+        sed -e '/^ADMIN_TOKEN=/d' -e 's/^ALLOW_ACCOUNT_CREATION=true$/ALLOW_ACCOUNT_CREATION=false/' \
+            "$wallet/hub.env" > "$work/hub.env"
+        grep -qx 'ALLOW_ACCOUNT_CREATION=false' "$work/hub.env" || die 'Check ALLOW_ACCOUNT_CREATION in hub.env.'
+        cat > "$work/registration.txt" <<'NOTE'
+To re-enable provisioning, add a fresh random ADMIN_TOKEN to the private hub.env,
+set ALLOW_ACCOUNT_CREATION=true and force-recreate lndhub. After provisioning,
+run bluewallet-setup.sh account and force-recreate lndhub again to lock it.
+NOTE
+        mv "$work/registration.txt" "$wallet/registration.txt"
         mv "$work/hub.env" "$wallet/hub.env"
+        printf 'Apply the registration lock: %s\n' "$recreate" >&2
     fi
     grep -qx 'ALLOW_ACCOUNT_CREATION=false' "$wallet/hub.env" || die 'Check ALLOW_ACCOUNT_CREATION in hub.env.'
-    printf '%s\n' 'Apply the registration lock: docker compose up -d --no-deps --force-recreate lndhub' >&2
-    jq -jer --arg url "$url" '"lndhub://\(.login):\(.password)@\($url)"' "$wallet/account.json" | render_qr
+    if [[ ${1:-} == --onion ]]; then
+        require_loopback
+        auth "$wallet/account.json" || die 'The running hub rejected the saved account. Check the hub and its ledger.'
+        # Invalid JSON cannot provision a user, even if registration is wide open.
+        # Echo can run the secured group's JWT middleware on unmatched routes.
+        printf '{' > "$work/probe"
+        local route method status
+        for route in create v2/users v2/admin/users; do
+            method=POST
+            if [[ $route == v2/admin/users ]]; then method=PUT; fi
+            status=$(hub_request "$method" "$route" "$work/probe" "$work/probe-response" \
+                --header "@$work/access.header" --retry 1 --retry-delay 1) ||
+                die "Could not reach /$route. Run $recreate and retry account --onion."
+            [[ $status == 404 ]] ||
+                die "Expected HTTP 404 for $method /$route. Run $recreate and retry account --onion."
+        done
+    fi
+    display_account_qr "$url"
 }
+
+display_account_qr() (
+    printf '%s\n' 'Warning: scrollback can retain this credential. Clear terminal and multiplexer history after scanning.'
+    trap 'printf "\033[3J\033[H\033[2J"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    jq -jer --arg url "$1" '"lndhub://\(.login):\(.password)@\($url)"' "$wallet/account.json" | render_qr ||
+        die 'Could not render the pairing QR.'
+    printf '%s' 'Press Enter after scanning to clear the QR and scrollback. '
+    IFS= read -r || die 'Terminal input closed before Enter.'
+)
 
 invoice() {
     local sats=$1 status request
@@ -193,12 +267,18 @@ invoice() {
     require_loopback
     auth "$wallet/account.json" || die 'The hub rejected the saved account.'
     printf '{"amt":%s,"memo":"bluewallet-signet-check"}\n' "$sats" > "$work/invoice.json"
-    status=$(post addinvoice "$work/invoice.json" "$work/issued.json" --header "@$work/access.header") ||
+    status=$(hub_request POST addinvoice "$work/invoice.json" "$work/issued.json" --header "@$work/access.header") ||
         die 'Invoice reply lost. Check account history before requesting another invoice.'
     [[ $status == 200 ]] || die 'Hub refused the invoice request.'
     request=$(jq -ers 'select(length == 1) | .[0].payment_request | strings |
         select(test("^lntbs[0-9]+[munp]?1[023456789acdefghjklmnpqrstuvwxyz]+\\z"))' "$work/issued.json" 2>/dev/null) ||
         die 'Expected a signet lntbs payment request.'
+    inside lnd lncli --network=signet decodepayreq "$request" |
+        jq -es --arg sats "$sats" --slurpfile info "$work/getinfo.json" '
+            $info[0].identity_pubkey as $node |
+            length == 1 and ($node | strings | test("^0[23][0-9a-f]{64}\\z")) and
+            (.[0] | .destination == $node and .num_satoshis == $sats and .num_msat == ($sats + "000"))' >/dev/null ||
+        die 'Invoice decode failed or the amount or destination differs from the request.'
     printf '%s\n' "$request"
     printf 'docker compose exec cln lightning-cli --network=signet pay %s\n' "$request" >&2
 }
@@ -212,7 +292,8 @@ main() (
             # shellcheck source=tests/bluewallet-setup.sh
             source "$script_dir/../tests/bluewallet-setup.sh"
             self_test; exit ;;
-        init|macaroon) [[ $# == 1 ]] || usage ;;
+        init) [[ $# == 1 ]] || usage ;;
+        macaroon) [[ $# == 1 || ( $# == 2 && $2 == --replace ) ]] || usage ;;
         account)
             [[ $# == 1 || ( $# == 2 && $2 == --onion ) ]] || usage
             private_terminal || die 'Use a private terminal to display the account QR.' ;;
@@ -237,7 +318,7 @@ main() (
     if [[ $action != init ]]; then private_file "$wallet/hub.env"; fi
     case $action in
         init) init_wallet ;;
-        macaroon) copy_macaroon ;;
+        macaroon) copy_macaroon "${2:-}" ;;
         account) account "${2:-}" ;;
         invoice) invoice "$2" ;;
     esac

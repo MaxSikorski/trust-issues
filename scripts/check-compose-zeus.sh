@@ -126,5 +126,5 @@ for storage, extra in storage_configs.items():
         "HiddenServiceDir /var/lib/tor/bluewallet", "HiddenServiceVersion 3",
         "HiddenServicePort 80 172.31.250.242:3000",
     ]
-    print(f"PASS BlueWallet Compose command, internal networks, loopback port and private mounts ({storage})")
+    print(f"PASS BlueWallet Compose command, loopback port, disabled outbound NAT and private mounts ({storage})")
 PY

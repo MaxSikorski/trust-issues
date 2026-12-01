@@ -12,8 +12,11 @@
 # cln and lnd run as root, so those two stay owned by root:
 #   sudo chown root:root "$TI_WALLETS"/{cln,lnd}
 # (Check the tor numbers: docker run --rm --entrypoint id <tor image> debian-tor
-# printed uid=100 gid=101 for the image I built.) On Docker Desktop for Mac the
-# owners don't matter; the chmod still does.
+# printed uid=100 gid=101 for the image I built.)
+# Trust Issues checks the cookie's owner and mode, including on Docker Desktop.
+# Check for uid 10001 and mode 600 inside the container:
+#   docker compose exec trust-issues stat -c '%u %a' /data/.cookie
+# Use the stock named volume if the host bind mount can't preserve them.
 
 services:
   tor:

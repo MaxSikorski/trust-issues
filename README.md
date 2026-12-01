@@ -64,7 +64,7 @@ The browser version is the same five scenes, run by the real Rust code compiled 
 - **No wallet calls, no keys, no funds.** The supported RPC list is in `src/rpc.rs` (`SUPPORTED`).
 
 ## Run it on signet
-You'll need Tor running locally (its SOCKS port), and Rust from `rust-toolchain.toml`.
+You'll need Tor running locally (its SOCKS port), and Rust from `rust-toolchain.toml`. The server supports only Unix systems, and native macOS installs need a private data folder (`chmod 700`) with no inherited ACLs.
 
 ```bash
 cargo build --locked --release
@@ -97,8 +97,7 @@ The Lightning node starts only after Trust Issues says it's synced, so the first
 - **Nothing is published to the host.** There are two Docker networks. `backend` is internal (subnet `172.31.250.0/24`) and holds Tor, Trust Issues and the Lightning node. Trust Issues is only on `backend`, so it can't reach anything except Tor. Tor and the Lightning node are also on `egress`, which has internet. Use `docker compose exec` to talk to the node.
 - **Linux caveat:** on Linux the host itself can still reach containers on a Docker bridge by their IP. Don't run untrusted software on that machine.
 - **LND and clearnet:** LND's own peer bootstrapping uses DNS seeds over clearnet unless you add `--nobootstrap`. That's Lightning peers, not explorer lookups, and I haven't changed it.
-- **Login:** the Lightning node reads Trust Issues's `.cookie` file from a read-only mount. There's no password to set. Trust Issues writes a new cookie each time it restarts. LND keeps the old one in memory, so after Trust Issues restarts, run `docker compose restart lnd` and unlock the wallet again. CLN runs `bitcoin-cli` for each call, so it should pick up the new cookie by itself (to verify).
-
+- **Login:** the Lightning node reads Trust Issues’s private `.cookie` through a read-only mount.
 
 **Is it up?** `GET /health` needs no login and says only whether it's up and synced. From a script or Docker's `HEALTHCHECK`:
 
@@ -118,6 +117,28 @@ WatchdogSec=120
 Restart=on-failure
 ```
 
+### LND login across restarts
+
+Run only one Trust Issues instance per data folder.
+
+LND reads the RPC cookie once, when it starts. Trust Issues now keeps the same private cookie across restarts, so LND can stay running. To rotate it, stop Trust Issues, delete `.cookie` from its data directory, start Trust Issues, then restart LND and unlock its wallet. Restart LND once after upgrading if the old version removed its cookie on shutdown.
+
+For a fixed login, put these top-level settings in the Trust Issues TOML file selected by `--config`. Replace the password placeholder with the output of `openssl rand -hex 32`.
+
+```toml
+rpc_user = "example-lnd"
+rpc_password = "<generate one: openssl rand -hex 32>"
+```
+
+Remove `bitcoind.rpccookie` from LND’s settings (including the Compose command if used). In Compose, also remove LND’s `trust-issues-data:/cookie:ro` volume mount (and any equivalent bind mount in your override) so LND can no longer read `state.bin` or the cookie. Set both fixed-login values in `lnd.conf`.
+
+```ini
+bitcoind.rpcuser=example-lnd
+bitcoind.rpcpass=<same generated password>
+```
+
+Give each config file mode `0600`, make its service user the owner, and mount each file read-only in its own container. After an exposure, rotate both credentials independently. Generate a new fixed password for both config files and follow the cookie rotation steps above. Keep credentials out of Compose YAML, command-line arguments, the environment and git. Trust Issues deliberately ignores `TRUST_ISSUES_RPC_USER` and `TRUST_ISSUES_RPC_PASSWORD` because container inspection can display them.
+
 ## What's unsafe for real money
 Signet and regtest are what it's for right now. With real money, these are unsafe:
 - **Only one explorer.** One source can hide a cheating close until your penalty window passes.
@@ -134,7 +155,7 @@ Mainnet stays off until someone outside the project has reviewed it. Even then, 
 cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked && cargo deny --locked check
 ```
 
-The 263 default-feature tests use fake explorers, a hand-set clock and local sockets. Every one is listed in [tests/README.md](tests/README.md).
+The tests use fake explorers, a hand-set clock and local sockets. Every one is listed in [tests/README.md](tests/README.md).
 
 ## Found a problem?
 If it's a security issue, please report it privately. [SECURITY.md](SECURITY.md) says how. For anything else, open an issue. I'd especially love to hear where you think the threat model is wrong.

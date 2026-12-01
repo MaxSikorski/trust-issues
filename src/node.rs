@@ -184,6 +184,46 @@ pub struct Alarm {
     pub since: u64,
 }
 
+#[cfg(feature = "server")]
+const RPC_LOGIN_HINT: &str = "Repeated RPC login failures. Check for stale client credentials, e.g. restart LND if it was started before Trust Issues changed its cookie.";
+
+#[cfg(feature = "server")]
+#[derive(Default)]
+struct RpcLoginFailures {
+    /// Oldest first. Three timestamps suffice even under a flood of requests.
+    recent: [Option<Instant>; 3],
+    since: Option<u64>,
+    last_warning: Option<Instant>,
+}
+
+#[cfg(feature = "server")]
+impl RpcLoginFailures {
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    fn active_since(&self, now: Instant) -> Option<u64> {
+        self.since.filter(|_| {
+            self.recent[2].is_some_and(|last| now.saturating_duration_since(last) < Self::WINDOW)
+        })
+    }
+
+    fn record(&mut self, now: Instant, wall_time: u64) {
+        self.since = self.active_since(now);
+        self.recent.rotate_left(1);
+        self.recent[2] = Some(now);
+        if self.recent[0].is_some_and(|first| now.saturating_duration_since(first) < Self::WINDOW) {
+            self.since.get_or_insert(wall_time);
+        }
+        if self.since.is_some()
+            && self
+                .last_warning
+                .is_none_or(|last| now.saturating_duration_since(last) >= Self::WINDOW)
+        {
+            self.last_warning = Some(now);
+            warn!("{RPC_LOGIN_HINT}");
+        }
+    }
+}
+
 pub struct Settings {
     pub network: Network,
     pub checkpoint: Option<(u32, BlockHash)>,
@@ -479,6 +519,8 @@ pub struct Node {
     /// are seen on (or connected to) our chain.
     restored: AtomicBool,
     alarms: Mutex<BTreeMap<String, Alarm>>,
+    #[cfg(feature = "server")]
+    rpc_login_failures: Mutex<RpcLoginFailures>,
     last_fee_refresh: Mutex<Option<u64>>,
     rotation: AtomicUsize,
     started_at: u64,
@@ -558,6 +600,20 @@ impl Drop for InFlightEntry<'_> {
         {
             map.remove(&self.hash);
         }
+    }
+}
+
+/// Only short, conventional RPC names may reach diagnostics.
+pub(crate) fn rpc_method_label(method: &str) -> &str {
+    if (1..=32).contains(&method.len())
+        && method
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !(method.len() >= 16 && method.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        method
+    } else {
+        "<invalid>"
     }
 }
 
@@ -809,6 +865,8 @@ impl Node {
             saved: Mutex::new(None),
             restored: AtomicBool::new(false),
             alarms: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "server")]
+            rpc_login_failures: Mutex::default(),
             last_fee_refresh: Mutex::new(None),
             rotation: AtomicUsize::new(0),
             started_at,
@@ -3874,9 +3932,9 @@ impl Node {
     /// Remember that a client asked for an RPC method we don't support.
     /// Returns true the first time a (cleaned) name is seen and there is
     /// room for it; the set can't grow past [`UNSUPPORTED_RPC_MAX`].
-    pub fn note_unsupported_rpc(&self, cleaned: &str) -> bool {
+    pub fn note_unsupported_rpc(&self, method: &str) -> bool {
         let mut set = lock(&self.unsupported_rpc);
-        if set.len() >= UNSUPPORTED_RPC_MAX || !set.insert(cleaned.to_string()) {
+        if set.len() >= UNSUPPORTED_RPC_MAX || !set.insert(rpc_method_label(method).to_owned()) {
             return false;
         }
         if set.len() == UNSUPPORTED_RPC_MAX {
@@ -3887,6 +3945,34 @@ impl Node {
             );
         }
         true
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn record_rpc_login_failure(&self) {
+        let mut failures = lock(&self.rpc_login_failures);
+        failures.record(Instant::now(), self.clock.now());
+    }
+
+    /// Login failures belong only on authenticated status, outside the chain
+    /// warnings returned by bitcoind-compatible RPC methods.
+    fn status_alarms(&self) -> BTreeMap<String, Alarm> {
+        #[cfg(feature = "server")]
+        {
+            let mut alarms = self.alarms();
+            if let Some(since) = lock(&self.rpc_login_failures).active_since(Instant::now()) {
+                alarms.insert(
+                    "rpc-login-failures".into(),
+                    Alarm {
+                        level: AlarmLevel::Warning,
+                        message: RPC_LOGIN_HINT.into(),
+                        since,
+                    },
+                );
+            }
+            alarms
+        }
+        #[cfg(not(feature = "server"))]
+        self.alarms()
     }
 
     pub fn status(&self) -> Value {
@@ -3914,7 +4000,7 @@ impl Node {
             })
             .collect();
         let alarms: Vec<Value> = self
-            .alarms()
+            .status_alarms()
             .into_iter()
             .map(|(code, a)| json!({"code": code, "level": format!("{:?}", a.level).to_lowercase(), "message": a.message, "since": a.since}))
             .collect();

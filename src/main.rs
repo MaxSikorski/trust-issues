@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -298,15 +298,181 @@ fn status_line(node: &Node) -> String {
     )
 }
 
-fn random_hex(n: usize) -> Result<String> {
-    let mut b = vec![0u8; n];
-    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+fn cookie_entropy() -> Result<[u8; 32]> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    Ok(bytes)
 }
 
-/// Write `__cookie__:<random>` readable only by us, like bitcoind's `.cookie`.
-fn write_cookie(dir: &std::path::Path, password: &str) -> Result<std::path::PathBuf> {
-    write_private(dir, ".cookie", format!("__cookie__:{password}").as_bytes())
+#[cfg(unix)]
+const COOKIE_RECOVERY: &str = "cannot use .cookie: stop Trust Issues, delete .cookie from the data folder, start Trust Issues, then restart LND";
+
+#[cfg(unix)]
+fn start_cookie(dir: &Path, fresh: impl Fn() -> Result<[u8; 32]>) -> Result<String> {
+    use bitcoin::hex::DisplayHex;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::Instant;
+
+    const RECHECK: Duration = Duration::from_millis(100);
+    const EMPTY_GRACE: Duration = Duration::from_secs(2);
+
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(".cookie");
+    let directory = std::fs::File::open(dir)?;
+    // SAFETY: geteuid has no arguments or preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let mut previous: Option<(std::fs::File, Instant)> = None;
+    let mut replaced = false;
+    loop {
+        match read_cookie(&path, uid)? {
+            Cookie::Valid(password) => {
+                info!(path = %path.display(), "RPC cookie reused");
+                return Ok(password);
+            }
+            Cookie::Malformed { file, empty } => {
+                // Exclusive creation makes the empty file briefly visible. Reopen
+                // and recheck before treating it as a crashed writer. Keeping the
+                // first fd open prevents its inode number from being recycled.
+                let current = file.metadata()?;
+                let deadline = match previous.take() {
+                    Some((old, deadline)) if same_inode(&old.metadata()?, &current) => deadline,
+                    _ => {
+                        let wait = if empty {
+                            let age = current.modified()?.elapsed().unwrap_or_default();
+                            EMPTY_GRACE.saturating_sub(age).max(RECHECK)
+                        } else {
+                            RECHECK
+                        };
+                        Instant::now() + wait
+                    }
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    previous = Some((file, deadline));
+                    std::thread::sleep(remaining.min(RECHECK));
+                    continue;
+                }
+                match remove_checked_cookie(&path, &current) {
+                    Ok(true) => replaced = true,
+                    Ok(false) => continue,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e).context(COOKIE_RECOVERY),
+                }
+            }
+            Cookie::Absent => {}
+        }
+        let password = fresh()?.to_lower_hex_string();
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context(COOKIE_RECOVERY),
+        };
+        write_new_cookie(file, uid, &password)?;
+        directory
+            .sync_all()
+            .context("syncing the RPC cookie directory")?;
+        if replaced {
+            warn!("RPC cookie was unreadable; wrote a new one (restart LND)");
+        } else {
+            info!(path = %path.display(), "RPC cookie written");
+        }
+        return Ok(password);
+    }
+}
+
+#[cfg(not(unix))]
+fn start_cookie(_dir: &Path, _fresh: impl Fn() -> Result<[u8; 32]>) -> Result<String> {
+    bail!("RPC cookie authentication requires a filesystem with Unix ownership and permissions")
+}
+
+#[cfg(unix)]
+fn same_inode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(unix)]
+fn remove_checked_cookie(path: &Path, checked: &std::fs::Metadata) -> std::io::Result<bool> {
+    if !same_inode(checked, &std::fs::symlink_metadata(path)?) {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn check_cookie_file(file: &std::fs::File, uid: libc::uid_t) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().context(COOKIE_RECOVERY)?;
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o7777 != 0o600 || meta.nlink() != 1 {
+        bail!(
+            "{COOKIE_RECOVERY} (expected a regular file owned by the service user with mode 0600 and one link)"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+enum Cookie {
+    Absent,
+    Valid(String),
+    Malformed { file: std::fs::File, empty: bool },
+}
+
+#[cfg(unix)]
+fn read_cookie(path: &Path, uid: libc::uid_t) -> Result<Cookie> {
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Cookie::Absent),
+        Err(e) => return Err(e).context(COOKIE_RECOVERY),
+    };
+    check_cookie_file(&file, uid)?;
+    let mut bytes = Vec::new();
+    (&file)
+        .take(77)
+        .read_to_end(&mut bytes)
+        .context(COOKIE_RECOVERY)?;
+    let password = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.strip_prefix("__cookie__:"))
+        .filter(|p| {
+            p.len() == 64
+                && p.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+    Ok(match password {
+        Some(password) => Cookie::Valid(password.to_owned()),
+        None => Cookie::Malformed {
+            file,
+            empty: bytes.is_empty(),
+        },
+    })
+}
+
+#[cfg(unix)]
+fn write_new_cookie(mut file: std::fs::File, uid: libc::uid_t, password: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .context(COOKIE_RECOVERY)?;
+    check_cookie_file(&file, uid)?;
+    file.write_all(format!("__cookie__:{password}").as_bytes())
+        .context("writing the RPC cookie")?;
+    file.sync_all().context("syncing the RPC cookie")
 }
 
 /// Write `bytes` to `dir/name`, readable only by us, replacing any old copy
@@ -488,9 +654,7 @@ async fn main() -> Result<()> {
         Arc::new(SystemClock),
     ));
 
-    let cookie_password = random_hex(32)?;
-    let cookie_path = write_cookie(&cfg.data_dir, &cookie_password)?;
-    info!(cookie = %cookie_path.display(), "RPC cookie written");
+    let cookie_password = start_cookie(&cfg.data_dir, cookie_entropy)?;
 
     // Resume from the saved state if there is one; the node checks it.
     match read_state(&cfg.data_dir.join(STATE_FILE)) {
@@ -577,22 +741,31 @@ async fn main() -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
-    // A last save on the way out, so nothing accepted is lost; if it fails
-    // we exit with an error, so the operator (or systemd) sees it.
-    {
-        let mut st = on_disk.lock().await;
-        save_if_due(&node, &cfg.data_dir, &mut st, true)
-            .await
-            .context("the last save before stopping failed")?;
-    }
-    let _ = std::fs::remove_file(&cookie_path);
+    finish_shutdown(&node, &cfg.data_dir, &mut *on_disk.lock().await).await
+}
+
+async fn finish_shutdown(node: &Node, dir: &std::path::Path, on_disk: &mut OnDisk) -> Result<()> {
+    // A last save on the way out, so nothing accepted is lost.
+    save_if_due(node, dir, on_disk, true)
+        .await
+        .context("the last save before stopping failed")?;
     info!("stopped");
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+#[path = "../tests/common/log.rs"]
+mod log;
+
+#[cfg(all(test, unix))]
+#[path = "../tests/common/http.rs"]
+mod http;
+
 #[cfg(test)]
 mod tests {
-    use super::{STATE_FILE, write_cookie, write_private};
+    use super::*;
+    #[cfg(unix)]
+    use trust_issues::demo::fakes::{FakeSource, build_chain, started_node};
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -607,49 +780,349 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn the_cookie_is_private_from_the_start_and_replaces_a_stale_tmp() {
-        let dir = scratch("stale");
-        // A leftover from a crash, readable by everyone.
-        let tmp = dir.join(format!(".cookie.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, "stale").unwrap();
-        let path = write_cookie(&dir, "abc123").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "__cookie__:abc123");
-        assert!(!tmp.exists());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        // Written again on the next start: a fresh password, still private.
-        let path = write_cookie(&dir, "def456").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "__cookie__:def456");
-        std::fs::remove_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    async fn start_rpc(dir: &Path, entropy: u8) -> (Arc<Node>, axum::Router) {
+        let blocks = build_chain(2, 1);
+        let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+        let password = start_cookie(dir, || Ok([entropy; 32])).unwrap();
+        let app = router(
+            node.clone(),
+            Auth {
+                cookie_password: password,
+                user: Some("fixture-lnd".into()),
+                password: Some("fixture-fixed-password".into()),
+            },
+        );
+        (node, app)
     }
 
-    /// The old code wrote through whatever sat at `.cookie.tmp`. A planted
-    /// symlink must be replaced, and the file it points at left alone.
+    #[cfg(unix)]
+    const COUNT: &str = r#"{"id":1,"method":"getblockcount"}"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cached_login_survives_clean_shutdown_and_crash() {
+        use std::os::unix::fs::MetadataExt;
+        let sink = log::LogSink::default();
+        let _guard = sink.capture();
+        let dir = scratch("restart");
+        let path = dir.join(".cookie");
+        let (node, app) = start_rpc(&dir, 0xab).await;
+        let cookie = std::fs::read(&path).unwrap();
+        assert!(cookie == format!("__cookie__:{}", "ab".repeat(32)).as_bytes());
+        let header = http::basic(&cookie);
+        assert_eq!(
+            http::request(&app, "/", Some(&header), COUNT).await.1["result"],
+            2
+        );
+        finish_shutdown(&node, &dir, &mut OnDisk::default())
+            .await
+            .unwrap();
+        drop((app, node));
+        for entropy in [0xcd, 0xef] {
+            let (_node, app) = start_rpc(&dir, entropy).await;
+            assert!(std::fs::read(&path).unwrap() == cookie);
+            let meta = std::fs::metadata(&path).unwrap();
+            assert_eq!(meta.mode() & 0o7777, 0o600);
+            assert_eq!(meta.uid(), std::fs::metadata(&dir).unwrap().uid());
+            assert_eq!(
+                http::request(&app, "/", Some(&header), COUNT).await.1["result"],
+                2
+            );
+            // Drop the node without running shutdown to simulate a crash.
+        }
+        let logs = sink.text();
+        assert_eq!(logs.matches("RPC cookie written").count(), 1);
+        assert_eq!(logs.matches("RPC cookie reused").count(), 2);
+        assert!(logs.contains(path.to_str().unwrap()));
+        assert!(!logs.contains(&"ab".repeat(32)));
+        assert!(!logs.contains(&header[6..]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleting_the_cookie_revokes_only_the_cached_cookie_login() {
+        let dir = scratch("rotate");
+        let path = dir.join(".cookie");
+        let (node, app) = start_rpc(&dir, 0xab).await;
+        let old = http::basic(&std::fs::read(&path).unwrap());
+        finish_shutdown(&node, &dir, &mut OnDisk::default())
+            .await
+            .unwrap();
+        drop((app, node));
+        std::fs::remove_file(&path).unwrap();
+        let (_node, app) = start_rpc(&dir, 0xcd).await;
+        let new = http::basic(&std::fs::read(&path).unwrap());
+        assert!(old != new);
+        assert_eq!(http::request(&app, "/", Some(&old), COUNT).await.0, 401);
+        for header in [new, http::basic(b"fixture-lnd:fixture-fixed-password")] {
+            assert_eq!(
+                http::request(&app, "/", Some(&header), COUNT).await.1["result"],
+                2
+            );
+        }
+        assert_eq!(
+            http::request(&app, "/", Some(&http::basic(b"fixture-lnd:wrong")), COUNT)
+                .await
+                .0,
+            401
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_planted_symlink_at_the_tmp_name_is_never_written_through() {
-        let dir = scratch("symlink");
-        let outside = dir.join("outside.txt");
-        std::fs::write(&outside, "precious").unwrap();
-        let data = dir.join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let tmp = data.join(format!(".cookie.{}.tmp", std::process::id()));
-        std::os::unix::fs::symlink(&outside, &tmp).unwrap();
-        let path = write_cookie(&data, "abc123").unwrap();
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "precious");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "__cookie__:abc123");
-        assert!(
-            !std::fs::symlink_metadata(&path)
-                .unwrap()
-                .file_type()
-                .is_symlink()
+    fn an_unsafe_cookie_is_refused_and_left_untouched() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let valid = format!("__cookie__:{}", "ab".repeat(32));
+        for case in [
+            "hard link",
+            "fifo",
+            "public",
+            "special bits",
+            "symlink",
+            "dangling",
+            "directory",
+        ] {
+            let dir = scratch(case);
+            let path = dir.join(".cookie");
+            let target = dir.join("target");
+            let value = &valid;
+            match case {
+                "directory" => std::fs::create_dir(&path).unwrap(),
+                "fifo" => assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(&path)
+                        .status()
+                        .unwrap()
+                        .success()
+                ),
+                "hard link" => {
+                    std::fs::write(&target, value).unwrap();
+                    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    std::fs::hard_link(&target, &path).unwrap();
+                }
+                "dangling" => symlink(&target, &path).unwrap(),
+                "symlink" => {
+                    std::fs::write(&target, value).unwrap();
+                    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    symlink(&target, &path).unwrap();
+                }
+                _ => {
+                    std::fs::write(&path, value).unwrap();
+                    let mode = match case {
+                        "public" => 0o644,
+                        "special bits" => 0o1600,
+                        _ => 0o600,
+                    };
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                }
+            }
+            let before = std::fs::symlink_metadata(&path).unwrap();
+            let Err(error) = start_cookie(&dir, || Ok([0xcd; 32])) else {
+                panic!("unsafe cookie accepted for {case}");
+            };
+            let message = format!("{error:#}");
+            for instruction in ["stop", "delete", ".cookie", "start", "restart LND"] {
+                assert!(
+                    message.contains(instruction),
+                    "missing recovery instruction for {case}"
+                );
+            }
+            assert!(!message.contains(value.trim_end()));
+            assert!(!message.contains(&value[11..20]));
+            let after = std::fs::symlink_metadata(&path).unwrap();
+            assert_eq!(before.ino(), after.ino());
+            assert_eq!(before.mode(), after.mode());
+            if before.is_symlink() {
+                assert_eq!(std::fs::read_link(&path).unwrap(), target);
+            }
+            if case == "dangling" {
+                assert!(!target.exists());
+            } else if !matches!(case, "directory" | "fifo") {
+                assert!(std::fs::read(&path).unwrap() == value.as_bytes());
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_starts_share_one_complete_cookie() {
+        let dir = scratch("concurrent");
+        let start = std::sync::Barrier::new(2);
+        let run = |entropy| {
+            start.wait();
+            start_cookie(&dir, || Ok([entropy; 32])).unwrap()
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| run(0xab));
+            let ours = run(0xcd);
+            assert!(ours == other.join().unwrap());
+            let on_disk = std::fs::read(dir.join(".cookie")).unwrap();
+            assert!(on_disk == format!("__cookie__:{ours}").as_bytes());
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cookie_owned_by_another_uid_is_refused() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("owner");
+        let path = dir.join(".cookie");
+        start_cookie(&dir, || Ok([0xab; 32])).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let uid = std::fs::metadata(&path).unwrap().uid();
+        let Err(error) = read_cookie(&path, uid.wrapping_add(1)) else {
+            panic!("accepted the wrong owner");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("owned by the service user") && message.contains("restart LND"));
+        assert!(!message.contains(&"ab".repeat(32)));
+        assert!(std::fs::read(&path).unwrap() == before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_cookie_recovers_owner_write_permission_after_umask() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let dir = scratch("umask");
+        let path = dir.join(".cookie");
+        // Simulate the mode left by exclusive creation under umask 0277.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&path)
+            .unwrap();
+        let uid = file.metadata().unwrap().uid();
+        write_new_cookie(file, uid, &"ab".repeat(32)).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+        assert!(start_cookie(&dir, || panic!("cookie was replaced")).unwrap() == "ab".repeat(32));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recent_empty_cookie_can_finish_writing() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = scratch("slow-creator");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(".cookie"))
+            .unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                write!(file, "__cookie__:{}", "ab".repeat(32)).unwrap();
+            });
+            assert!(
+                start_cookie(&dir, || panic!("replaced an active writer")).unwrap()
+                    == "ab".repeat(32)
+            );
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_cookie_path_is_left_for_reuse() {
+        let dir = scratch("changed-inode");
+        let path = dir.join(".cookie");
+        let checked = std::fs::File::create(&path).unwrap();
+        let winner = dir.join("winner");
+        let contents = format!("__cookie__:{}", "ab".repeat(32));
+        std::fs::write(&winner, &contents).unwrap();
+        std::fs::rename(winner, &path).unwrap();
+        assert!(!remove_checked_cookie(&path, &checked.metadata().unwrap()).unwrap());
+        assert!(std::fs::read(&path).unwrap() == contents.as_bytes());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn malformed_private_cookies_are_replaced_and_warn_once() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = scratch("partial");
+        let path = dir.join(".cookie");
+        let valid = format!("__cookie__:{}", "ab".repeat(32));
+        let sink = log::LogSink::default();
+        let _guard = sink.capture();
+        for value in [
+            vec![],
+            valid.as_bytes()[..74].to_vec(),
+            format!("{valid}\n").into_bytes(),
+            valid.replace("ab", "AB").into_bytes(),
+            valid.replace("__cookie__", "__wrong___").into_bytes(),
+            vec![0xff; 512],
+        ] {
+            std::fs::write(&path, value).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let original = std::fs::File::open(&path).unwrap();
+            assert!(start_cookie(&dir, || Ok([0xcd; 32])).unwrap() == "cd".repeat(32));
+            let meta = std::fs::metadata(&path).unwrap();
+            assert_ne!(meta.ino(), original.metadata().unwrap().ino());
+            assert_eq!((meta.mode() & 0o7777, meta.nlink()), (0o600, 1));
+            assert!(
+                start_cookie(&dir, || panic!("regenerated a valid cookie")).unwrap()
+                    == "cd".repeat(32)
+            );
+        }
+        let logs = sink.text();
+        assert_eq!(
+            logs.lines()
+                .filter(|l| l.contains("WARN")
+                    && l.contains("RPC cookie was unreadable; wrote a new one (restart LND)"))
+                .count(),
+            6
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!logs.contains(&"ab".repeat(31)) && !logs.contains(&"cd".repeat(32)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn losing_exclusive_creation_reuses_the_winner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("winner");
+        let path = dir.join(".cookie");
+        let winner = format!("__cookie__:{}", "ab".repeat(32));
+        let pass = start_cookie(&dir, || {
+            std::fs::write(&path, &winner)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            Ok([0xcd; 32])
+        })
+        .unwrap();
+        assert!(pass == "ab".repeat(32));
+        assert!(std::fs::read(&path).unwrap() == winner.as_bytes());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_cookie_with_the_wrong_owner_stays_empty() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let dir = scratch("new-metadata");
+        let path = dir.join(".cookie");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let wrong_uid = file.metadata().unwrap().uid().wrapping_add(1);
+        assert!(write_new_cookie(file, wrong_uid, &"cd".repeat(32)).is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

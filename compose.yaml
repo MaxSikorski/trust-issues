@@ -11,8 +11,8 @@
 #
 # The RPC cookie (/data/.cookie) is owned by uid 10001 in the trust-issues
 # container. The cln and lnd images run as root and read it through a read-only
-# mount. That also lets them read the whole trust-issues volume. Today the
-# volume holds only the cookie; revisit this when on-disk state lands there.
+# mount. The mount also exposes state.bin, including pending transactions.
+# Remove the mount from LND when using a fixed login.
 # Do not add `user:` or `cap_drop: [DAC_OVERRIDE]` to cln or lnd.
 
 name: trust-issues

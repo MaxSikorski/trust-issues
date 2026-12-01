@@ -379,3 +379,25 @@ fn blank_string_overrides_are_refused_by_name() {
         assert!(err.contains("tor_socks"), "{bad}: {err}");
     }
 }
+
+#[test]
+fn rpc_user_cannot_contain_a_colon() {
+    let sources = two_local_sources("http://localhost:3002", "http://localhost:3003");
+    let text = format!("rpc_user = 'fixture:user'\nrpc_password = 'fixture:pass'\n{sources}");
+    let err = parse_config(&text).unwrap_err().to_string();
+    assert!(err.contains("rpc_user") && err.contains("':'"), "{err}");
+    assert!(!err.contains("fixture"));
+    assert!(parse_config(&text.replace("fixture:user", "user")).is_ok());
+}
+
+#[test]
+fn config_debug_omits_credentials() {
+    let text = format!(
+        "rpc_user = 'fixture-user'\nrpc_password = 'fixture-password'\n{}",
+        two_local_sources("http://localhost:3002", "http://localhost:3003")
+    );
+    let cfg = parse_config(&text).unwrap();
+    for output in [format!("{cfg:?}"), format!("{cfg:#?}")] {
+        assert!(!output.contains("fixture-password") && !output.contains("fixture-user"));
+    }
+}

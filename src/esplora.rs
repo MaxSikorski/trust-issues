@@ -5,7 +5,7 @@
 //! isolates by default), and every broadcast gets a fresh one.
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -85,42 +85,38 @@ impl EsploraSource {
         })
     }
 
-    async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, SourceError> {
+    async fn get_bytes(
+        &self,
+        path: &str,
+        started: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, SourceError> {
         let resp = self
             .client
             .get(format!("{}{}", self.base, path))
             .send()
             .await
             .map_err(|e| SourceError::Transport(error_chain(&e.without_url())))?;
-        let (result, taken) = read_body_counted(resp).await;
-        self.body_bytes.fetch_add(taken as u64, Ordering::Relaxed);
-        result
+        read_body_counted(resp, &self.body_bytes, started).await
     }
 
     async fn get_text(&self, path: &str) -> Result<String, SourceError> {
-        let bytes = self.get_bytes(path).await?;
+        let bytes = self.get_bytes(path, None).await?;
         String::from_utf8(bytes)
             .map(|s| s.trim().to_string())
             .map_err(|_| SourceError::Invalid("not text".into()))
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, SourceError> {
-        let bytes = self.get_bytes(path).await?;
+        let bytes = self.get_bytes(path, None).await?;
         serde_json::from_slice(&bytes).map_err(|e| SourceError::Invalid(clean_text(&e.to_string())))
     }
 }
 
-/// Read an answer's body (at most `MAX_BODY`), and say how many body bytes
-/// it took from the connection.
-async fn read_body_counted(mut resp: reqwest::Response) -> (Result<Vec<u8>, SourceError>, usize) {
-    let mut taken = 0;
-    let result = read_body_into(&mut resp, &mut taken).await;
-    (result, taken)
-}
-
-async fn read_body_into(
-    resp: &mut reqwest::Response,
-    taken: &mut usize,
+/// Count each chunk as it arrives, including bytes from cancelled downloads.
+async fn read_body_counted(
+    mut resp: reqwest::Response,
+    taken: &AtomicU64,
+    started: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, SourceError> {
     let status = resp.status().as_u16();
     let retry_after = resp
@@ -139,12 +135,18 @@ async fn read_body_into(
     // Read piece by piece and stop as soon as it's too big: a chunked
     // answer has no length up front, and must not be held whole first.
     let mut body = Vec::new();
+    let mut started = started.filter(|_| resp.status().is_success());
     while let Some(chunk) = resp
         .chunk()
         .await
         .map_err(|e| SourceError::Transport(error_chain(&e.without_url())))?
     {
-        *taken += chunk.len();
+        taken.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        if !chunk.is_empty()
+            && let Some(flag) = started.take()
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
         if body.len() + chunk.len() > MAX_BODY {
             return Err(SourceError::Invalid("answer too large".into()));
         }
@@ -189,6 +191,62 @@ mod tests {
             classify(429, None, b""),
             Err(SourceError::RateLimited { retry_after: None })
         ));
+    }
+
+    #[tokio::test]
+    async fn only_successful_body_bytes_mark_a_block_started_and_cancelled_bytes_count() {
+        use bitcoin::hashes::Hash;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = EsploraSource::new(&SourceSpec {
+            name: "loopback".into(),
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            route: Route::Direct,
+        })
+        .unwrap();
+        let reply = |response: &'static [u8]| async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            socket.write_all(response).await.unwrap();
+            socket
+        };
+        let started = AtomicBool::new(false);
+        let download = || source.raw_block_with_progress(BlockHash::all_zeros(), &started);
+        let (missing, _) = tokio::join!(
+            download(),
+            reply(b"HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad")
+        );
+        assert!(matches!(missing, Err(SourceError::NotFound)));
+        assert!(!started.load(Ordering::Relaxed));
+
+        let (empty, _) = tokio::join!(
+            download(),
+            reply(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        );
+        assert!(empty.unwrap().is_empty());
+        assert!(!started.load(Ordering::Relaxed));
+
+        let mut partial = download();
+        tokio::select! {
+            result = &mut partial => panic!("unfinished download returned {result:?}"),
+            _ = async {
+                let mut socket = reply(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n").await;
+                socket.write_all(b"abc").await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !started.load(Ordering::Relaxed) {
+                        tokio::task::yield_now().await;
+                    }
+                }).await.expect("first body chunk marked the download started");
+            } => {}
+        }
+        drop(partial);
+        assert_eq!(source.body_bytes.load(Ordering::Relaxed), 6);
     }
 
     /// A chunked answer has no length up front. A tiny HTTP server on
@@ -319,7 +377,16 @@ impl Source for EsploraSource {
     }
 
     async fn raw_block(&self, hash: BlockHash) -> Result<Vec<u8>, SourceError> {
-        self.get_bytes(&format!("/block/{hash}/raw")).await
+        self.get_bytes(&format!("/block/{hash}/raw"), None).await
+    }
+
+    async fn raw_block_with_progress(
+        &self,
+        hash: BlockHash,
+        started: &AtomicBool,
+    ) -> Result<Vec<u8>, SourceError> {
+        self.get_bytes(&format!("/block/{hash}/raw"), Some(started))
+            .await
     }
 
     async fn raw_tx(&self, txid: Txid) -> Result<Vec<u8>, SourceError> {
@@ -399,7 +466,7 @@ impl Source for EsploraSource {
             .send()
             .await
             .map_err(|e| SourceError::Transport(error_chain(&e.without_url())))?;
-        let bytes = read_body_counted(resp).await.0?;
+        let bytes = read_body_counted(resp, &self.body_bytes, None).await?;
         let text = String::from_utf8_lossy(&bytes);
         parse(&text, "txid")
     }

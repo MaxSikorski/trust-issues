@@ -3,6 +3,7 @@
 //! No network, no keys, no real coins.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -173,8 +174,10 @@ pub struct FakeState {
     pub status_calls: usize,
     /// How many times `raw_block` was asked.
     pub raw_block_calls: usize,
-    /// `raw_block` waits this long before answering (a slow download).
+    /// Wait before the first byte of a block.
     pub raw_block_delay: Option<Duration>,
+    /// Wait between the first byte and the rest of the block.
+    pub raw_block_body_delay: Option<Duration>,
     /// How many times `header` was asked.
     pub header_calls: usize,
     /// `header` waits this long before answering (a slow explorer).
@@ -354,12 +357,25 @@ impl Source for FakeSource {
     }
 
     async fn raw_block(&self, hash: BlockHash) -> Result<Vec<u8>, SourceError> {
-        let delay = {
+        self.raw_block_with_progress(hash, &AtomicBool::new(false))
+            .await
+    }
+
+    async fn raw_block_with_progress(
+        &self,
+        hash: BlockHash,
+        started: &AtomicBool,
+    ) -> Result<Vec<u8>, SourceError> {
+        let (first_byte_delay, body_delay) = {
             let mut s = self.state.lock().unwrap();
             s.raw_block_calls += 1;
-            s.raw_block_delay
+            (s.raw_block_delay, s.raw_block_body_delay)
         };
-        if let Some(d) = delay {
+        if let Some(d) = first_byte_delay {
+            crate::time::sleep(d).await;
+        }
+        started.store(true, Ordering::Relaxed);
+        if let Some(d) = body_delay {
             crate::time::sleep(d).await;
         }
         let s = self.guard().await?;

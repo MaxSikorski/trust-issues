@@ -15,6 +15,8 @@ use bitcoin::consensus::encode::{deserialize, serialize};
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::pow::Work;
 use bitcoin::{BlockHash, Network, OutPoint, Transaction, Txid};
+use futures::FutureExt;
+use futures::channel::oneshot;
 use futures::future::join_all;
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Value, json};
@@ -96,6 +98,9 @@ pub const OLD_BLOCK_RETRY_MAX_WAIT: Duration = Duration::from_secs(15);
 /// The queue, votes, retry and header fetch leave headroom inside a 60 s
 /// client timeout. A following getblockheader or getblock has its own RPC budget.
 pub const OLD_BLOCK_DEADLINE: Duration = Duration::from_secs(45);
+/// Give an explorer this long to start sending an old block before asking another.
+const OLD_BLOCK_FIRST_BYTE_WAIT: Duration = Duration::from_secs(15);
+const OLD_BLOCK_BODY_WAIT: Duration = Duration::from_secs(30);
 /// How long a caller waits for someone else's download of the same block
 /// before fetching it from its own source. Long enough for a healthy
 /// download over Tor (a few seconds for a 4 MB block) to finish and be
@@ -257,6 +262,126 @@ pub const EXTRA_DOWNLOADS_PER_BLOCK: usize = 2;
 struct DownloadSlot {
     first: futures::lock::Mutex<()>,
     extras: [futures::lock::Mutex<()>; EXTRA_DOWNLOADS_PER_BLOCK],
+    progress: Mutex<DownloadProgress>,
+}
+
+impl DownloadSlot {
+    async fn turn(&self, fallback: bool) -> futures::lock::MutexGuard<'_, ()> {
+        // Wait our turn, but not for long. Giving up drops our place in the
+        // queue (passing any wake-up on), so a stalled download holds up
+        // nobody for more than IN_FLIGHT_WAIT.
+        use futures::future::{Either, select};
+        if let Some(guard) = self.first.try_lock() {
+            guard
+        } else if !crate::time::has_timer() {
+            // No clock to bound the wait by (the demo, driven by hand,
+            // where nothing stalls): wait.
+            self.first.lock().await
+        } else {
+            let first = if fallback {
+                // This RPC already waited for the first download. A fallback
+                // can use a free extra slot without paying that wait again.
+                None
+            } else {
+                let turn = std::pin::pin!(self.first.lock());
+                let timer = std::pin::pin!(crate::time::sleep(IN_FLIGHT_WAIT));
+                match select(turn, timer).await {
+                    Either::Left((guard, _)) => Some(guard),
+                    Either::Right(_) => None,
+                }
+                // Our place in the first slot's queue is dropped here,
+                // passing any wake-up on.
+            };
+            match first {
+                Some(guard) => guard,
+                // Someone else's download is taking too long: a caller
+                // gets its own copy if an extra slot is free (checked and
+                // blamed the same way); the rest wait for whichever
+                // download ends first.
+                None => match self.extras.iter().find_map(|m| m.try_lock()) {
+                    Some(guard) => guard,
+                    None => {
+                        let all = std::iter::once(&self.first).chain(&self.extras);
+                        futures::future::select_all(all.map(|m| m.lock())).await.0
+                    }
+                },
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct DownloadProgress {
+    live: Vec<LiveDownload>,
+    had_backup: bool,
+    // Dropping the sender wakes every caller watching this hash.
+    changed: Option<(oneshot::Sender<()>, DownloadChange)>,
+}
+
+type DownloadChange = futures::future::Shared<oneshot::Receiver<()>>;
+
+struct LiveDownload {
+    source: usize,
+    since: Instant,
+    started: Arc<AtomicBool>,
+}
+
+struct DownloadAttempt<'a> {
+    slot: &'a DownloadSlot,
+    started: Arc<AtomicBool>,
+}
+
+impl DownloadProgress {
+    fn register<'a>(&mut self, slot: &'a DownloadSlot, source: usize) -> DownloadAttempt<'a> {
+        self.had_backup = !self.live.is_empty();
+        let started = Arc::new(AtomicBool::new(false));
+        self.live.push(LiveDownload {
+            source,
+            since: Instant::now(),
+            started: started.clone(),
+        });
+        DownloadAttempt { slot, started }
+    }
+
+    /// When another old-block request can start. A lone streaming source
+    /// gets one backup at 30 s. Once it has had a backup, let it finish.
+    fn next_attempt_in(&self, body_fallback_at: Instant) -> Option<Duration> {
+        let Some(last) = self.live.last() else {
+            return Some(Duration::ZERO);
+        };
+        if !crate::time::has_timer() || self.live.len() > EXTRA_DOWNLOADS_PER_BLOCK {
+            return None;
+        }
+        let silence_at = last.since + OLD_BLOCK_FIRST_BYTE_WAIT;
+        let sending = self.live.iter().any(|d| d.started.load(Ordering::Relaxed));
+        let at = match (sending, self.had_backup) {
+            (true, true) => return None,
+            (true, false) => body_fallback_at,
+            (false, true) => silence_at,
+            (false, false) => silence_at.min(body_fallback_at),
+        };
+        Some(at.saturating_duration_since(Instant::now()))
+    }
+
+    fn changed(&mut self) -> DownloadChange {
+        self.changed
+            .get_or_insert_with(|| {
+                let (tx, rx) = oneshot::channel();
+                (tx, rx.shared())
+            })
+            .1
+            .clone()
+    }
+}
+
+impl Drop for DownloadAttempt<'_> {
+    fn drop(&mut self) {
+        let mut progress = lock(&self.slot.progress);
+        progress
+            .live
+            .retain(|d| !Arc::ptr_eq(&d.started, &self.started));
+        progress.changed.take();
+    }
 }
 
 struct Pending {
@@ -814,13 +939,7 @@ impl Node {
         deadline: &OldBlockDeadline,
         answers: &mut Vec<(usize, BlockHash)>,
     ) -> Result<BlockHash, RpcError> {
-        let mut order = self.rotated();
-        let now = Instant::now();
-        order.sort_by_cached_key(|&i| {
-            lock(&self.sources[i].state)
-                .old_block_retry_at
-                .is_some_and(|at| now < at)
-        });
+        let order = self.old_block_sources();
         if order.len() < MIN_AGREEING {
             return Err(RpcError::new(
                 RPC_MISC_ERROR,
@@ -1357,6 +1476,17 @@ impl Node {
             .chain(&list[..start])
             .copied()
             .collect()
+    }
+
+    fn old_block_sources(&self) -> Vec<usize> {
+        let mut order = self.rotated();
+        let now = Instant::now();
+        order.sort_by_cached_key(|&i| {
+            lock(&self.sources[i].state)
+                .old_block_retry_at
+                .is_some_and(|at| now < at)
+        });
+        order
     }
 
     fn healthy(&self, i: usize, now: u64) -> bool {
@@ -2681,45 +2811,10 @@ impl Node {
     /// and the solution is inside the coinbase the header commits to.
     async fn fetch_block_from(&self, i: usize, hash: BlockHash) -> Fetched {
         let entry = InFlightEntry::join(&self.in_flight, hash);
-        // Wait our turn, but not for long. Giving up drops our place in the
-        // queue (passing any wake-up on), so a stalled download holds up
-        // nobody for more than IN_FLIGHT_WAIT.
-        use futures::future::{Either, select};
         let slot = entry.slot();
-        let _turn = if let Some(guard) = slot.first.try_lock() {
-            guard
-        } else if !crate::time::has_timer() {
-            // No clock to bound the wait by (the demo, driven by hand,
-            // where nothing stalls): wait.
-            slot.first.lock().await
-        } else {
-            let first = {
-                let turn = std::pin::pin!(slot.first.lock());
-                let timer = std::pin::pin!(crate::time::sleep(IN_FLIGHT_WAIT));
-                match select(turn, timer).await {
-                    Either::Left((guard, _)) => Some(guard),
-                    Either::Right(_) => None,
-                }
-                // Our place in the first slot's queue is dropped here,
-                // passing any wake-up on.
-            };
-            match first {
-                Some(guard) => guard,
-                // Someone else's download is taking too long: a caller
-                // gets its own copy if an extra slot is free (checked and
-                // blamed the same way); the rest wait for whichever
-                // download ends first.
-                None => match slot.extras.iter().find_map(|m| m.try_lock()) {
-                    Some(guard) => guard,
-                    None => {
-                        let all = std::iter::once(&slot.first).chain(&slot.extras);
-                        futures::future::select_all(all.map(|m| m.lock())).await.0
-                    }
-                },
-            }
-        };
-        self.fetch_block_once(i, hash).await
-        // `_turn`, then `entry`, are dropped here, in that order.
+        let _turn = slot.turn(false).await;
+        let attempt = lock(&slot.progress).register(slot, i);
+        self.fetch_block_once(i, hash, None, &attempt.started).await
     }
 
     /// One of source `i`'s [`DOWNLOADS_PER_SOURCE`] download turns, waiting
@@ -2742,7 +2837,13 @@ impl Node {
         lock(&self.in_flight).len()
     }
 
-    async fn fetch_block_once(&self, i: usize, hash: BlockHash) -> Fetched {
+    async fn fetch_block_once(
+        &self,
+        i: usize,
+        hash: BlockHash,
+        deadline: Option<&OldBlockDeadline>,
+        started: &AtomicBool,
+    ) -> Fetched {
         // Whoever held the slot before us may have settled it.
         if let Some(raw) = lock(&self.blocks).get(&hash) {
             return Fetched::Verified(raw);
@@ -2755,10 +2856,13 @@ impl Node {
         if let Some(raw) = lock(&self.blocks).get(&hash) {
             return Fetched::Verified(raw);
         }
-        let Ok(raw) = self
-            .call(i, move |s| async move { s.raw_block(hash).await })
-            .await
-        else {
+        let download =
+            |s: Arc<dyn Source>| async move { s.raw_block_with_progress(hash, started).await };
+        let reply = match deadline {
+            Some(deadline) => deadline.call(self, i, download).await,
+            None => self.call(i, download).await,
+        };
+        let Ok(raw) = reply else {
             return Fetched::Missing;
         };
         match verify_block_for(self.settings.network, &raw, hash) {
@@ -3026,44 +3130,122 @@ impl Node {
     /// and, on signet, its signature is checked: for old blocks that's the
     /// only signature check they get (see [`Node::deep_hash_at`]).
     pub async fn get_block(&self, hash: BlockHash) -> Result<Arc<Vec<u8>>, RpcError> {
-        if !self.read_chain().contains(&hash) && self.deep_header(&hash).is_none() {
-            let height = self
-                .proven_old_height(&hash)
-                .ok_or_else(|| RpcError::new(RPC_NOT_FOUND, "Block not found"))?;
-            let raw = self.verified_block(hash).await?;
+        if self.read_chain().contains(&hash) {
+            return self.verified_block(hash, None).await;
+        }
+        let deadline = OldBlockDeadline::new();
+        let missing_header_at = if self.deep_header(&hash).is_none() {
+            Some(
+                self.proven_old_height(&hash)
+                    .ok_or_else(|| RpcError::new(RPC_NOT_FOUND, "Block not found"))?,
+            )
+        } else {
+            None
+        };
+        let raw = deadline
+            .run(self.verified_block(hash, Some(&deadline)))
+            .await
+            .unwrap_or_else(|| lock(&self.blocks).get(&hash).ok_or_else(old_block_timeout))?;
+        if let Some(height) = missing_header_at {
             let (header, _) = bitcoin::consensus::encode::deserialize_partial(&raw)
                 .expect("a verified block starts with a header");
             lock(&self.deep).insert(height, hash, header);
-            return Ok(raw);
         }
-        self.verified_block(hash).await
+        Ok(raw)
     }
 
-    async fn verified_block(&self, hash: BlockHash) -> Result<Arc<Vec<u8>>, RpcError> {
+    async fn verified_block(
+        &self,
+        hash: BlockHash,
+        deadline: Option<&OldBlockDeadline>,
+    ) -> Result<Arc<Vec<u8>>, RpcError> {
         if let Some(raw) = lock(&self.blocks).get(&hash) {
             return Ok(raw);
         }
-        for i in self.rotated() {
-            match self.fetch_block_from(i, hash).await {
-                Fetched::Verified(raw) => return Ok(raw),
-                Fetched::Unjudged(why) => {
-                    self.set_alarm(
-                        "signet-unjudged-getblock",
-                        AlarmLevel::Warning,
-                        format!("refused to serve {why} (shown until the next new block); no source is blamed, since Bitcoin Core may accept it"),
-                    );
-                    return Err(RpcError::new(
-                        RPC_MISC_ERROR,
-                        format!("Block refused (no source blamed): {why}"),
-                    ));
+        let fetched = if let Some(deadline) = deadline {
+            self.fetch_old_block(hash, deadline).await
+        } else {
+            let mut fetched = Fetched::Missing;
+            for i in self.rotated() {
+                fetched = self.fetch_block_from(i, hash).await;
+                if !matches!(fetched, Fetched::Missing | Fetched::Lied) {
+                    break;
                 }
-                Fetched::Missing | Fetched::Lied => continue,
+            }
+            fetched
+        };
+        match fetched {
+            Fetched::Verified(raw) => Ok(raw),
+            Fetched::Unjudged(why) => {
+                self.set_alarm(
+                    "signet-unjudged-getblock",
+                    AlarmLevel::Warning,
+                    format!("refused to serve {why} (shown until the next new block); no source is blamed, since Bitcoin Core may accept it"),
+                );
+                Err(RpcError::new(
+                    RPC_MISC_ERROR,
+                    format!("Block refused (no source blamed): {why}"),
+                ))
+            }
+            Fetched::Missing | Fetched::Lied => Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Block not available: no source could supply a verified copy right now",
+            )),
+        }
+    }
+
+    /// Keep earlier downloads in the race when a silent source gets a fallback.
+    /// All attempts borrow the RPC deadline and are dropped together on return.
+    async fn fetch_old_block(&self, hash: BlockHash, deadline: &OldBlockDeadline) -> Fetched {
+        use futures::future::{Either, select};
+        let entry = InFlightEntry::join(&self.in_flight, hash);
+        let slot = entry.slot();
+        let mut remaining = self.old_block_sources();
+        let mut active = FuturesUnordered::new();
+        let body_fallback_at = Instant::now() + OLD_BLOCK_BODY_WAIT;
+        loop {
+            let (changed, delay) = {
+                // Check progress, reserve the source and subscribe under one
+                // lock, so callers can't both decide to start the same backup.
+                let mut progress = lock(&slot.progress);
+                if let Some(raw) = lock(&self.blocks).get(&hash) {
+                    return Fetched::Verified(raw);
+                }
+                if remaining.is_empty() && progress.live.is_empty() {
+                    return Fetched::Missing;
+                }
+                let next = remaining
+                    .iter()
+                    .position(|&i| !progress.live.iter().any(|d| d.source == i));
+                let delay = next.and_then(|_| progress.next_attempt_in(body_fallback_at));
+                if let (Some(index), Some(Duration::ZERO)) = (next, delay) {
+                    let i = remaining.remove(index);
+                    let overlapping = !progress.live.is_empty();
+                    let attempt = progress.register(slot, i);
+                    active.push(async move {
+                        let _turn = slot.turn(overlapping).await;
+                        self.fetch_block_once(i, hash, Some(deadline), &attempt.started)
+                            .await
+                    });
+                    continue;
+                }
+                (progress.changed(), delay)
+            };
+            let wake = std::pin::pin!(async {
+                if let Some(delay) = delay {
+                    select(changed, std::pin::pin!(crate::time::sleep(delay))).await;
+                } else {
+                    let _ = changed.await;
+                }
+            });
+            if active.is_empty() {
+                wake.await;
+            } else if let Either::Left((Some(settled), _)) = select(active.next(), wake).await
+                && !matches!(settled, Fetched::Missing | Fetched::Lied)
+            {
+                return settled;
             }
         }
-        Err(RpcError::new(
-            RPC_MISC_ERROR,
-            "Block not available: no source could supply a verified copy right now",
-        ))
     }
 
     /// Ask source `i` where `txid` confirmed, and check its merkle proof against our headers.

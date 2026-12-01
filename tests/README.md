@@ -1,6 +1,6 @@
 # Tests
 
-All tests are deterministic. They use generated regtest chains and scripted fake explorers (`src/demo/fakes.rs`, shared with the demo through `tests/common/mod.rs`), with no network, a hand-set clock, and tokio's paused time where waits matter. Run them with `cargo test --locked`.
+All tests are deterministic. They use generated regtest chains and scripted fake explorers (`src/demo/fakes.rs`, shared with the demo through `tests/common/mod.rs`), with no external network, a hand-set clock, and tokio's paused time where waits matter. Run them with `cargo test --locked`.
 
 Two examples are not tests:
 - `examples/liar.rs` (`cargo run --example liar`) prints the five demo scenes from `src/demo/`. The browser version in `docs/` animates the same scenes from a WebAssembly build (`docs/build.sh`). Both refuse to say "caught" unless the code really caught it, and `demo.rs` below checks all five.
@@ -22,7 +22,7 @@ Two examples are not tests:
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
 
-## chain_rules.rs: the header chain (85)
+## chain_rules.rs: the header chain (93)
 | Test | Checks |
 |---|---|
 | valid_chain_extends_from_checkpoint | A valid run of headers extends the chain; heights, confirmations, next block |
@@ -99,6 +99,14 @@ Two examples are not tests:
 | a_proven_header_rpc_has_its_own_deadline | A header RPC for the proven parent stops at 45 s. An unproven, uncached hash makes no explorer request. |
 | a_proven_header_that_no_source_serves_is_retryable | The proven parent returns the retryable header error both when every source refuses and when all are already cooling. |
 | getblockhash_then_getblock_serves_the_proven_parent | After the hash RPC times out fetching the parent header, the raw block RPC rejects a tampered body and serves the verified copy. A verbose call finds its height and header without another download. |
+| old_getblock_tries_a_second_source_while_the_first_is_silent | After a hash lookup, the first explorer takes 60 seconds to send the block. The second supplies the verified bytes at 15 seconds. |
+| old_getblock_gives_a_sending_source_time_to_finish | The first byte arrives at 10 seconds and the verified block at 30 seconds. Only one explorer receives a request. |
+| old_getblock_skips_a_third_source_when_either_download_is_sending | A sends from 20 to 35 seconds. B stays silent or returns a bad copy at 22 seconds. C gets zero requests in both cases. |
+| old_getblock_tries_a_second_source_when_the_body_stalls | The first byte arrives at 1 second but the rest takes 600 seconds. A second source supplies a verified block at 30 seconds. |
+| old_getblock_waiters_share_progress_and_return_together | The second caller fetches the backup while the first is waiting on a silent source. Both return the verified bytes at 32 seconds and the third explorer gets zero requests. |
+| old_getblock_times_out_without_caching_or_blaming_a_source | Three stalled downloads give a retryable error at 45 seconds. The slots are released, every source stays usable, and the retry fetches a fresh copy from the source that waited only 15 seconds. |
+| old_getblock_rejects_a_bad_fast_copy_while_the_honest_copy_arrives | The fast explorer serves a tampered block and is marked bad. The honest download finishes at 35 seconds and supplies the bytes for this call and the next. |
+| old_getblock_includes_waiting_for_a_download_slot_in_its_deadline | Two checkpoint downloads hold the source's slots. The old-block RPC times out at 45 seconds without sending a request. |
 | an_explorer_on_another_branch_isnt_banned_for_naming_its_own_block | Paused time: an explorer whose chain forks below our checkpoint names its own block at 15 while the walk proves ours: warned (`old-block-other-branch`), not marked bad (95a01d5 banned it) |
 | the_last_proof_check_sees_every_vote_and_answers_when_voters_cant | Paused time: a minority vote for another block at 15 is blamed when the walk proves 15 during the header fetch, and the proven block is answered although its voters can't serve the header (95a01d5: unblamed, then an error) |
 | an_explorer_that_errors_on_walk_headers_backs_off_like_one_that_misses | Paused time: one explorer answers 403 after 50 s, the other serves headers in 85 s: the failing one backs off and the walk finishes (65d91d8 stalled) |
@@ -332,10 +340,11 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_planted_symlink_at_the_tmp_name_is_never_written_through | A symlink planted at `.cookie.tmp` is replaced and the file it points at stays untouched |
 | the_state_file_is_private_and_replaced_in_one_step | `state.bin` is written at 0600 through `state.bin.tmp` (a leftover is replaced) and swapped in whole |
 
-## src/esplora.rs: unit tests (2)
+## src/esplora.rs: unit tests (3)
 | Test | Checks |
 |---|---|
 | retry_after_on_a_503_is_a_rate_limit | A 503 with `Retry-After` is a slow-down like a 429; a bare 503 stays a server error |
+| only_successful_body_bytes_mark_a_block_started_and_cancelled_bytes_count | A loopback 404 leaves the progress flag clear. The first body chunk of a 200 sets it, and cancelling the download retains its byte count. |
 | a_chunked_answer_is_cut_off_at_the_limit_while_streaming | A loopback HTTP server streams 64 MiB chunked with no length: refused as too large, and reading stops within one 64 KiB chunk past 8 MiB (counted on our side) |
 
 ## src/node.rs: unit tests (1, plus 1 in the browser build)
@@ -344,4 +353,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 281 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 290 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

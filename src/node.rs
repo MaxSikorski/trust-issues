@@ -4561,10 +4561,9 @@ impl Node {
         posts: &BroadcastPosts,
         ready: bool,
     ) -> Option<bool> {
-        match self.tx_status(i, txid).await {
-            Ok(st) => {
+        let presence = match self.tx_status(i, txid).await {
+            Ok(st) if st.confirmed => {
                 if ready
-                    && st.confirmed
                     && let Some(block) = st.block_hash
                     && self.read_chain().is_best(&block)
                     && let Ok(raw) = Vec::<u8>::from_hex(hex)
@@ -4573,7 +4572,19 @@ impl Node {
                 {
                     self.record_confirmation(txid, generation, block, tx);
                 }
-                Some(true)
+                return Some(true);
+            }
+            // Esplora can report an unknown transaction as unconfirmed.
+            Ok(_) => self.call(i, |s| source_raw_tx(s, txid)).await,
+            Err(e) => Err(e),
+        };
+        match presence {
+            Ok(raw) => {
+                let seen = verify_tx(&raw, txid).is_ok();
+                if !seen {
+                    warn!(%txid, source = %self.name(i), "broadcast follow-up received unverifiable transaction bytes");
+                }
+                Some(seen)
             }
             Err(SourceError::NotFound) => {
                 if !lock(&self.pending)

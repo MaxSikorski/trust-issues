@@ -2,7 +2,7 @@
 
 All tests are deterministic. They use generated regtest chains and scripted fake explorers (`src/demo/fakes.rs`, shared with the demo through `tests/common/mod.rs`), with no external network, a hand-set clock, and tokio's paused time where waits matter. Run them with `cargo test --locked`.
 
-Broadcast resend fixtures explicitly script HTTP 404 for unknown transactions. Other fake explorers return an unconfirmed status for unknown txids, matching Blockstream electrs.
+Broadcast resend fixtures cover both HTTP 404 and an unconfirmed status for an unknown transaction. Fake explorers default to the latter, matching Blockstream electrs.
 
 Two examples are not tests:
 - `examples/liar.rs` (`cargo run --example liar`) prints the five demo scenes from `src/demo/`. The browser version in `docs/` animates the same scenes from a WebAssembly build (`docs/build.sh`). Both refuse to say "caught" unless the code really caught it, and `demo.rs` below checks all five.
@@ -263,7 +263,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (91)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (94)
 | Test | Checks |
 |---|---|
 | hybrid_watches_at_55_seconds_and_logs_the_late_refusal | Alice accepts at 1 s. The watch is absent at 54.999 s and present when the RPC succeeds at 55 s. Bob’s refusal at 90 s is logged without transaction hex, and a newer witness keeps its bytes and send time. |
@@ -296,9 +296,12 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | broadcast_goes_to_every_source_and_succeeds_if_any_accepts | Every source is sent it; one acceptance is success |
 | when_every_source_rejects_the_error_is_bitcoinds_own | The caller receives the locally chosen Core-compatible missing-inputs code and reason. Bad hex returns -22. |
 | a_source_that_forgets_a_broadcast_gets_it_again | Re-sent after the 60 s check |
+| an_unconfirmed_status_for_a_missing_broadcast_triggers_a_resend_and_alarm | The missing explorer reports unconfirmed and returns 404 for the bytes. It gets the transaction again after 60 seconds and continued refusal leaves the broadcast unseen by that explorer. |
+| an_unconfirmed_broadcast_is_seen_after_one_raw_read_per_check | Each explorer verifies its sighting with one raw read per check. Neither gets a resend and the alarm clears. |
+| a_different_transaction_does_not_count_as_a_broadcast_sighting | Bytes for another txid leave the alarm active without a resend. |
 | a_404_after_35_seconds_still_triggers_a_resend | Both explorers evict the transaction. Each takes 35 seconds to return a 404 and another 35 seconds to accept the re-send. Both acceptances count toward clearing the alarm. |
 | too_few_sources_seeing_a_broadcast_raises_a_critical_alarm | Fewer than two after 5 min means an alarm |
-| a_proven_broadcast_is_watched_until_six_confirmations | A single status read and a verified proof hide the transaction from our mempool. Its bytes stay in state through five confirmations and are retired at six. |
+| a_proven_broadcast_is_watched_until_six_confirmations | A single status read and a verified proof hide the transaction from our mempool without a raw transaction read. Its bytes stay in state through five confirmations and are retired at six. |
 | a_broadcast_aged_59_seconds_is_checked_during_the_poll | A transaction one second short of its first check gets resent while headers are still arriving. |
 | an_rpc_broadcast_during_the_poll_gets_its_first_check | A transaction submitted through RPC during catch-up gets resent in the same round. |
 | a_proof_on_the_replaced_branch_resumes_follow_up | While the heavier fork loads, a proven transaction is hidden from the mempool and RPC reports its confirming block. Both explorers still report the disconnected block. Each gets one explicit resend, including the explorer that rate-limits the first attempt. |
@@ -569,4 +572,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-**Total: 482 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 486 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -10,8 +10,8 @@ use bitcoin::hex::DisplayHex;
 use common::*;
 use serde_json::{Value, json};
 use trust_issues::node::{
-    BROADCAST_ALARM_SECS, BROADCAST_FIRST_CHECK_SECS, BROADCAST_GIVE_UP_SECS, MAX_WALK,
-    ManualClock, Node, TIP_WARN_SECS, header_hex,
+    BROADCAST_ALARM_SECS, BROADCAST_FIRST_CHECK_SECS, BROADCAST_GIVE_UP_SECS,
+    BROADCAST_RECHECK_SECS, MAX_WALK, ManualClock, Node, TIP_WARN_SECS, header_hex,
 };
 use trust_issues::rpc::{Auth, process_body, router, to_core_json};
 use trust_issues::source::{Source, SourceError};
@@ -606,6 +606,62 @@ async fn a_source_that_forgets_a_broadcast_gets_it_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unconfirmed_status_for_a_missing_broadcast_triggers_a_resend_and_alarm() {
+    let pair = RelayPair::new().await;
+    pair.b.with(|s| {
+        s.unknown_status_404 = false;
+        s.reject_body = Some("refused".into());
+    });
+    pair.send().await;
+    assert_eq!(pair.posts(), [1, 1]);
+
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts(), [1, 2], "re-send to the missing source only");
+    assert!(pair.b.with(|s| s.received[1] == tx_hex(&pair.tx)));
+    assert!(!has_alarm(&pair.node, "broadcast-not-seen"));
+
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts(), [1, 3]);
+    assert!(has_alarm(&pair.node, "broadcast-not-seen"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_broadcast_is_seen_after_one_raw_read_per_check() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    pair.clock.advance(BROADCAST_ALARM_SECS);
+    for check in 1..=2 {
+        pair.node.recheck_broadcasts().await;
+        for source in [&pair.a, &pair.b] {
+            assert_eq!(
+                source.with(|s| (s.status_calls, s.raw_tx_calls)),
+                (check, check)
+            );
+        }
+        assert_eq!(pair.posts(), [1, 1]);
+        assert!(!has_alarm(&pair.node, "broadcast-not-seen"));
+        pair.clock.advance(BROADCAST_RECHECK_SECS);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_different_transaction_does_not_count_as_a_broadcast_sighting() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let mut other = pair.tx.clone();
+    other.output[0].value = bitcoin::Amount::from_sat(3999);
+    pair.b.with(|s| s.raw_tx_override = Some(other));
+
+    pair.clock.advance(BROADCAST_ALARM_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.b.with(|s| s.raw_tx_calls), 1);
+    assert_eq!(pair.posts(), [1, 1]);
+    assert!(has_alarm(&pair.node, "broadcast-not-seen"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_404_after_35_seconds_still_triggers_a_resend() {
     let blocks = build_chain(3, 1);
     let a = FakeSource::honest("a", &blocks);
@@ -668,6 +724,9 @@ async fn a_proven_broadcast_is_watched_until_six_confirmations() {
     node.tick().await;
     assert!(node.our_mempool().is_empty());
     assert_eq!(a.with(|s| s.status_calls), 1, "reuse the confirmed status");
+    for source in [&a, &b] {
+        assert_eq!(source.with(|s| s.raw_tx_calls), 0);
+    }
     for height in 5..=9 {
         let saved = trust_issues::state::decode(&node.save_state().unwrap()).unwrap();
         assert_eq!(saved.pending.len(), 1, "keep bytes below six confirmations");

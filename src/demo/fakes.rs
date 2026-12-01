@@ -156,7 +156,7 @@ pub struct FakeState {
     pub request_delay: Option<Duration>,
     pub status_calls: usize,
     pub missing_status: Option<Txid>,
-    /// Model an index that explicitly returns HTTP 404 for a missing transaction.
+    /// Return HTTP 404 for unknown txids. By default, return unconfirmed like Blockstream electrs.
     pub unknown_status_404: bool,
     pub raw_tx_calls: usize,
     pub last_raw_tx: Option<Txid>,

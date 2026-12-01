@@ -464,9 +464,13 @@ struct Pending {
     // A disconnect or expiry calls for a POST even if the index says confirmed.
     resend: Option<ResendRound>,
     last_seen: usize,
+    // Presence misses per source since it last served the transaction. The
+    // value counts accepted re-sends, so repeated refusals alone don't warn.
+    missed: BTreeMap<usize, u32>,
     hex: Arc<str>,
     posts: Arc<BroadcastPosts>,
     first_sent: u64,
+    unseen_since: u64,
     last_check: u64,
     checks: u32,
 }
@@ -476,6 +480,15 @@ struct ResendRound {
     final_send: bool,
     answered: BTreeSet<usize>,
     last_attempt: Option<u64>,
+}
+
+enum BroadcastSighting {
+    Held,
+    Unverified,
+    Missing {
+        accepted: bool,
+        already_confirmed: bool,
+    },
 }
 
 struct BroadcastSends {
@@ -2003,6 +2016,7 @@ impl Node {
                     txid: *txid,
                     raw: Vec::<u8>::from_hex(&p.hex).ok()?,
                     first_sent: p.first_sent,
+                    unseen_since: p.unseen_since,
                     last_check: p.last_check,
                     checks: p.checks,
                 })
@@ -2035,6 +2049,7 @@ impl Node {
             txid.hash(&mut b);
             p.hex.hash(&mut b);
             p.first_sent.hash(&mut b);
+            p.unseen_since.hash(&mut b);
             p.checks.hash(&mut b);
             p.last_check.hash(&mut b);
         }
@@ -2237,10 +2252,12 @@ impl Node {
                 needs_restore_check: true,
                 resend: None,
                 last_seen: 0,
+                missed: Default::default(),
                 confirmation: None,
                 hex: b.raw.to_lower_hex_string().into(),
                 posts: Default::default(),
                 first_sent: b.first_sent,
+                unseen_since: b.unseen_since,
                 last_check: b.last_check,
                 checks: b.checks,
             });
@@ -4150,6 +4167,10 @@ impl Node {
         let now = self.now();
         let mut next_check = now.saturating_add(BROADCAST_FIRST_CHECK_SECS);
         let mut resend = None;
+        let mut unseen_since = now;
+        let mut last_seen = 0;
+        let mut missed = BTreeMap::new();
+        let mut renewed = false;
         if submission
             < posts
                 .last_submission
@@ -4168,15 +4189,20 @@ impl Node {
                 }
                 return Ok(txid);
             }
-            // A renewal cannot discharge the mandatory disconnect POSTs.
-            if p.hex == hex && p.resend.as_ref().is_some_and(|r| !r.final_send) {
-                p.first_sent = now;
-                self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
-                return Ok(txid);
-            }
-            // Keep the first check due even if a sweeper keeps renewing.
-            if p.checks == 0 && p.hex == hex && p.claim.try_lock().is_some() {
-                next_check = next_check.min(p.next_check);
+            renewed = p.hex == hex;
+            if renewed {
+                // A renewal cannot discharge the mandatory disconnect POSTs.
+                if p.resend.as_ref().is_some_and(|r| !r.final_send) {
+                    p.first_sent = now;
+                    return Ok(txid);
+                }
+                // Keep the first check due even if a sweeper keeps renewing.
+                if p.checks == 0 && p.claim.try_lock().is_some() {
+                    next_check = next_check.min(p.next_check);
+                }
+                unseen_since = p.unseen_since;
+                last_seen = p.last_seen;
+                missed = std::mem::take(&mut p.missed);
             }
             resend = p.resend.take().filter(|r| !r.final_send);
             // A replacement witness needs its own mandatory POSTs.
@@ -4201,16 +4227,21 @@ impl Node {
                 next_check,
                 needs_restore_check: false,
                 resend,
-                last_seen: 0,
+                last_seen,
+                missed,
                 confirmation: None,
                 hex,
                 posts,
                 first_sent: now,
+                unseen_since,
                 last_check: now,
                 checks: 0,
             },
         );
-        self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+        if !renewed {
+            self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+            self.clear_alarm(&format!("broadcast-forgotten:{txid}"));
+        }
         self.clear_alarm(&format!("broadcast-gave-up:{txid}"));
         Ok(txid)
     }
@@ -4306,6 +4337,11 @@ impl Node {
             .await;
         match result {
             Err(SourceError::BroadcastRejected {
+                status: 500..=599,
+                code,
+                reason,
+            }) => PostAnswer::Unavailable(rejection_rpc_error(code, reason)),
+            Err(SourceError::BroadcastRejected {
                 status,
                 code,
                 reason,
@@ -4351,13 +4387,13 @@ impl Node {
             if p.confirmation.is_some() {
                 continue;
             }
-            let age = now.saturating_sub(p.first_sent);
-            if p.last_seen < MIN_AGREEING && age >= BROADCAST_ALARM_SECS {
-                self.broadcast_alarm(txid, p.last_seen, age);
+            let unseen_age = now.saturating_sub(p.unseen_since);
+            if p.last_seen < MIN_AGREEING && unseen_age >= BROADCAST_ALARM_SECS {
+                self.broadcast_alarm(txid, p.last_seen, unseen_age);
             }
             if ready
                 && !p.needs_restore_check
-                && age >= BROADCAST_GIVE_UP_SECS
+                && now.saturating_sub(p.first_sent) >= BROADCAST_GIVE_UP_SECS
                 && p.resend.as_ref().is_none_or(|r| !r.final_send)
             {
                 p.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
@@ -4438,7 +4474,8 @@ impl Node {
         let ready = self.is_ready();
         let checks = join_all(
             status_sources
-                .into_iter()
+                .iter()
+                .copied()
                 .map(|i| self.check_broadcast_source(i, txid, generation, &hex, &posts, ready)),
         );
         let resends = self.send_broadcast(txid, &hex, &posts, &resend);
@@ -4450,6 +4487,29 @@ impl Node {
         else {
             return;
         };
+        let checked = sightings.iter().any(Option::is_some);
+        let mut seen = sends.accepted;
+        for (i, sighting) in status_sources.into_iter().zip(sightings) {
+            match sighting {
+                Some(BroadcastSighting::Held) => {
+                    p.missed.remove(&i);
+                    seen += 1;
+                }
+                Some(BroadcastSighting::Missing {
+                    accepted,
+                    already_confirmed,
+                }) => {
+                    let repeated = p.missed.contains_key(&i);
+                    let count = p.missed.entry(i).or_default();
+                    *count = count.saturating_add(u32::from(accepted));
+                    seen += usize::from(already_confirmed || (accepted && !repeated));
+                }
+                Some(BroadcastSighting::Unverified) | None => {}
+            }
+        }
+        if checked {
+            self.broadcast_forgotten_alarm(txid, &p.missed);
+        }
         if let Some(round) = &mut p.resend {
             round.last_attempt = Some(started);
             round.answered.extend(sends.answered);
@@ -4464,6 +4524,7 @@ impl Node {
                 lock(&self.starting_posts).insert(txid, Arc::downgrade(&p.posts));
                 pending.remove(&txid);
                 self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+                self.clear_alarm(&format!("broadcast-forgotten:{txid}"));
                 if sends.accepted == 0 {
                     self.set_alarm(&format!("broadcast-gave-up:{txid}"), AlarmLevel::Warning,
                         format!("gave up broadcasting transaction {txid} after 14 days; no source accepted the final send"));
@@ -4476,20 +4537,15 @@ impl Node {
                 return;
             }
         }
-        if sightings.iter().all(Option::is_none) {
+        if !checked {
             return;
         }
-        let seen = sends.accepted
-            + sightings
-                .iter()
-                .filter(|known| **known == Some(true))
-                .count();
         p.checks = p.checks.saturating_add(1);
         p.last_check = started;
         p.next_check = started.saturating_add(BROADCAST_RECHECK_SECS);
         p.needs_restore_check = !ready;
         p.last_seen = seen;
-        self.broadcast_alarm(txid, seen, self.now().saturating_sub(p.first_sent));
+        self.broadcast_alarm(txid, seen, self.now().saturating_sub(p.unseen_since));
     }
 
     /// A txid proof alone cannot identify the mined witness. Take the bytes
@@ -4532,8 +4588,10 @@ impl Node {
         } else {
             p.confirmation = Some(block);
             p.needs_restore_check = false;
+            p.missed.clear();
         }
         self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+        self.clear_alarm(&format!("broadcast-forgotten:{txid}"));
     }
 
     fn broadcast_alarm(&self, txid: Txid, seen: usize, age: u64) {
@@ -4552,6 +4610,25 @@ impl Node {
         }
     }
 
+    fn broadcast_forgotten_alarm(&self, txid: Txid, missed: &BTreeMap<usize, u32>) {
+        let code = format!("broadcast-forgotten:{txid}");
+        let messages: Vec<_> = missed
+            .iter()
+            .filter(|(_, count)| **count >= 2)
+            .map(|(&i, count)| {
+                format!(
+                    "{} keeps dropping transaction {txid}; re-sent {count} times",
+                    self.name(i)
+                )
+            })
+            .collect();
+        if messages.is_empty() {
+            self.clear_alarm(&code);
+        } else {
+            self.set_alarm(&code, AlarmLevel::Warning, messages.join("\n"));
+        }
+    }
+
     async fn check_broadcast_source(
         &self,
         i: usize,
@@ -4560,7 +4637,7 @@ impl Node {
         hex: &Arc<str>,
         posts: &BroadcastPosts,
         ready: bool,
-    ) -> Option<bool> {
+    ) -> Option<BroadcastSighting> {
         let presence = match self.tx_status(i, txid).await {
             Ok(st) if st.confirmed => {
                 if ready
@@ -4571,7 +4648,7 @@ impl Node {
                     && let Some(tx) = self.transaction_in_block(i, txid, block).await
                 {
                     self.record_confirmation(txid, generation, block, tx);
-                    return Some(true);
+                    return Some(BroadcastSighting::Held);
                 }
                 // A "confirmed" we couldn't prove (not ready yet, a block off
                 // our best chain, no valid proof) is only a claim: two lying
@@ -4585,15 +4662,16 @@ impl Node {
             Err(
                 SourceError::Cooling | SourceError::RateLimited { .. } | SourceError::Transport(_),
             ) => return None,
-            Err(_) => return Some(false),
+            Err(_) => return Some(BroadcastSighting::Unverified),
         };
         match presence {
             Ok(raw) => {
-                let seen = verify_tx(&raw, txid).is_ok();
-                if !seen {
+                if verify_tx(&raw, txid).is_ok() {
+                    Some(BroadcastSighting::Held)
+                } else {
                     warn!(%txid, source = %self.name(i), "broadcast follow-up received unverifiable transaction bytes");
+                    Some(BroadcastSighting::Unverified)
                 }
-                Some(seen)
             }
             Err(SourceError::NotFound) => {
                 if !lock(&self.pending)
@@ -4608,7 +4686,10 @@ impl Node {
                 }
                 // "Already in the block chain" means its node has it mined
                 // even if its index hasn't caught up.
-                Some(sends.accepted > 0 || sends.already_confirmed > 0)
+                Some(BroadcastSighting::Missing {
+                    accepted: sends.accepted > 0,
+                    already_confirmed: sends.already_confirmed > 0,
+                })
             }
             // The status read answered; a failed second read (a 5xx, a cut
             // connection, a garbled body) says nothing either way.

@@ -26,6 +26,529 @@ async fn rpc(node: &Node, method: &str, params: Value) -> (u16, Value) {
     (status.as_u16(), v)
 }
 
+struct RelayPair {
+    node: Arc<Node>,
+    clock: Arc<ManualClock>,
+    a: Arc<FakeSource>,
+    b: Arc<FakeSource>,
+    tx: bitcoin::Transaction,
+}
+
+impl RelayPair {
+    async fn new() -> Self {
+        let blocks = build_chain(3, 1);
+        let a = FakeSource::honest("alice", &blocks);
+        let b = FakeSource::honest("bob", &blocks);
+        let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+        let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+        Self {
+            node,
+            clock,
+            a,
+            b,
+            tx,
+        }
+    }
+
+    async fn send(&self) {
+        let (_, v) = rpc(&self.node, "sendrawtransaction", json!([tx_hex(&self.tx)])).await;
+        assert_eq!(v["result"], self.tx.compute_txid().to_string());
+    }
+
+    fn posts(&self) -> [usize; 2] {
+        [&self.a, &self.b].map(|s| s.with(|st| st.received.len()))
+    }
+}
+
+#[tokio::test]
+async fn explicit_retries_post_to_every_usable_explorer_and_renew_the_watch() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS - 1);
+    pair.send().await;
+    assert_eq!(pair.posts(), [2, 2]);
+    let saved = trust_issues::state::decode(&pair.node.save_state().unwrap()).unwrap();
+    assert_eq!(saved.pending[0].first_sent, pair.node.now());
+    pair.clock.advance(1);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(
+        pair.a.with(|s| s.status_calls),
+        1,
+        "the original check stayed due"
+    );
+}
+
+#[tokio::test]
+async fn a_corrected_witness_goes_to_both_explorers() {
+    let mut pair = RelayPair::new().await;
+    pair.tx.input[0].witness.push([1]);
+    let first = tx_hex(&pair.tx);
+    let txid = pair.tx.compute_txid();
+    pair.send().await;
+    pair.tx.input[0].witness.push([2]);
+    assert_eq!(pair.tx.compute_txid(), txid);
+    pair.send().await;
+    let corrected = tx_hex(&pair.tx);
+    for s in [&pair.a, &pair.b] {
+        assert!(s.with(|s| s.received == [first.as_str(), corrected.as_str()]));
+    }
+    assert_eq!(pair.node.get_tx(txid).await.unwrap().0, pair.tx);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_sighting_never_suppresses_an_explicit_post() {
+    let pair = RelayPair::new().await;
+    pair.b.with(|s| {
+        s.reject_body = Some("refused".into());
+        s.mempool.insert(pair.tx.compute_txid(), pair.tx.clone());
+    });
+    pair.send().await;
+    pair.clock.advance(60);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.b.with(|s| s.status_calls), 1);
+    pair.send().await;
+    pair.send().await;
+    assert_eq!(pair.posts(), [3, 3]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_identical_sends_share_each_sources_answer() {
+    let pair = RelayPair::new().await;
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(5)));
+    let mut first = std::pin::pin!(pair.send());
+    assert!(futures::poll!(&mut first).is_pending());
+    assert_eq!(pair.posts(), [1, 0]);
+    futures::join!(first, pair.send());
+    assert_eq!(pair.posts(), [2, 1]);
+
+    // A finished refusal is immediately retryable, including while B is slow.
+    pair.clock.advance(60);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pair.a.with(|s| s.reject_body = Some("refused".into()));
+    pair.b.with(|s| s.reject_body = Some("refused".into()));
+    let hex = tx_hex(&pair.tx);
+    let (a, b) = futures::join!(pair.node.broadcast(&hex), pair.node.broadcast(&hex));
+    assert_eq!(a.unwrap_err().code, -26);
+    assert_eq!(b.unwrap_err().code, -26);
+    assert_eq!(pair.posts(), [4, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_starts_fresh_after_a_post_has_hung_for_35_seconds() {
+    let pair = RelayPair::new().await;
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(90)));
+    let mut hung = std::pin::pin!(pair.send());
+    assert!(futures::poll!(&mut hung).is_pending());
+    tokio::time::advance(Duration::from_secs(35)).await;
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(1)));
+    tokio::time::timeout(Duration::from_secs(3), pair.send())
+        .await
+        .unwrap();
+    assert_eq!(pair.posts(), [2, 1]);
+    assert!(futures::poll!(&mut hung).is_pending());
+    hung.await;
+    assert_eq!(pair.posts(), [2, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_post_leaves_the_newer_in_flight_post_shareable() {
+    let pair = RelayPair::new().await;
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(35)));
+    let mut first = std::pin::pin!(pair.send());
+    assert!(futures::poll!(&mut first).is_pending());
+    tokio::time::advance(Duration::from_secs(29)).await;
+    let mut shares_first = std::pin::pin!(pair.send());
+    assert!(futures::poll!(&mut shares_first).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let mut fresh = std::pin::pin!(pair.send());
+    assert!(futures::poll!(&mut fresh).is_pending());
+    futures::join!(first, shares_first);
+    assert_eq!(pair.posts(), [3, 1]);
+    assert!(futures::poll!(&mut fresh).is_pending());
+    futures::join!(fresh, pair.send());
+    assert_eq!(pair.posts(), [4, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_acceptance_stops_counting_if_its_source_is_disqualified() {
+    let pair = RelayPair::new().await;
+    pair.b.with(|s| {
+        s.reject_body = Some("refused".into());
+        s.request_delay = Some(Duration::from_secs(5));
+    });
+    let hex = tx_hex(&pair.tx);
+    let mut send = std::pin::pin!(pair.node.broadcast(&hex));
+    assert!(futures::poll!(&mut send).is_pending());
+    assert_eq!(pair.posts(), [1, 0]);
+    pair.b.with(|s| {
+        s.request_delay = None;
+        s.fail = Some(SourceError::NotFound);
+    });
+    pair.a.with(|s| s.tamper_blocks = true);
+    let hash = pair.node.with_chain(|c| c.tip_hash());
+    let _ = pair.node.get_block(hash).await;
+    assert!(has_alarm(&pair.node, "source-bad:alice"));
+    pair.b.with(|s| s.fail = None);
+    assert_eq!(send.await.unwrap_err().code, -26);
+    assert_eq!(pair.node.broadcast(&hex).await.unwrap_err().code, -26);
+    assert_eq!(pair.posts(), [1, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_first_submission_cannot_replace_a_newer_witness() {
+    let mut pair = RelayPair::new().await;
+    let mut original = pair.tx.clone();
+    original.input[0].witness.push([1]);
+    pair.tx.input[0].witness.push([2]);
+    let first_hex = tx_hex(&original);
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(5)));
+    let mut first = std::pin::pin!(pair.node.broadcast(&first_hex));
+    assert!(futures::poll!(&mut first).is_pending());
+    pair.b.with(|s| s.request_delay = None);
+    pair.send().await;
+    let txid = first.await.unwrap();
+    assert_eq!(pair.node.get_tx(txid).await.unwrap().0, pair.tx);
+    assert_eq!(pair.posts(), [2, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_correction_is_saved_even_when_the_original_finishes_first() {
+    let mut pair = RelayPair::new().await;
+    let first_hex = tx_hex(&pair.tx);
+    pair.tx.input[0].witness.push([2]);
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(2)));
+    let mut first = std::pin::pin!(pair.node.broadcast(&first_hex));
+    assert!(futures::poll!(&mut first).is_pending());
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(5)));
+    let mut correction = std::pin::pin!(pair.send());
+    assert!(futures::poll!(&mut correction).is_pending());
+    first.await.unwrap();
+    assert!(futures::poll!(&mut correction).is_pending());
+    correction.await;
+    assert_eq!(pair.posts(), [2, 2]);
+    let saved = trust_issues::state::decode(&pair.node.save_state().unwrap()).unwrap();
+    assert_eq!(
+        saved.pending[0].raw,
+        bitcoin::consensus::serialize(&pair.tx)
+    );
+}
+
+#[tokio::test]
+async fn broadcast_rpc_chooses_each_rejection_code_and_message_locally() {
+    let pair = RelayPair::new().await;
+    for (message, code, expected) in [
+        ("min relay fee not met, 1 < 2", -26, "min relay fee not met"),
+        (
+            "mempool min fee not met, 1 < 2",
+            -26,
+            "mempool min fee not met",
+        ),
+        (
+            "insufficient fee, rejecting replacement",
+            -26,
+            "insufficient fee",
+        ),
+        ("txn-mempool-conflict", -26, "txn-mempool-conflict"),
+        (
+            "bad-txns-inputs-missingorspent",
+            -25,
+            "bad-txns-inputs-missingorspent",
+        ),
+        ("Missing inputs", -25, "missing inputs"),
+        ("missing-inputs", -25, "missing inputs"),
+        ("non-standard", -26, "non-standard"),
+        (
+            "replacement has an insufficient absolute fee",
+            -26,
+            "insufficient fee",
+        ),
+        ("already-in-mempool", -26, "rejected by every explorer"),
+        (
+            "Transaction already in block chain",
+            -27,
+            "Transaction outputs already in utxo set",
+        ),
+        (
+            "refused despite txn-already-confirmed",
+            -26,
+            "rejected by every explorer",
+        ),
+        (
+            "refused despite txn-already-known",
+            -26,
+            "rejected by every explorer",
+        ),
+    ] {
+        for source in [&pair.a, &pair.b] {
+            source.with(|s| {
+                s.reject_body = Some(json!({"code": -27, "message": message}).to_string())
+            });
+        }
+        let (_, reply) = rpc(&pair.node, "sendrawtransaction", json!([tx_hex(&pair.tx)])).await;
+        assert_eq!(
+            reply["error"],
+            json!({"code": code, "message": expected}),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_confirmed_rejections_return_core_error_unless_a_peer_accepts() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    let core_message = "Transaction outputs already in utxo set";
+    a.with(|s| s.reject_body = Some(core_message.into()));
+    b.with(|s| s.reject_body = Some("txn-already-confirmed".into()));
+    c.with(|s| s.reject_body = Some("min relay fee not met".into()));
+    let (node, _) = started_node(&[a, b, c.clone()], &blocks).await;
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let params = json!([tx_hex(&tx)]);
+    let (_, reply) = rpc(&node, "sendrawtransaction", params.clone()).await;
+    assert_eq!(
+        reply["error"],
+        json!({"code": -27, "message": core_message})
+    );
+    c.with(|s| s.reject_body = None);
+    let (_, reply) = rpc(&node, "sendrawtransaction", params).await;
+    assert_eq!(reply["result"], tx.compute_txid().to_string());
+}
+
+#[tokio::test]
+async fn one_confirmed_rejection_returns_missing_inputs() {
+    let pair = RelayPair::new().await;
+    pair.a
+        .with(|s| s.reject_body = Some("already in block chain".into()));
+    for (status, body) in [
+        (400, r#"{"code":-27,"message":"unrelated refusal"}"#),
+        (404, "Transaction outputs already in utxo set"),
+        (500, "txn-already-confirmed"),
+    ] {
+        pair.b.with(|s| {
+            s.fail_next.push_back(SourceError::Http {
+                status,
+                body: body.into(),
+            })
+        });
+        let (_, reply) = rpc(&pair.node, "sendrawtransaction", json!([tx_hex(&pair.tx)])).await;
+        assert_eq!(
+            reply["error"],
+            json!({"code": -25, "message": "missing inputs"}),
+            "{status}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_http_400_duplicate_replies_count_as_already_known() {
+    for status in [400, 404, 500] {
+        for body in [
+            "already known",
+            "already in mempool",
+            "txn-already-known",
+            "txn-already-in-mempool",
+        ] {
+            let pair = RelayPair::new().await;
+            for source in [&pair.a, &pair.b] {
+                source.with(|s| {
+                    s.fail_next.push_back(SourceError::Http {
+                        status,
+                        body: body.into(),
+                    })
+                });
+            }
+            let sink = LogSink::default();
+            let _guard = sink.capture();
+            let (_, reply) = rpc(&pair.node, "sendrawtransaction", json!([tx_hex(&pair.tx)])).await;
+            let log = sink.text();
+            if status == 400 {
+                assert_eq!(reply["result"], pair.tx.compute_txid().to_string());
+                assert_eq!(
+                    log.lines()
+                        .filter(|l| l.contains("INFO") && l.contains("explorer already had it"))
+                        .count(),
+                    2
+                );
+                assert!(!log.contains("WARN"));
+            } else {
+                assert_eq!(reply["error"]["code"], -26);
+                assert!(!log.contains("explorer already had it"));
+                assert!(pair.node.our_mempool().is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_status_failure_records_only_a_local_description() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    pair.a.with(|s| {
+        s.fail_next.push_back(SourceError::Http {
+            status: 500,
+            body: "secret-explorer-text".into(),
+        })
+    });
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(
+        pair.node.status()["sources"][0]["last_error"],
+        "HTTP 500: transaction status request failed"
+    );
+}
+
+#[tokio::test]
+async fn header_mismatch_diagnostics_omit_the_unverified_candidate_hash() {
+    let pair = RelayPair::new().await;
+    let candidate = "ab".repeat(32);
+    pair.a.with(|s| {
+        s.tip_lie = Some(candidate.parse().unwrap());
+        s.header_lie = Some(s.blocks[1].header);
+    });
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    pair.node.poll_round().await;
+    assert!(has_alarm(&pair.node, "source-bad:alice"));
+    let log = sink.text();
+    assert!(
+        log.lines()
+            .any(|l| l.contains("WARN") && l.contains("alice"))
+    );
+    assert!(!log.contains(&candidate));
+    assert!(!pair.node.status().to_string().contains(&candidate));
+}
+
+#[tokio::test]
+async fn refusal_diagnostics_only_expose_locally_chosen_reasons() {
+    let pair = RelayPair::new().await;
+    let hex = tx_hex(&pair.tx);
+    let secret = "ab".repeat(32);
+    let marker = "private-explorer-text";
+    for (s, code, reason) in [
+        (&pair.a, -26, "min relay fee not met"),
+        (&pair.b, -25, "unknown"),
+    ] {
+        let message = format!("{reason} {marker} {secret} {hex}");
+        s.with(|s| s.reject_body = Some(json!({"code": code, "message": message}).to_string()));
+    }
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    let (_, reply) = rpc(&pair.node, "sendrawtransaction", json!([hex])).await;
+    let log = sink.text();
+    let warnings: Vec<_> = log.lines().filter(|line| line.contains("WARN")).collect();
+    assert_eq!(warnings.len(), 2);
+    for (source, code, reason) in [
+        ("alice", "-26", "min relay fee not met"),
+        ("bob", "-26", "other"),
+    ] {
+        assert!(warnings.iter().any(|l| l.contains(source)
+            && l.contains(code)
+            && l.contains(reason)
+            && l.contains(&pair.tx.compute_txid().to_string())));
+    }
+    assert_eq!(reply["error"]["code"], -26);
+    assert_eq!(reply["error"]["message"], "rejected by every explorer");
+    for text in [log, reply.to_string(), pair.node.status().to_string()] {
+        for private in [&hex[..], &secret, marker] {
+            assert!(!text.contains(private), "explorer content escaped");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_synced_best_chain_watch_answers_already_in_chain() {
+    let branch = build_chain(5, 1);
+    let tx = spend(&branch[1].txdata[0], 0, 4000, 99);
+    let mut old = branch[..=3].to_vec();
+    old.push(mine(&old[3].header, 4, vec![tx.clone()], 2, REGTEST_BITS));
+    let a = FakeSource::honest("a", &old);
+    let b = FakeSource::honest("b", &old);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &old).await;
+    let hex = tx_hex(&tx);
+    node.broadcast(&hex).await.unwrap();
+    clock.advance(60);
+    node.recheck_broadcasts().await;
+    assert!(node.is_synced());
+    let (_, reply) = rpc(&node, "sendrawtransaction", json!([hex])).await;
+    assert_eq!(reply["error"]["code"], -27);
+    assert_eq!(
+        reply["error"]["message"],
+        "Transaction already in block chain"
+    );
+    assert_eq!(a.with(|s| s.received.len()), 1);
+    assert_eq!(b.with(|s| s.received.len()), 1);
+
+    clock.advance(trust_issues::node::TIP_CRITICAL_SECS);
+    assert!(!node.is_synced());
+    assert_eq!(node.broadcast(&hex).await.unwrap(), tx.compute_txid());
+    assert!(!node.is_synced());
+    assert_eq!(node.broadcast(&hex).await.unwrap(), tx.compute_txid());
+    assert!(node.our_mempool().is_empty());
+    for source in [&a, &b] {
+        assert_eq!(source.with(|s| s.received.len()), 3);
+        source.set_chain(&branch);
+    }
+    clock.set(u64::from(branch[5].header.time) + 60);
+    node.poll_round().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), branch[5].block_hash());
+    assert!(node.is_synced());
+    assert_eq!(node.broadcast(&hex).await.unwrap(), tx.compute_txid());
+    for source in [&a, &b] {
+        assert_eq!(source.with(|s| s.received.len()), 4);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_rpc_answer_preserves_the_disconnect_resend() {
+    let branch = build_chain(5, 1);
+    let tx = spend(&branch[1].txdata[0], 0, 4000, 99);
+    let mut old = branch[..=3].to_vec();
+    old.push(mine(&old[3].header, 4, vec![tx.clone()], 2, REGTEST_BITS));
+    let a = FakeSource::honest("a", &old);
+    let b = FakeSource::honest("b", &old);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &old).await;
+    let hex = tx_hex(&tx);
+    node.broadcast(&hex).await.unwrap();
+    clock.advance(60);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    b.with(|s| s.request_delay = Some(Duration::from_secs(20)));
+    let mut other_witness = tx.clone();
+    other_witness.input[0].witness.push([42]);
+    let other_hex = tx_hex(&other_witness);
+    let mut renewal = std::pin::pin!(node.broadcast(&other_hex));
+    assert!(futures::poll!(&mut renewal).is_pending());
+    assert_eq!(a.with(|s| s.received.len()), 2);
+    b.with(|s| s.request_delay = None);
+    node.recheck_broadcasts().await;
+    assert!(node.our_mempool().is_empty());
+    for source in [&a, &b] {
+        source.set_chain(&branch);
+    }
+    node.poll_round().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), branch[5].block_hash());
+    assert_eq!(renewal.await.unwrap(), tx.compute_txid());
+    let saved = trust_issues::state::decode(&node.save_state().unwrap()).unwrap();
+    assert_eq!(saved.pending[0].raw, bitcoin::consensus::serialize(&tx));
+    // Even a fresh RPC in the new generation must leave the mandatory round due.
+    node.broadcast(&hex).await.unwrap();
+    let before = [&a, &b].map(|s| s.with(|s| s.received.len()));
+    assert_eq!(before, [3, 3], "each explicit call sent to both explorers");
+    node.recheck_broadcasts().await;
+    for (source, count) in [&a, &b].into_iter().zip(before) {
+        assert_eq!(source.with(|s| s.received.len()), count + 1);
+    }
+}
+
 #[tokio::test]
 async fn broadcast_goes_to_every_source_and_succeeds_if_any_accepts() {
     let blocks = build_chain(3, 1);
@@ -785,6 +1308,40 @@ async fn a_renewal_during_a_status_request_gets_a_fresh_first_check() {
     clock.advance(1);
     node.recheck_broadcasts().await;
     assert_eq!(b.with(|s| s.received.len()), before + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_renewal_survives_a_concurrent_final_round() {
+    for final_finishes_first in [false, true] {
+        let pair = RelayPair::new().await;
+        pair.send().await;
+        pair.clock.advance(BROADCAST_GIVE_UP_SECS - 1);
+        pair.b
+            .with(|s| s.request_delay = Some(Duration::from_secs(90)));
+        let mut renewal = std::pin::pin!(pair.send());
+        assert!(futures::poll!(&mut renewal).is_pending());
+        pair.clock.advance(1);
+        tokio::time::advance(Duration::from_secs(35)).await;
+        let final_delay = if final_finishes_first { 1 } else { 80 };
+        pair.b
+            .with(|s| s.request_delay = Some(Duration::from_secs(final_delay)));
+        let mut final_round = std::pin::pin!(pair.node.recheck_broadcasts());
+        assert!(futures::poll!(&mut final_round).is_pending());
+        if final_finishes_first {
+            final_round.await;
+            assert!(futures::poll!(&mut renewal).is_pending());
+            renewal.await;
+        } else {
+            renewal.await;
+            assert!(futures::poll!(&mut final_round).is_pending());
+            final_round.await;
+        }
+        assert_eq!(pair.posts(), [3, 3]);
+        let saved = trust_issues::state::decode(&pair.node.save_state().unwrap()).unwrap();
+        assert_eq!(saved.pending.len(), 1);
+        assert_eq!(saved.pending[0].first_sent, pair.node.now());
+        assert!(!has_alarm(&pair.node, "broadcast-gave-up"));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1711,7 +2268,10 @@ async fn unsupported_means_not_in_our_list_whatever_the_answer_was() {
     let (node, _) = started_node(&[a], &blocks).await;
     let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
     let (_, v) = rpc(&node, "sendrawtransaction", json!([tx_hex(&tx)])).await;
-    assert_eq!(v["error"]["code"], -32601, "the upstream code is passed on");
+    assert_eq!(
+        v["error"]["code"], -26,
+        "the node chooses the rejection code"
+    );
     assert!(unsupported_list(&node).is_empty());
 
     // An unknown method asked while still warming up (answer -28) is listed.

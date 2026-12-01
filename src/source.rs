@@ -22,6 +22,12 @@ pub enum SourceError {
         status: u16,
         body: String,
     },
+    /// A broadcast refusal reduced to a local reason before it reaches diagnostics.
+    BroadcastRejected {
+        status: u16,
+        code: i32,
+        reason: &'static str,
+    },
     /// Couldn't reach it (Tor, DNS, timeout, connection).
     Transport(String),
     /// It answered, but the answer isn't well formed.
@@ -37,6 +43,11 @@ impl std::fmt::Display for SourceError {
             SourceError::Cooling => f.write_str("backing off after earlier failures"),
             SourceError::NotFound => f.write_str("not found"),
             SourceError::Http { status, body } => write!(f, "HTTP {status}: {body}"),
+            SourceError::BroadcastRejected {
+                status,
+                code,
+                reason,
+            } => write!(f, "HTTP {status}: {code} {reason}"),
             SourceError::Transport(e) => write!(f, "unreachable: {e}"),
             SourceError::Invalid(e) => write!(f, "malformed answer: {e}"),
         }

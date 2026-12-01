@@ -12,7 +12,9 @@
 //!
 //! With only two sources there's no way to tell which one is wrong, so we pay
 //! the higher one, as before: an underpaid justice transaction can lose the
-//! channel, while an overpaid one is limited by the ceiling.
+//! channel, while an overpaid one is limited by the ceiling. [`decision`] also
+//! works out a capped two-source figure (`proposed`), shown on /status only:
+//! it is never served.
 
 use crate::source::FeeMap;
 
@@ -141,9 +143,15 @@ impl BlockSummary {
     }
 
     fn claimed_rate(self, network: bitcoin::Network, height: u32) -> (u64, u64) {
-        // A money-range-checked amount times four fits in u64.
+        // from_block keeps these in range, but the fields are public: never
+        // overflow or divide by zero on a summary built by hand.
+        if self.weight == 0 {
+            return (0, 1);
+        }
         (
-            4 * self.coinbase_sum.saturating_sub(subsidy(network, height)),
+            self.coinbase_sum
+                .saturating_sub(subsidy(network, height))
+                .saturating_mul(4),
             self.weight,
         )
     }

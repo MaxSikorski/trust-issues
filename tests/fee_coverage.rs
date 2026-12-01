@@ -67,6 +67,19 @@ fn claimed_fee_observations_use_the_subsidy_and_full_weight() {
         assert_eq!(fees::subsidy(network, 64 * interval), 0);
         assert_eq!(fees::subsidy(network, 63 * interval), 0);
         assert_eq!(fees::subsidy(network, u32::MAX), 0);
+        // Summaries built by hand can't overflow or divide by zero.
+        let odd = BlockSummary {
+            coinbase_sum: u64::MAX,
+            weight: 0,
+            nonempty: true,
+        };
+        assert_eq!(odd.observation(network, 1), 0.0);
+        let huge = BlockSummary {
+            coinbase_sum: u64::MAX,
+            weight: 4,
+            nonempty: true,
+        };
+        assert!(huge.observation(network, 1).is_finite());
     }
     let mut block = mine(
         &genesis().header,

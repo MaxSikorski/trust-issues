@@ -1422,6 +1422,13 @@ impl Node {
 
     // ---------- starting up ----------
 
+    async fn check_unknown_networks(&self) {
+        let unchecked: Vec<usize> = (0..self.sources.len())
+            .filter(|&i| lock(&self.sources[i].state).genesis_ok.is_none())
+            .collect();
+        join_all(unchecked.into_iter().map(|i| self.check_genesis(i))).await;
+    }
+
     async fn check_genesis(&self, i: usize) {
         let expected = bitcoin::constants::genesis_block(self.settings.network).block_hash();
         match self
@@ -1799,11 +1806,7 @@ impl Node {
             self.set_alarm("signet-check-missing", AlarmLevel::Critical, why.into());
             return Err(why.into());
         }
-        let unchecked: Vec<usize> = (0..self.sources.len())
-            .filter(|&i| lock(&self.sources[i].state).genesis_ok.is_none())
-            .collect();
-        join_all(unchecked.into_iter().map(|i| self.check_genesis(i))).await;
-
+        self.check_unknown_networks().await;
         let saved = lock(&self.saved).take();
         if let Some(s) = saved {
             match self.restore(s).await {
@@ -2012,18 +2015,18 @@ impl Node {
 
     /// Poll the chain and refresh alarms and fees once.
     pub async fn poll_round(&self) {
-        if !self.is_ready() {
-            if let Err(e) = self.start().await {
-                warn!(error = %e, "not started yet");
-            }
+        let starting = !self.is_ready();
+        if starting && let Err(e) = self.start().await {
+            warn!(error = %e, "not started yet");
             self.mark_progress();
             return;
         }
         self.update_alarms(self.clock.now());
-        let unchecked: Vec<usize> = (0..self.sources.len())
-            .filter(|&i| lock(&self.sources[i].state).genesis_ok.is_none())
-            .collect();
-        join_all(unchecked.into_iter().map(|i| self.check_genesis(i))).await;
+        // start() already checked genesis. Give healthy sources their tip
+        // poll before retrying an unanswered genesis request next round.
+        if !starting {
+            self.check_unknown_networks().await;
+        }
 
         let list = self.usable_list();
         join_all(list.into_iter().map(|i| self.poll_tip(i))).await;

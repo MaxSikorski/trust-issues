@@ -83,6 +83,58 @@ async fn ran_once(blocks: &[Block], a: &Arc<FakeSource>, b: &Arc<FakeSource>) ->
 }
 
 #[tokio::test]
+async fn a_resumed_node_is_synced_after_its_first_tick() {
+    let blocks = slow_chain(30);
+    let (a, b) = (source("a", &blocks), source("b", &blocks));
+    let saved = ran_once(&blocks, &a, &b).await;
+    let (node, _) = node_over(&[a.clone(), b.clone()], &blocks, 20);
+    node.load_state(&saved).unwrap();
+
+    let before = header_calls(&[&a, &b]);
+    node.tick().await;
+    assert!(node.is_synced(), "both explorers have the saved tip");
+    assert_eq!(header_calls(&[&a, &b]), before, "resumed the proven chain");
+}
+
+#[tokio::test]
+async fn a_fresh_node_follows_the_tip_on_its_first_tick() {
+    let blocks = slow_chain(30);
+    let (node, _) = node_over(&[source("a", &blocks), source("b", &blocks)], &blocks, 20);
+
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), blocks[30].block_hash());
+    assert!(node.is_synced());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_genesis_lookup_is_retried_on_the_next_tick() {
+    let blocks = slow_chain(30);
+    let (a, b) = (source("a", &blocks), source("b", &blocks));
+    let saved = ran_once(&blocks, &a, &b).await;
+    let c = source("c", &blocks);
+    c.with(|s| {
+        s.hash_at_delay = Some(std::time::Duration::from_secs(90));
+        s.hash_at_error = Some((0, trust_issues::source::SourceError::NotFound));
+        s.hash_at_heights = Some(Vec::new());
+    });
+    let (node, _) = node_over(&[a, b, c.clone()], &blocks, 20);
+    node.load_state(&saved).unwrap();
+
+    node.tick().await;
+    assert!(
+        node.is_synced(),
+        "both healthy explorers confirmed the saved tip"
+    );
+    c.with(|s| {
+        assert_eq!(s.hash_at_heights.as_deref(), Some([0].as_slice()));
+        s.hash_at_delay = None;
+        s.hash_at_error = None;
+    });
+    node.tick().await;
+    c.with(|s| assert_eq!(s.hash_at_heights.as_deref(), Some([0, 0].as_slice())));
+}
+
+#[tokio::test]
 async fn a_restarted_node_resumes_from_its_saved_state() {
     let blocks = slow_chain(30);
     let (a, b) = (source("a", &blocks), source("b", &blocks));
@@ -476,8 +528,14 @@ async fn too_few_answers_keep_the_saved_state_for_the_next_round() {
     assert_eq!(n.our_mempool().len(), 1, "the broadcast is back at once");
     assert_eq!(n.our_mempool()[0].0, txid);
     assert!(!n.alarms().contains_key("saved-state-discarded"));
+    let before = header_calls(&[&a, &b]);
     n.tick().await;
     assert!(!n.is_ready());
+    assert_eq!(
+        header_calls(&[&a, &b]),
+        before,
+        "no tip walk after a failed start"
+    );
     assert_eq!(a.with(|s| s.received.len()), 2, "relayed during warm-up");
     assert_eq!(b.with(|s| s.received.len()), 1);
     assert_eq!(

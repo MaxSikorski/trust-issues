@@ -22,7 +22,7 @@ Two examples are not tests:
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
 
-## chain_rules.rs: the header chain (37)
+## chain_rules.rs: the header chain (65)
 | Test | Checks |
 |---|---|
 | valid_chain_extends_from_checkpoint | A valid run of headers extends the chain; heights, confirmations, next block |
@@ -46,6 +46,34 @@ Two examples are not tests:
 | catching_up_more_than_2016_blocks_after_explorers_come_back | Paused time, same rules: both explorers down for a round, then back 2085 blocks ahead: the walk finishes and the chain is followed in steps of 2016 to 2100, nobody blamed (d2097ae never got past 15) |
 | the_walk_back_is_bounded_by_what_the_rules_need | Real headers: from the last block of a period 2015 are walked (the most ever kept), from inside one back to its first, from a period's first only the 10 the median-time rule needs; regtest walks nothing |
 | catching_up_more_than_one_walk_works_across_a_fork_below_our_tip | Our tip on a branch forked 0, 1 or 10 blocks below it, explorers back 2017 blocks ahead on the other: the catch-up step starts 144 short of a full walk, so it connects and the tip reaches theirs, nobody blamed (c8b7481 stalled for good at a fork one block deep) |
+| catching_up_across_a_fork_deeper_than_the_first_probe | Forks 145, 300 and 1000 blocks deep reach the honest tip within three rounds, including a tip below the old step height |
+| a_shallow_fork_costs_one_extra_height_lookup | A fork 10 blocks deep costs 6 tip headers, 1882 step headers, two block hash lookups and one tip height request |
+| a_fork_below_our_checkpoint_backs_off_across_tip_changes | A fork below checkpoint 800 gives a diagnostic without blame. A changed tip on the next poll costs six headers and no further probes |
+| nearby_tips_cost_only_the_missing_headers | At height 5000, one, two or six new blocks, a sibling, and a sibling with a child each cost exactly their missing headers and no height requests |
+| a_deep_fork_advances_from_the_headers_kept_on_a_side_branch | From height 5000 with common ancestors at 2984 and 2000, the first step stays on a side branch and the node reaches the honest tip at 7017 within four rounds |
+| a_taller_side_branch_can_catch_up_across_a_difficulty_change | A retarget gives the branch at 6000 more work than its rival at 7872. The next poll advances past that stored header and switches to the winning tip at 8000 |
+| a_poll_skips_at_most_eight_stored_steps_and_resumes_next_poll | A short, high-work chain stays ahead while the node builds a competing branch to 24000. Each poll starts at the last matched height and looks up at most two more heights in increasing order |
+| a_tip_height_one_block_behind_still_allows_a_full_step | A height one block behind the advertised hash at the 2016-header boundary still lets the node reach the tip in two rounds |
+| an_exhausted_walk_retries_the_same_tip_after_ten_minutes | A lagging height costs one full walk and the overlapping step is unavailable. After the height catches up, the unchanged tip gets six header requests at 599 seconds and a full retry at 600 |
+| another_source_can_supply_the_missing_ancestry_during_backoff | A second explorer supplies all but one or seven headers. The first explorer's unchanged tip connects on the next poll |
+| rotating_unreachable_tips_share_one_backoff_per_source | Across 191 minute-by-minute polls, rotating three unreachable tips and genesis buys one full walk per wait of 10, 20, 40 or 60 minutes |
+| a_short_walk_that_adds_to_a_side_branch_clears_the_sources_backoff | A short walk proves a side-branch header during backoff. The same explorer can immediately take another full step even though our best tip stayed put |
+| seven_new_headers_connect_even_when_the_height_endpoint_fails | After a tip-height transport error, the walk keeps the six headers already fetched and the seventh connects in the same poll |
+| a_missing_height_endpoint_allows_multi_step_catch_up | With tip height always returning 404 and the other explorer down, the node reaches 1872 from genesis in one poll and 2017 in the next |
+| seven_new_headers_connect_when_the_first_anchor_probe_returns_503 | With one explorer down and the other's first probe at 4856 returning 503, seven header requests take the node from 5000 to 5007 in one poll |
+| a_broken_anchor_probe_still_allows_multi_step_catch_up | A persistent 503 at height 4856 leaves one working route from 5000 to 7017. The node walks 2016 headers from the tip, steps to 6872 in the same poll, and reaches 7017 in the next |
+| a_broken_step_lookup_still_allows_a_walk_from_the_tip | With genesis stored and the lookup at 2011 always returning 503, all 2011 headers connect by hash in one poll |
+| a_permanently_stale_height_still_allows_multi_step_catch_up | The explorer advertises the hash at 2017 and a height of 2010 throughout. The node reaches 1872 in the first poll and 2017 in the second |
+| a_stale_checkpoint_hash_still_allows_the_tip_walk_to_connect | The explorer still names an old hash at our checkpoint height but serves all seven headers to its tip 5007: they connect in that poll (the fork diagnostic waits for the tip walk to fail) |
+| a_transient_fallback_error_retries_after_the_source_cooldown | A 503 on the fallback step lookup, or a rate limit during its walk, starts no catch-up backoff: the unchanged tip is retried once the source's own cooldown ends |
+| a_missing_header_can_be_retried_when_the_fallback_step_exists | Tip-height 404 and one archive miss deep in the walk: 2016 + 1872 header requests in the first poll, then once the header is back the node reaches 1872 and then the tip |
+| seven_new_headers_connect_when_the_first_anchor_probe_returns_404 | A 404 at the first probe, above or at the checkpoint, costs one height lookup. Seven header requests connect the tip in that poll |
+| a_long_discovery_cooldown_resumes_without_repeating_the_failed_request | A 60-second rate limit on the probe or tip height ends the poll promptly. Each cooldown is followed by a tip walk, with an overlapping step if the walk runs out |
+| a_missing_header_late_in_a_step_backs_off_the_long_walk | Header 1 is missing after a walk from 2016. The next poll requests only six headers at 599 seconds. Once the header is available, the node retries at 600 seconds and reaches 2017 |
+| a_restored_node_counts_a_source_only_after_reaching_its_tip | After a restart, a verified step from one explorer and a known tip from another leave the node unsynced until the first tip connects |
+| reaching_the_advertised_tip_in_one_step_clears_the_branch_warning | A restored node steps from 20 to 2036 while the advertised hash is at 2036 or 2035. Both cases report synced and clear the explorer's branch warning in that poll |
+| a_transport_error_partway_through_a_step_allows_the_same_tip_to_be_retried | After six tip headers and two probes, the third header from the selected step fails. The unchanged tip connects on the next poll after the transport cooldown |
+| an_explorer_behind_the_first_probe_can_still_connect_its_tip | An explorer whose chain ends below the first probe can still supply its side branch by hash |
 | a_slow_explorer_doesnt_hold_up_the_round_and_the_walk_prefers_the_fast_one | Paused time: one explorer takes 89 s per header: every round ends within the 20 s walk limit plus a second, the walk finishes from the fast one, and the slow one is asked at most twice (c8b7481 held a round for minutes) |
 | an_explorer_without_the_old_headers_is_asked_for_them_less_and_less | Paused time: two explorers answer "not found" for every walk header: over 30 rounds a minute apart each is asked at most 10 times, nobody blamed (c8b7481: 30 each) |
 | an_old_block_vote_is_checked_against_headers_walked_while_it_waited | Paused time: two explorers slowly name another block at 15 while a round walks back past it: the proven block is answered and both are marked bad (c8b7481 took the vote) |
@@ -101,7 +129,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | two_stalled_downloads_dont_hold_up_a_third_ready_source | Paused time, three explorers, two stalled on the download: the ready one has the block followed within the 10 s wait plus a second, at most 3 downloads (c8b7481 waited behind both) |
 | many_callers_across_many_explorers_make_at_most_three_downloads_of_a_block | Paused time: 20 `getblock` calls for one block across 5 slow explorers (whose own limits would allow 10) make at most 3 downloads |
 
-## proofs_fees_limits.rs: proofs, fees, politeness (9)
+## proofs_fees_limits.rs: proofs, fees, politeness (10)
 | Test | Checks |
 |---|---|
 | verified_block_must_match_hash_and_merkle_root | Wrong hash, edited transaction, garbage: all refused |
@@ -267,4 +295,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 204 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 232 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

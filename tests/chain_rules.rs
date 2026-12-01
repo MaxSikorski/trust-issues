@@ -8,6 +8,7 @@ mod common;
 use bitcoin::{CompactTarget, Network};
 use common::*;
 use trust_issues::chain::{ChainError, HeaderChain, MAX_FUTURE_SECS};
+use trust_issues::source::SourceError;
 
 fn headers(blocks: &[bitcoin::Block], from: usize) -> Vec<bitcoin::block::Header> {
     blocks[from..].iter().map(|b| b.header).collect()
@@ -703,13 +704,21 @@ fn the_walk_back_is_bounded_by_what_the_rules_need() {
 
 // ---------- fourth review (2026-11-17) ----------
 
-/// Our tip at 30, on a branch that forked `depth` blocks below it (0: no
-/// fork); then both explorers come back 2017 blocks past our tip on the
-/// other branch. Where the node's tip ends up after a few rounds.
-async fn catch_up_across_a_fork(depth: u32) -> (u32, Vec<bitcoin::Block>) {
+/// Both explorers switch from our branch to one that runs `ahead` blocks
+/// past our tip. Start counting their requests just before the next poll.
+async fn explorers_switch_branches(
+    tip: u32,
+    depth: u32,
+    ahead: u32,
+    checkpoint: u32,
+) -> (
+    trust_issues::node::Node,
+    [std::sync::Arc<FakeSource>; 2],
+    bitcoin::BlockHash,
+    std::sync::Arc<trust_issues::node::ManualClock>,
+) {
     use std::sync::Arc;
-    let tip = 30;
-    let honest = build_chain(tip + 2017, 1);
+    let honest = build_chain(tip + ahead, 1);
     let ours = if depth == 0 {
         honest[..=tip as usize].to_vec()
     } else {
@@ -720,13 +729,17 @@ async fn catch_up_across_a_fork(depth: u32) -> (u32, Vec<bitcoin::Block>) {
         .iter()
         .map(|s| (*s).clone() as Arc<dyn trust_issues::source::Source>)
         .collect();
+    let clock = Arc::new(trust_issues::node::ManualClock::new(now_after(&honest)));
     let node = trust_issues::node::Node::new(
-        settings(Some((0, genesis().block_hash()))),
+        settings(Some((checkpoint, ours[checkpoint as usize].block_hash()))),
         dyns,
-        Arc::new(trust_issues::node::ManualClock::new(now_after(&honest))),
+        clock.clone(),
     );
     node.start().await.expect("start");
-    node.tick().await;
+    // Allow one round per full walk to set up our original branch.
+    for _ in 0..(tip - checkpoint).div_ceil(2016) {
+        node.tick().await;
+    }
     assert_eq!(
         node.with_chain(|c| c.tip_hash()),
         ours[tip as usize].block_hash()
@@ -736,8 +749,16 @@ async fn catch_up_across_a_fork(depth: u32) -> (u32, Vec<bitcoin::Block>) {
         s.with(|st| {
             st.extra_headers
                 .extend(honest.iter().map(|b| (b.block_hash(), b.header)));
+            st.header_calls = 0;
+            st.hash_at_calls = 0;
+            st.tip_height_calls = 0;
         });
     }
+    (node, [a, b], honest.last().unwrap().block_hash(), clock)
+}
+
+async fn catch_up_across_a_fork(depth: u32, ahead: u32) {
+    let (node, _, honest_tip, _) = explorers_switch_branches(1100, depth, ahead, 0).await;
     for _ in 0..3 {
         node.tick().await;
     }
@@ -746,7 +767,11 @@ async fn catch_up_across_a_fork(depth: u32) -> (u32, Vec<bitcoin::Block>) {
         "{:?}",
         node.alarms()
     );
-    (node.with_chain(|c| c.tip_height()), honest)
+    assert_eq!(
+        node.with_chain(|c| c.tip_hash()),
+        honest_tip,
+        "depth {depth}"
+    );
 }
 
 #[tokio::test]
@@ -755,9 +780,689 @@ async fn catching_up_more_than_one_walk_works_across_a_fork_below_our_tip() {
     // walk back from there ended one header short of a fork one block
     // below our tip, and did that again every round, for good.
     for depth in [0, 1, 10] {
-        let (tip, honest) = catch_up_across_a_fork(depth).await;
-        assert_eq!(tip, honest.len() as u32 - 1, "fork {depth} deep");
+        catch_up_across_a_fork(depth, 2017).await;
     }
+}
+
+#[tokio::test]
+async fn catching_up_across_a_fork_deeper_than_the_first_probe() {
+    for depth in [145, 300, 1000] {
+        catch_up_across_a_fork(depth, 2017).await;
+    }
+    // One full walk from the ancestor, plus one header. The old step
+    // was 1872 blocks above our tip, past the end of this branch.
+    catch_up_across_a_fork(300, 1717).await;
+}
+
+#[tokio::test]
+async fn a_shallow_fork_costs_one_extra_height_lookup() {
+    let (node, [a, b], _, _) = explorers_switch_branches(1100, 10, 2017, 0).await;
+    // Only one explorer steps, so we can see where that step landed.
+    b.with(|st| st.visible = 0);
+    let tip = node.with_chain(|c| c.tip_height());
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), tip - 144 + 2016);
+    assert_eq!(a.with(|st| st.hash_at_calls), 2);
+    assert_eq!(a.with(|st| st.tip_height_calls), 1);
+    assert_eq!(a.with(|st| st.header_calls), 6 + 2016 - 144 + 10);
+}
+
+#[tokio::test]
+async fn a_fork_below_our_checkpoint_backs_off_across_tip_changes() {
+    // Our tip is 1100, the checkpoint is 800 and the branches split at 799.
+    for source_tip in [800 + 2016, 800 + 2017, 1100 + 100] {
+        let (node, sources, _, _) =
+            explorers_switch_branches(1100, 301, source_tip - 1100, 800).await;
+        for round in 1..=2 {
+            node.tick().await;
+            let status = node.status();
+            for (i, s) in sources.iter().enumerate() {
+                let source = &status["sources"][i];
+                let error = source["last_error"].as_str().unwrap_or_default();
+                assert!(
+                    error.contains("fork") && error.contains("checkpoint") && error.contains("800"),
+                    "{error:?}"
+                );
+                // The first walk reaches its limit or the missing parent of
+                // genesis. Only the six-header walk runs during backoff.
+                let first_walk = (source_tip as usize + 2).min(2016);
+                assert_eq!(s.with(|st| st.header_calls), first_walk + (round - 1) * 6);
+                assert_eq!(s.with(|st| st.hash_at_calls), 3); // depths 144, 288, 300
+                assert_eq!(s.with(|st| st.tip_height_calls), 0);
+                assert_eq!(source["bad"], false);
+                s.with(|st| st.visible -= 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stale_checkpoint_hash_still_allows_the_tip_walk_to_connect() {
+    let (node, [a, b], tip, _) = explorers_switch_branches(5000, 0, 7, 5000).await;
+    b.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+    a.with(|st| {
+        let stale = mine(&st.blocks[4999].header, 5000, vec![], 2, REGTEST_BITS);
+        st.at_height.insert(5000, stale.block_hash());
+    });
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+    assert_eq!(a.with(|st| (st.header_calls, st.hash_at_calls)), (7, 1));
+}
+
+#[tokio::test]
+async fn nearby_tips_cost_only_the_missing_headers() {
+    for (depth, ahead) in [(0, 1), (0, 2), (1, 0), (1, 1), (0, 6)] {
+        let (node, [a, b], hash, _) = explorers_switch_branches(5000, depth, ahead, 0).await;
+        b.with(|st| st.visible = 4800);
+        node.tick().await;
+        assert_eq!(node.with_chain(|c| c.height_of(&hash)), Some(5000 + ahead));
+        assert_eq!(
+            a.with(|st| (st.header_calls, st.hash_at_calls, st.tip_height_calls)),
+            ((depth + ahead) as usize, 0, 0),
+            "fork depth {depth}, {ahead} ahead"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_deep_fork_advances_from_the_headers_kept_on_a_side_branch() {
+    for ancestor in [2984, 2000] {
+        let (node, [a, b], honest_tip, _) =
+            explorers_switch_branches(5000, 5000 - ancestor, 2017, 0).await;
+        b.with(|st| st.visible = 0);
+        node.tick().await;
+        let step = a.with(|st| st.blocks[(ancestor + 2016) as usize].block_hash());
+        assert!(
+            node.with_chain(|c| c.contains(&step) && !c.is_best(&step)),
+            "ancestor {ancestor}"
+        );
+        for _ in 0..3 {
+            node.tick().await;
+        }
+        assert_eq!(
+            node.with_chain(|c| c.tip_hash()),
+            honest_tip,
+            "ancestor {ancestor}"
+        );
+        assert!(!node.alarms().keys().any(|k| k.starts_with("source-bad:")));
+    }
+}
+
+#[tokio::test]
+async fn a_taller_side_branch_can_catch_up_across_a_difficulty_change() {
+    let mut params = bitcoin::params::Params::new(Network::Regtest);
+    params.no_pow_retargeting = false;
+    let side = slow_chain(8000);
+    let mut ours = side[..=2016].to_vec();
+    for height in 2017..=6000 {
+        let prev = ours.last().unwrap().header;
+        // Our first period after the split takes half as long. From 4032
+        // on, each of our headers carries twice the work of theirs.
+        let bits = if height == 4032 {
+            trust_issues::chain::next_work_required(
+                prev.bits,
+                ours[2016].header.time,
+                prev.time,
+                &params,
+            )
+        } else {
+            prev.bits
+        };
+        let mut block = mine(&prev, height, vec![], 2, bits.to_consensus());
+        block.header.time = prev.time + 300;
+        while block.header.validate_pow(block.header.target()).is_err() {
+            block.header.nonce += 1;
+        }
+        ours.push(block);
+    }
+    let a = indexed_source("a", &ours);
+    let b = indexed_source("b", &side);
+    b.with(|st| st.visible = 2016);
+    let node = trust_issues::node::Node::new(
+        settings(Some((2016, side[2016].block_hash()))),
+        vec![a, b.clone()],
+        std::sync::Arc::new(trust_issues::node::ManualClock::new(now_after(&side))),
+    )
+    .with_chain_params(params);
+    node.start().await.unwrap();
+    for _ in 0..3 {
+        node.tick().await;
+    }
+    b.with(|st| st.visible = 8000);
+    for height in [4032, 6048, 7872] {
+        node.tick().await;
+        node.with_chain(|c| {
+            assert_eq!(c.tip_hash(), ours[6000].block_hash());
+            assert!(c.work_of(&side[height].block_hash()).unwrap() < c.tip_work());
+        });
+    }
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), side[8000].block_hash());
+}
+
+#[tokio::test]
+async fn a_poll_skips_at_most_eight_stored_steps_and_resumes_next_poll() {
+    let side = slow_chain(24_000);
+    // Retarget every 16 blocks. Five fast periods give this short chain
+    // more work than ten full walks on the slow branch.
+    let params = retargeting_regtest();
+    let mut ours = vec![genesis()];
+    for height in 1..=95 {
+        let prev = ours.last().unwrap().header;
+        let bits = if height % 16 == 0 {
+            trust_issues::chain::next_work_required(
+                prev.bits,
+                ours[height - 16].header.time,
+                prev.time,
+                &params,
+            )
+        } else {
+            prev.bits
+        };
+        let mut block = mine(&prev, height as u32, vec![], 2, bits.to_consensus());
+        block.header.time = prev.time + 1;
+        while block.header.validate_pow(block.header.target()).is_err() {
+            block.header.nonce += 1;
+        }
+        ours.push(block);
+    }
+    let a = indexed_source("a", &ours);
+    let b = indexed_source("b", &side);
+    b.with(|st| st.visible = 0);
+    let node = retargeting_node(&[a, b.clone()], &side, 0);
+    node.start().await.unwrap();
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 95);
+    b.with(|st| {
+        st.visible = 24_000;
+        st.hash_at_heights = Some(Vec::new());
+    });
+    let mut last_match = 0;
+    for _ in 0..24 {
+        node.tick().await;
+        let heights = b.with(|st| std::mem::take(st.hash_at_heights.as_mut().unwrap()));
+        // Recheck the last match, then at most the interval added last poll
+        // and the next interval. Never go back over an earlier interval.
+        assert_eq!(heights.first(), Some(&last_match), "{heights:?}");
+        assert!(heights.len() <= 3, "{heights:?}");
+        assert!(
+            heights.windows(2).all(|pair| pair[0] < pair[1]),
+            "{heights:?}"
+        );
+        if heights.len() == 3 {
+            last_match = heights[1];
+        }
+        if node.with_chain(|c| c.tip_height()) == 24_000 {
+            break;
+        }
+    }
+    assert_eq!(node.with_chain(|c| c.tip_hash()), side[24_000].block_hash());
+}
+
+#[tokio::test]
+async fn a_tip_height_one_block_behind_still_allows_a_full_step() {
+    // From the shared block at 956 the advertised hash is 2017 away,
+    // but the height endpoint still reports a tip only 2016 away.
+    let (node, [a, b], honest_tip, _) = explorers_switch_branches(1100, 144, 1873, 0).await;
+    b.with(|st| st.visible = 0);
+    a.with(|st| {
+        st.tip_lie = Some(honest_tip);
+        st.visible -= 1;
+    });
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 956 + 2016);
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), honest_tip);
+}
+
+/// The advertised hash is 2017 past the fork but the height endpoint is
+/// seven blocks behind. This sends the first walk one header past its limit.
+async fn exhausted_walk() -> (
+    trust_issues::node::Node,
+    [std::sync::Arc<FakeSource>; 2],
+    bitcoin::BlockHash,
+    std::sync::Arc<trust_issues::node::ManualClock>,
+) {
+    let (node, [a, b], honest_tip, clock) = explorers_switch_branches(1100, 144, 1873, 0).await;
+    b.with(|st| st.visible = 0);
+    a.with(|st| {
+        st.tip_lie = Some(honest_tip);
+        st.visible -= 7;
+    });
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 1100);
+    assert_eq!(a.with(|st| st.header_calls), 2016);
+    (node, [a, b], honest_tip, clock)
+}
+
+#[tokio::test]
+async fn an_exhausted_walk_retries_the_same_tip_after_ten_minutes() {
+    let (node, [a, _], honest_tip, clock) = exhausted_walk().await;
+    a.with(|st| st.visible += 7);
+    clock.advance(599);
+    node.tick().await;
+    assert_eq!(a.with(|st| st.header_calls), 2016 + 6);
+    clock.advance(1);
+    node.tick().await;
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), honest_tip);
+}
+
+#[tokio::test]
+async fn another_source_can_supply_the_missing_ancestry_during_backoff() {
+    // One header left needs only the short walk. Seven needs the probes
+    // to reopen as soon as the other source has advanced our best tip.
+    for remaining in [1, 7] {
+        let (node, [_, b], honest_tip, _) = exhausted_walk().await;
+        b.with(|st| st.visible = 2973 - remaining);
+        node.tick().await;
+        assert_eq!(node.with_chain(|c| c.tip_height()), 2973 - remaining);
+        node.tick().await;
+        assert_eq!(node.with_chain(|c| c.tip_hash()), honest_tip);
+    }
+}
+
+#[tokio::test]
+async fn rotating_unreachable_tips_share_one_backoff_per_source() {
+    let (node, [a, b], _, clock) = explorers_switch_branches(1100, 144, 1875, 0).await;
+    b.with(|st| st.visible = 0);
+    let mut headers = 0;
+    let mut probes = 0;
+    for minute in 0..=190 {
+        // Interleave three unreachable tips and an already-known tip.
+        let known = minute % 4 == 3;
+        a.with(|st| {
+            st.visible = 2966;
+            st.tip_lie = Some(if known {
+                genesis().block_hash()
+            } else {
+                st.blocks[2973 + minute % 4].block_hash()
+            });
+        });
+        node.tick().await;
+        if [0, 10, 30, 70, 130, 190].contains(&minute) {
+            headers += 2016;
+            probes += 1;
+        } else if !known {
+            headers += 6;
+        }
+        assert_eq!(
+            a.with(|st| (st.header_calls, st.hash_at_calls, st.tip_height_calls)),
+            (headers, probes * 2, probes), // anchor and fallback step on each full attempt
+            "minute {minute}"
+        );
+        clock.advance(60);
+    }
+}
+
+#[tokio::test]
+async fn a_short_walk_that_adds_to_a_side_branch_clears_the_sources_backoff() {
+    let (node, [a, _], honest_tip, _) = exhausted_walk().await;
+    node.tick().await;
+    assert_eq!(a.with(|st| st.header_calls), 2016 + 6);
+    a.with(|st| st.tip_lie = Some(st.blocks[957].block_hash()));
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 1100);
+    a.with(|st| {
+        st.tip_lie = Some(honest_tip);
+        st.visible += 7;
+    });
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 2972);
+}
+
+#[tokio::test(start_paused = true)]
+async fn seven_new_headers_connect_even_when_the_height_endpoint_fails() {
+    let (node, [a, b], tip, _) = explorers_switch_branches(1100, 0, 7, 0).await;
+    b.with(|st| st.visible = 0);
+    a.with(|st| {
+        st.tip_height_error = Some(trust_issues::source::SourceError::Transport("down".into()))
+    });
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+    assert_eq!(
+        a.with(|st| (st.header_calls, st.hash_at_calls, st.tip_height_calls)),
+        (7, 1, 1)
+    );
+}
+
+#[tokio::test]
+async fn a_missing_height_endpoint_allows_multi_step_catch_up() {
+    let (node, [a, b], tip, _) = explorers_switch_branches(0, 0, 2017, 0).await;
+    b.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+    a.with(|st| st.tip_height_error = Some(SourceError::NotFound));
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 1872);
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_fallback_error_retries_after_the_source_cooldown() {
+    use std::time::Duration;
+    for during_walk in [false, true] {
+        let (node, [a, b], tip, _) = explorers_switch_branches(0, 0, 2017, 0).await;
+        b.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+        a.with(|st| st.tip_height_error = Some(SourceError::NotFound));
+        if during_walk {
+            a.with(|st| st.header_delay = Some(Duration::from_secs(2)));
+            tokio::join!(node.tick(), async {
+                // The full tip walk and the first fallback header have arrived.
+                tokio::time::sleep(Duration::from_secs(2 * 2017 + 1)).await;
+                a.with(|st| {
+                    st.fail_next.push_back(SourceError::RateLimited {
+                        retry_after: Some(60),
+                    })
+                });
+            });
+            assert_eq!(a.with(|st| st.header_calls), 2016 + 2);
+            a.with(|st| st.header_delay = None);
+            tokio::time::advance(Duration::from_secs(60)).await;
+        } else {
+            a.with(|st| {
+                st.hash_at_error = Some((
+                    1872,
+                    SourceError::Http {
+                        status: 503,
+                        body: "unavailable".into(),
+                    },
+                ));
+            });
+            node.tick().await;
+            assert_eq!(a.with(|st| st.header_calls), 2016);
+            a.with(|st| st.hash_at_error = None);
+            tokio::time::advance(trust_issues::limits::BACKOFF_START).await;
+        }
+        assert_eq!(node.with_chain(|c| c.tip_height()), 0);
+        node.tick().await;
+        assert_eq!(node.with_chain(|c| c.tip_height()), 1872);
+        node.tick().await;
+        assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+    }
+}
+
+#[tokio::test]
+async fn a_missing_header_can_be_retried_when_the_fallback_step_exists() {
+    let (node, [a, b], tip, _) = explorers_switch_branches(0, 0, 2017, 0).await;
+    b.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+    a.with(|st| {
+        st.tip_height_error = Some(SourceError::NotFound);
+        st.missing_header = Some(st.blocks[1].block_hash());
+    });
+    node.tick().await;
+    assert_eq!(a.with(|st| st.header_calls), 2016 + 1872);
+    a.with(|st| st.missing_header = None);
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 1872);
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+}
+
+#[tokio::test(start_paused = true)]
+async fn seven_new_headers_connect_when_the_first_anchor_probe_returns_503() {
+    let (node, [a, b], tip, _) = explorers_switch_branches(5000, 0, 7, 0).await;
+    b.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+    a.with(|st| {
+        st.hash_at_error = Some((
+            4856,
+            SourceError::Http {
+                status: 503,
+                body: "unavailable".into(),
+            },
+        ))
+    });
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+    assert_eq!(
+        a.with(|st| (st.header_calls, st.hash_at_calls, st.tip_height_calls)),
+        (7, 1, 0)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broken_anchor_probe_still_allows_multi_step_catch_up() {
+    let (node, [a, b], tip, _) = explorers_switch_branches(5000, 0, 2017, 0).await;
+    b.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+    a.with(|st| {
+        st.hash_at_error = Some((
+            4856,
+            SourceError::Http {
+                status: 503,
+                body: "unavailable".into(),
+            },
+        ));
+    });
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 6872);
+    assert_eq!(a.with(|st| st.header_calls), 2016 + 1872);
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broken_step_lookup_still_allows_a_walk_from_the_tip() {
+    let (node, [a, b], tip, _) = explorers_switch_branches(0, 0, 2011, 0).await;
+    b.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+    a.with(|st| {
+        st.hash_at_error = Some((
+            2011,
+            SourceError::Http {
+                status: 503,
+                body: "unavailable".into(),
+            },
+        ));
+    });
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+    assert_eq!(a.with(|st| st.header_calls), 2011);
+}
+
+#[tokio::test]
+async fn a_permanently_stale_height_still_allows_multi_step_catch_up() {
+    let (node, [a, b], tip, _) = explorers_switch_branches(0, 0, 2017, 0).await;
+    b.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+    a.with(|st| {
+        st.tip_lie = Some(tip);
+        st.visible = 2010;
+    });
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 1872);
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+}
+
+#[tokio::test]
+async fn seven_new_headers_connect_when_the_first_anchor_probe_returns_404() {
+    for checkpoint in [0, 5000] {
+        let (node, [a, b], tip, _) = explorers_switch_branches(5000, 0, 7, checkpoint).await;
+        b.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+        a.with(|st| st.hash_at_error = Some((4856.max(checkpoint), SourceError::NotFound)));
+        node.tick().await;
+        assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+        assert_eq!(a.with(|st| (st.header_calls, st.hash_at_calls)), (7, 1));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_discovery_cooldown_resumes_without_repeating_the_failed_request() {
+    use std::time::Duration;
+    for probe_fails in [true, false] {
+        let ahead = if probe_fails { 7 } else { 2017 };
+        let (node, [a, b], tip, _) = explorers_switch_branches(0, 0, ahead, 0).await;
+        b.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+        let limit = SourceError::RateLimited {
+            retry_after: Some(60),
+        };
+        a.with(|st| {
+            if probe_fails {
+                st.hash_at_error = Some((0, limit));
+            } else {
+                st.tip_height_error = Some(limit);
+            }
+        });
+        let started = tokio::time::Instant::now();
+        node.tick().await;
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert_eq!(a.with(|st| st.header_calls), 6);
+        let calls = a.with(|st| st.calls);
+        tokio::time::advance(Duration::from_secs(59)).await;
+        node.tick().await;
+        assert_eq!(a.with(|st| st.calls), calls);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        node.tick().await;
+        if probe_fails {
+            assert_eq!(a.with(|st| st.hash_at_calls), 1);
+        } else {
+            assert_eq!(node.with_chain(|c| c.tip_height()), 1872);
+            assert_eq!(a.with(|st| st.tip_height_calls), 1);
+            // The remaining 145 headers need another attempt. Its height
+            // request still gets Retry-After, then the tip walk connects.
+            node.tick().await;
+            assert_eq!(a.with(|st| st.tip_height_calls), 2);
+            tokio::time::advance(Duration::from_secs(60)).await;
+            node.tick().await;
+            assert_eq!(a.with(|st| st.tip_height_calls), 2);
+        }
+        assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+    }
+}
+
+#[tokio::test]
+async fn a_missing_header_late_in_a_step_backs_off_the_long_walk() {
+    let (node, [a, b], tip, clock) = explorers_switch_branches(0, 0, 2017, 0).await;
+    b.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+    a.with(|st| st.missing_header = Some(st.blocks[1].block_hash()));
+    node.tick().await;
+    assert_eq!(a.with(|st| st.header_calls), 6 + 2016);
+    clock.advance(599);
+    node.tick().await;
+    assert_eq!(a.with(|st| st.header_calls), 6 + 2016 + 6);
+    a.with(|st| st.missing_header = None);
+    clock.advance(1);
+    node.tick().await;
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+}
+
+#[tokio::test]
+async fn a_restored_node_counts_a_source_only_after_reaching_its_tip() {
+    use std::sync::Arc;
+    let blocks = build_chain(2017, 1);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks[..1]);
+    let new_node = || {
+        trust_issues::node::Node::new(
+            settings(Some((0, genesis().block_hash()))),
+            vec![a.clone(), b.clone()],
+            Arc::new(trust_issues::node::ManualClock::new(now_after(&blocks))),
+        )
+    };
+    let first = new_node();
+    first.start().await.unwrap();
+    let node = new_node();
+    node.load_state(&first.save_state().unwrap()).unwrap();
+    node.start().await.unwrap();
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 2016);
+    assert!(!node.is_synced());
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 2017);
+    assert!(node.is_synced());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reaching_the_advertised_tip_in_one_step_clears_the_branch_warning() {
+    for advertised_height in [2036, 2035] {
+        check_step_clears_warning(advertised_height).await;
+    }
+}
+
+async fn check_step_clears_warning(advertised_height: usize) {
+    use std::time::Duration;
+    let blocks = slow_chain(20 + 2016);
+    let a = indexed_source("a", &blocks);
+    let b = indexed_source("b", &blocks[..=20]);
+    let new_node = || retargeting_node(&[a.clone(), b.clone()], &blocks, 20);
+    let first = new_node();
+    first.start().await.unwrap();
+    let node = new_node();
+    node.load_state(&first.save_state().unwrap()).unwrap();
+    node.start().await.unwrap();
+
+    // The poll can't trace a's tip. While its vote for its own block 15
+    // is on the way, the walk below the checkpoint proves a different 15.
+    let other = fork(&blocks, 14, 2, 2);
+    a.with(|st| {
+        st.at_height.insert(15, other[15].block_hash());
+        st.tip_lie = Some(other[16].block_hash());
+    });
+    for s in [&a, &b] {
+        s.with(|st| st.hash_at_delay = Some(Duration::from_secs(1)));
+    }
+    let (answer, ()) = tokio::join!(node.deep_hash_at(15), node.tick());
+    assert_eq!(answer, Ok(blocks[15].block_hash()));
+    assert!(node.alarms().contains_key("old-block-other-branch:a"));
+    assert!(!node.is_synced());
+
+    a.with(|st| {
+        st.at_height.clear();
+        st.tip_lie = Some(blocks[advertised_height].block_hash());
+    });
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), blocks[2036].block_hash());
+    assert!(node.is_synced());
+    assert!(!node.alarms().contains_key("old-block-other-branch:a"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transport_error_partway_through_a_step_allows_the_same_tip_to_be_retried() {
+    use std::time::Duration;
+    let (node, [a, _], _, clock) = exhausted_walk().await;
+    // The source settles on a tip one full walk above the fork. Its
+    // height endpoint still names the parent. Keep this tip through the retry.
+    let tip = a.with(|st| {
+        let tip = st.blocks[2972].block_hash();
+        st.tip_lie = Some(tip);
+        st.visible = 2971;
+        tip
+    });
+    node.tick().await;
+    assert_eq!(a.with(|st| st.header_calls), 2016 + 6);
+    clock.advance(600);
+    a.with(|st| {
+        st.header_calls = 0;
+        st.hash_at_calls = 0;
+        st.header_delay = Some(Duration::from_secs(2));
+    });
+    tokio::join!(node.tick(), async {
+        // Six tip headers, two probes, then the third header from the step.
+        tokio::time::sleep(Duration::from_secs(17)).await;
+        a.with(|st| {
+            st.fail_next
+                .push_back(trust_issues::source::SourceError::Transport("down".into()))
+        });
+    });
+    assert_eq!(node.with_chain(|c| c.tip_height()), 1100);
+    assert_eq!(a.with(|st| (st.header_calls, st.hash_at_calls)), (9, 2));
+    a.with(|st| {
+        st.header_delay = None;
+        st.visible = 2972;
+    });
+    tokio::time::advance(trust_issues::limits::BACKOFF_START).await;
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), tip);
+}
+
+#[tokio::test]
+async fn an_explorer_behind_the_first_probe_can_still_connect_its_tip() {
+    let (node, [a, b], _, _) = explorers_switch_branches(1100, 400, 0, 0).await;
+    b.with(|st| st.visible = 0);
+    let tip = a.with(|st| {
+        st.visible = 800;
+        st.blocks[800].block_hash()
+    });
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.height_of(&tip)), Some(800));
 }
 
 #[tokio::test(start_paused = true)]

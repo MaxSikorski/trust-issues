@@ -1,4 +1,4 @@
-# Tor client only. Reachable from the compose backend network and nowhere else.
+# The SOCKS proxy is for the Compose backend.
 ClientOnly 1
 SocksPort 0.0.0.0:9050
 # Only the compose `backend` network (fixed subnet in compose.yaml) and the
@@ -10,3 +10,4 @@ DataDirectory /var/lib/tor
 # No ControlPort, no relay, no exit.
 Log notice stdout
 Log notice file /var/lib/tor/notice.log
+%include /etc/tor/torrc.d/

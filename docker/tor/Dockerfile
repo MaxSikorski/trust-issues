@@ -1,4 +1,4 @@
-# A minimal Tor client for Trust Issues: SOCKS proxy only, no relay, no control port.
+# A minimal Tor client for Trust Issues, with optional onion service fragments.
 #
 # Tor package choice: Debian bookworm's own `tor`, pinned to the exact version.
 # Checked 2026-11-17: bookworm and bookworm-security both carry 0.4.9.11-0+deb12u1,
@@ -35,7 +35,8 @@ COPY torrc /etc/tor/torrc
 COPY healthcheck.sh /usr/local/bin/healthcheck.sh
 
 # The package creates the unprivileged user debian-tor.
-RUN install -d -o debian-tor -g debian-tor -m 0700 /var/lib/tor
+RUN install -d -m 0755 /etc/tor/torrc.d \
+ && install -d -o debian-tor -g debian-tor -m 0700 /var/lib/tor
 USER debian-tor
 VOLUME /var/lib/tor
 EXPOSE 9050

@@ -11,7 +11,7 @@ lan=false
 
 die() { echo "$*" >&2; exit 1; }
 usage() {
-    echo 'Usage: scripts/quickstart.sh [--dir PATH] [--lan]
+    echo 'Usage: scripts/quickstart.sh [--dir PATH] [--lan|--local]
        scripts/quickstart.sh status|stop [--dir PATH]
        scripts/quickstart.sh --self-test' >&2
     exit 2
@@ -19,7 +19,7 @@ usage() {
 
 # Resolve existing ancestors before creating anything (also works on macOS).
 wallet_path() {
-    local path=$1 parent suffix=''
+    local path=$1 parent suffix='' home
     [[ $path == /* ]] || path="$(pwd -P)/$path"
     case "$path/" in
         "$repo/"*|/tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*|*/scratch*/*|*/../*)
@@ -37,9 +37,18 @@ wallet_path() {
         /|"$repo/"*|/tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*|*/scratch*/*)
             die 'Choose a permanent wallet folder outside the checkout, temp and scratch folders.' ;;
     esac
-    [[ $repo/ != "$path/"* && $path != "$HOME" ]] || die 'Choose a dedicated wallet subfolder.'
+    home=$(cd -P "$HOME" 2>/dev/null && pwd -P) || home=$HOME
+    [[ $repo/ != "$path/"* && $path != "$home" ]] || die 'Choose a dedicated wallet subfolder.'
     case "$path$repo" in *:*|*[[:cntrl:]]*) die 'Compose paths must be free of colons and control characters.' ;; esac
     printf '%s\n' "$path"
+}
+
+# Only a new, empty or earlier quickstart folder: never take over ~/Documents.
+check_wallet_contents() {
+    local dir=$1
+    [[ -d $dir ]] || return 0
+    [[ ! -f $dir/.trust-issues-quickstart ]] || return 0
+    [[ -z $(ls -A "$dir") ]] || die "$dir already has files that the quickstart didn't create. Choose a new or empty folder with --dir."
 }
 
 require_compose() {
@@ -58,7 +67,8 @@ backup() {
     local file=$1 dest
     dest="$file.bak-$(date -u +%Y%m%dT%H%M%SZ)-$$"
     while [[ -e $dest || -L $dest ]]; do dest+=.1; done
-    ln "$file" "$dest"
+    # Hard links fail on FAT/exFAT disks; a copy keeps the same content.
+    ln "$file" "$dest" 2>/dev/null || cp -p "$file" "$dest"
 }
 
 write_config() {
@@ -80,6 +90,7 @@ setup_files() {
     local name path files local_overlay="$wallet_dir/compose.electrum-local.yaml"
     mkdir -p "$wallet_dir"
     chmod 700 "$wallet_dir"
+    [[ -f $wallet_dir/.trust-issues-quickstart ]] || echo 'Created by scripts/quickstart.sh (Trust Issues, signet).' > "$wallet_dir/.trust-issues-quickstart"
     for name in tor trust-issues cln lnd; do
         path="$wallet_dir/$name"
         [[ ! -L $path ]] || die "Choose a real directory for $name instead of a symlink."
@@ -132,9 +143,15 @@ EOF
 export COMPOSE_FILE=$(printf '%q' "$files")
 export COMPOSE_PATH_SEPARATOR=:
 export COMPOSE_PROJECT_NAME=trust-issues-quickstart
+export TRUST_ISSUES_QUICKSTART_LAN=$lan
 EOF
     # Retire this file only after the new env no longer refers to it.
     if [[ $lan == true && -f $local_overlay ]]; then backup "$local_overlay"; rm "$local_overlay"; fi
+}
+
+# The mode of the last start, so a plain restart keeps --lan.
+remembered_lan() {
+    if [[ -f $1 ]] && grep -qx 'export TRUST_ISSUES_QUICKSTART_LAN=true' "$1"; then echo true; else echo false; fi
 }
 
 load_env() {
@@ -143,10 +160,13 @@ load_env() {
     source "$wallet_dir/env"
 }
 
+port_busy() { (: <>/dev/tcp/127.0.0.1/50001) 2>/dev/null; }
+
 check_resources() {
     local available
-    if (: <>/dev/tcp/127.0.0.1/50001) 2>/dev/null; then
-        echo 'Port 50001 is in use. If another app owns it, close that app before starting. A running quickstart already uses this port.' >&2
+    # Our own running forwarder owns the port on a rerun; anything else fails late.
+    if port_busy && [[ -z $(docker compose ps -q electrum-forward 2>/dev/null) ]]; then
+        die 'Port 50001 is already in use by another app (maybe another Electrum server). Stop it, then run the quickstart again.'
     fi
     available=$(df -Pk "$wallet_dir" | awk 'END {print $4}') || available=''
     if [[ ! $available =~ ^[0-9]+$ ]] || (( available < 5 * 1024 * 1024 )); then
@@ -156,12 +176,15 @@ check_resources() {
 
 prepare_mount() {
     local service=$1 account=$2 mount=$3
+    # A running service already owns its folder, and a one-off container would
+    # clash with its fixed address.
+    [[ -z $(docker compose ps -q "$service" 2>/dev/null) ]] || return 0
     # Use the IDs in the actual image, including on rootless Docker. Only change
     # the mount itself; existing wallet files and Tor keys keep their modes.
     docker compose run --rm --no-deps -T --user 0:0 --entrypoint sh "$service" -ec '
         chown "$(id -u "$1"):$(id -g "$1")" "$2"
         chmod 700 "$2"
-    ' sh "$account" "$mount" || die "Docker cannot set ownership on the $service folder. Choose a local disk shared with Docker that supports Unix permissions."
+    ' sh "$account" "$mount" || die "Docker could not prepare the $service folder (see the Docker error above). An overlapping address pool is covered under Troubleshooting in docs/try-it.md; otherwise choose a local disk shared with Docker that supports Unix permissions."
 }
 
 logs_hint() {
@@ -206,13 +229,21 @@ start_services() (
 )
 
 print_tip() {
-    local reply result='"result"[[:space:]]*:[[:space:]]*\{[^{}]*"height"[[:space:]]*:[[:space:]]*([0-9]+)[[:space:]]*[,}]'
+    local reply pid watchdog result='"result"[[:space:]]*:[[:space:]]*\{[^{}]*"height"[[:space:]]*:[[:space:]]*([0-9]+)[[:space:]]*[,}]'
     if ! command -v nc >/dev/null; then
         echo 'Skipping the Electrum tip query because nc is unavailable. See tip.height in the status below.'
         return
     fi
-    reply=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"blockchain.headers.subscribe","params":[]}' |
-        nc -w 3 127.0.0.1 50001 2>/dev/null) || reply=''
+    # Some nc builds (ncat) only time out the connect; cut a hung query off.
+    reply=$(
+        printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"blockchain.headers.subscribe","params":[]}' |
+            nc -w 3 127.0.0.1 50001 2>/dev/null &
+        pid=$!
+        ( command sleep "${tip_timeout:-5}"; kill "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+        watchdog=$!
+        wait "$pid" || true
+        kill "$watchdog" 2>/dev/null || true
+    ) || reply=''
     if [[ ${reply%%$'\n'*} =~ $result ]]; then
         echo "Electrum signet tip height: ${BASH_REMATCH[1]}"
     else
@@ -245,27 +276,42 @@ print_status() {
 }
 
 main() {
-    local action=start dir_set=false
+    local action=start dir_set=false lan_flag=''
     if [[ $# == 1 && $1 == --self-test ]]; then self_test; return; fi
     while (( $# )); do
         case $1 in
             --dir) [[ $dir_set == false && $# -ge 2 && -n $2 && $2 != --* ]] || usage
                 wallet_dir=$2; dir_set=true; shift ;;
-            --lan) [[ $lan == false ]] || usage; lan=true ;;
+            --lan|--local) [[ -z $lan_flag ]] || usage; lan_flag=$1 ;;
             status|stop) [[ $action == start ]] || usage; action=$1 ;;
             *) usage ;;
         esac
         shift
     done
-    [[ $action == start || $lan == false ]] || usage
+    [[ $action == start || -z $lan_flag ]] || usage
+    if [[ $(id -u) == 0 && $dir_set == false ]]; then
+        # shellcheck disable=SC2016 # The user types $USER; it must stay literal.
+        die 'Please run this as your normal user, not with sudo. On Linux, add yourself to the docker group (sudo usermod -aG docker "$USER", then log out and in) or use rootless Docker.'
+    fi
     [[ -f $repo/compose.yaml && -f $repo/examples/compose.electrum.yaml ]] ||
         die 'Cannot find the Trust Issues Compose files. Run the script from a complete git checkout.'
     wallet_dir=$(wallet_path "$wallet_dir")
+    [[ $action != start ]] || check_wallet_contents "$wallet_dir"
     require_compose
     if [[ $action != start ]]; then
         load_env
         if [[ $action == stop ]]; then docker compose stop; else print_status; fi
         return
+    fi
+    case $lan_flag in
+        --lan) lan=true ;;
+        --local) lan=false ;;
+        *) lan=$(remembered_lan "$wallet_dir/env") ;;
+    esac
+    if [[ $lan == true ]]; then
+        echo 'Electrum will listen on every network this computer is on (--lan). Use --local to go back to this computer only.'
+    else
+        echo 'Electrum will listen on this computer only (127.0.0.1:50001). Use --lan to reach it from your home network.'
     fi
     setup_files
     load_env
@@ -279,7 +325,7 @@ main() {
     echo 'Synced.'
     print_tip
     echo 'Compare the latest block height at https://mempool.space/signet'
-    print_status
+    print_status || echo 'The node is synced; try scripts/quickstart.sh status again in a minute.'
     echo 'Next: level 2 in docs/try-it.md'
     echo 'Sparrow on signet: Private Electrum, 127.0.0.1, port 50001, TCP, SSL off.'
     printf 'For Docker Compose commands from any directory:\n  source %q\n' "$wallet_dir/env"
@@ -344,6 +390,32 @@ self_test() (
     backups=("$wallet_dir"/compose.electrum-local.yaml.bak-*)
     [[ -f ${backups[0]} ]] || die 'FAIL retired overlay backup'
     echo 'PASS rerun preserves the previous file and LAN mode retires the loopback overlay'
+
+    # Review findings (2026-12-01): each was a failing case before its fix.
+    mkdir -p "$fixture/full" "$fixture/marked" "$fixture/empty"
+    echo keep > "$fixture/full/important.txt"
+    : > "$fixture/marked/.trust-issues-quickstart"
+    if (check_wallet_contents "$fixture/full") >"$fixture/out" 2>&1; then die 'FAIL non-empty foreign folder accepted'; fi
+    grep -q 'already has files' "$fixture/out" || die 'FAIL foreign folder message'
+    check_wallet_contents "$fixture/marked"
+    check_wallet_contents "$fixture/empty"
+    check_wallet_contents "$fixture/does-not-exist"
+    [[ -f "$fixture/wallet with spaces/.trust-issues-quickstart" ]] || die 'FAIL marker not written'
+    id() { [[ $1 == -u ]] && echo 0; }
+    rc=0; (main) >"$fixture/out" 2>&1 || rc=$?
+    if [[ $rc != 1 ]] || ! grep -q 'docker group' "$fixture/out"; then die 'FAIL root without --dir accepted'; fi
+    unset -f id
+    ln() { return 1; }
+    printf 'old\n' > "$fixture/bk"
+    backup "$fixture/bk"
+    unset -f ln
+    backups=("$fixture"/bk.bak-*)
+    [[ $(cat "${backups[0]}") == old ]] || die 'FAIL backup without hard links'
+    nc() { cat >/dev/null; exec sleep 30; }
+    tip_timeout=1
+    [[ $(print_tip) == 'Could not read an Electrum tip.'* ]] || die 'FAIL hanging nc not cut off'
+    unset -f nc
+    echo 'PASS foreign folders refused, marker kept, root refused, backup without hard links, hanging nc cut off'
 
     docker() {
         case "$*" in
@@ -426,6 +498,37 @@ self_test() (
     done
     echo 'PASS authenticated GET /status, JSON body and private credentials on success and refusal'
 
+    # Rerun while running: no one-off container; a foreign port owner stops us early.
+    local running=yes
+    docker() {
+        case "$*" in
+            'compose ps -q tor'|'compose ps -q trust-issues') [[ $running == yes ]] && echo abc123 ;;
+            'compose ps -q electrum-forward') [[ $running == yes ]] && echo def456 ;;
+            'compose run '*) return 1 ;;
+            *) return 1 ;;
+        esac
+        return 0
+    }
+    prepare_mount trust-issues trustissues /data
+    port_busy() { return 0; }
+    df() { printf 'Filesystem 1024-blocks Used Available\nx 1 1 99999999\n'; }
+    check_resources
+    running=no
+    if (check_resources) >"$fixture/out" 2>&1; then die 'FAIL foreign port owner accepted'; fi
+    grep -q 'Port 50001 is already in use' "$fixture/out" || die 'FAIL port message'
+    if (prepare_mount tor debian-tor /var/lib/tor) >"$fixture/out" 2>&1; then die 'FAIL failed prepare accepted'; fi
+    grep -q 'see the Docker error above' "$fixture/out" || die 'FAIL prepare message'
+    unset -f port_busy df
+    echo 'PASS rerun while running skips the one-off container, foreign port owner stops early, honest Docker errors'
+
+    # --lan is remembered by later plain starts; --local turns it off again.
+    lan=false; lan_flag=''
+    printf 'export COMPOSE_FILE=x\nexport TRUST_ISSUES_QUICKSTART_LAN=true\n' > "$fixture/env-lan"
+    [[ $(remembered_lan "$fixture/env-lan") == true ]] || die 'FAIL LAN mode forgotten'
+    printf 'export COMPOSE_FILE=x\n' > "$fixture/env-local"
+    [[ $(remembered_lan "$fixture/env-local") == false && $(remembered_lan "$fixture/nope") == false ]] || die 'FAIL LAN default'
+    echo 'PASS LAN mode remembered across plain restarts'
+
     # Drive the public start/status/stop dispatcher. Only the test maps an
     # accepted folder to the temporary filesystem and skips the host TCP probe.
     wallet_path() { printf '%s\n' "$fixture/wallet with spaces"; }
@@ -448,7 +551,7 @@ self_test() (
         esac
     }
     nc() { cat >/dev/null; echo '{"result":{"height":12345}}'; }
-    (main --dir "$wallet_dir") > "$fixture/out"
+    (main --dir "$wallet_dir" --local) > "$fixture/out"
     grep -q '^Electrum signet tip height: 12345$' "$fixture/out"
     grep -q '^Next: level 2 in docs/try-it.md' "$fixture/out"
     unset COMPOSE_PROJECT_NAME COMPOSE_FILE

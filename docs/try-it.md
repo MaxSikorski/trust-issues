@@ -61,7 +61,7 @@ docker compose ps
 
 Look for Tor and Trust Issues marked **healthy** and the Electrum forwarder running with port **50001** on **127.0.0.1**. The Compose project is called `trust-issues-quickstart`.
 
-Level 2 uses the default port on this computer. The optional `--lan` flag publishes Electrum on every host interface, including VPN connections. Anyone who can reach that port can use it without a password. Use that option only on a trusted network. The Electrum overlay also creates a Tor onion address in either mode.
+Level 2 uses the default port on this computer. The optional `--lan` flag publishes Electrum on every host interface, including VPN connections. The quickstart remembers `--lan` on later starts; `--local` switches back to this computer only. Anyone who can reach that port can use it without a password. Use that option only on a trusted network. The Electrum overlay also creates a Tor onion address in either mode.
 
 The private folder holds Tor's keys in `tor`, the node's saved chain and login in `trust-issues`, and folders named `cln` and `lnd` for later. Sparrow stores its wallet separately. Keep the checkout too. The settings refer back to its Compose files.
 
@@ -73,19 +73,21 @@ scripts/quickstart.sh --dir "$HOME/wallets/meetup-signet"
 
 ### Remove this setup
 
-To remove the quickstart containers, networks and locally built project images, first source its settings as shown above, then run:
+First stop and remove the quickstart's containers and images. Run this from the checkout, in one terminal:
 
 ```bash
-docker compose down --rmi local
+source "$HOME/trust-issues-signet/env" && docker compose down --rmi local
 ```
 
-To erase the saved node state, Tor keys, settings, backups and any Lightning wallets in the default folder, check the folder name first. Back up anything you want to keep. Some files belong to Docker's service users, so your computer may ask for your login password. If you chose a custom folder, substitute its exact path.
+If you tried Level 3, back up anything you want to keep first, such as an LND wallet's `channel.backup`. Docker created some of these files, so they may need `sudo` to copy.
+
+Then remove only what the quickstart created in its folder. This leaves anything else alone and stops with an error if the folder holds something unexpected. Docker owns some of these files, so your computer may ask for your login password. If you chose a custom folder, use its exact path instead.
 
 ```bash
-sudo rm -r -- "$HOME/trust-issues-signet"
+cd "$HOME/trust-issues-signet" && sudo rm -rf -- tor trust-issues cln lnd env compose.override.yaml* compose.electrum-local.yaml* .quickstart.* .trust-issues-quickstart && cd .. && rmdir trust-issues-signet
 ```
 
-You can now delete the downloaded checkout using Finder or your file manager and close this terminal. If you also want to erase the practice wallet from Level 2, delete that wallet separately in Sparrow.
+You can now delete the downloaded checkout using Finder or your file manager. If you also want to erase the practice wallet from Level 2, delete that wallet separately in Sparrow.
 
 ## Level 2 · My wallet on it
 
@@ -100,7 +102,7 @@ You can now delete the downloaded checkout using Finder or your file manager and
    **Linux**
 
    ```bash
-   Sparrow -n signet
+   /opt/sparrow/bin/Sparrow -n signet
    ```
 
 2. In Sparrow's signet window, choose **Configure Server** in the welcome screen, or open **Settings → Server**. Select **Private Electrum**, enter **127.0.0.1** as the host and **50001** as the port. Use **TCP** with **SSL off** and leave the proxy off for this local connection. Click **Test Connection**. Look for a successful connection to your server. Close settings and turn on the connection switch at the bottom right if Sparrow is offline.

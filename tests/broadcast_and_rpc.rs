@@ -3019,3 +3019,47 @@ fn hybrid_requires_permission_and_the_same_runtime() {
         assert_eq!(pair.posts(), [2, 2]);
     }
 }
+
+#[tokio::test]
+async fn raspiblitz_stop_in_a_batch_answers_everything_before_shutting_down() {
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use futures::StreamExt;
+    use http::basic;
+    use tower::ServiceExt;
+
+    let node = Arc::new(Node::new(
+        settings(None),
+        vec![],
+        Arc::new(ManualClock::new(1)),
+    ));
+    let app = router(
+        node.clone(),
+        Auth {
+            cookie_password: "c00k1e".into(),
+            user: None,
+            password: None,
+        },
+    );
+    let mut shutdown = std::pin::pin!(node.wait_for_shutdown());
+    let request = Request::post("/")
+        .header(header::AUTHORIZATION, basic(b"__cookie__:c00k1e"))
+        .body(Body::from(
+            r#"[{"id":1,"method":"stop"},{"id":2,"method":"uptime"}]"#,
+        ))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    let mut stream = response.into_body().into_data_stream();
+    let reply: Value = serde_json::from_slice(&stream.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(reply[0]["result"], "Bitcoin Core stopping");
+    assert_eq!(reply[1]["id"], 2);
+    assert!(
+        reply[1]["result"].is_u64(),
+        "the sibling call is answered too"
+    );
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    assert!(stream.next().await.is_none());
+    assert!(futures::poll!(&mut shutdown).is_ready());
+}

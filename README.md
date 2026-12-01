@@ -80,7 +80,9 @@ Then point LND (`bitcoind.rpchost=127.0.0.1:38332`, `bitcoind.rpccookie=<data_di
 
 **Old blocks:** LND's wallet looks up blocks from long before Trust Issues's starting point (it searches from block 0 for its "birthday"). For those, two explorers must agree on the block, its header must check out, and a disagreement is refused and reported. That's cross-checked, not proven like the chain from the starting point on, so they're reported with 0 confirmations. The tip, which keeps your channels safe, always comes from the proven chain.
 
-For local Electrum clients, uncomment `electrum_bind = "127.0.0.1:50001"` in the signet config. Address history and home LAN wallet setup come later.
+For a signet Electrum wallet on the same machine, uncomment `electrum_bind = "127.0.0.1:50001"` in the signet config. For a wallet on your trusted home LAN, set the host part to the node’s private LAN IP and restart Trust Issues. In the wallet’s Electrum settings, enter that IP, select TCP, set port `50001`, and connect. The listener has no password.
+
+For address history, Trust Issues asks its configured explorers for each wallet scripthash. Each address lookup uses a fresh Tor circuit per explorer. Explorers still see the requested scripthash. Two explorers at our current tip must finish their lists before the wallet gets a balance. A pending payment or spend also needs two independent mempool reports and verified funding outputs. Trust Issues checks transaction bytes, matching outputs and spends, and confirmation proofs, and checks subscribed addresses again when the tip changes. So an incoming unconfirmed payment shows up in the wallet when the next block arrives, or when you refresh the wallet.
 
 ## Run it with Docker
 This starts Tor, Trust Issues and one Lightning node together. It's signet only.

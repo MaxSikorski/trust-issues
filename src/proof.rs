@@ -197,13 +197,41 @@ pub fn verify_block_for(
 /// Decode a raw transaction and check it is the one `expected` names.
 pub fn verify_tx(raw: &[u8], expected: Txid) -> Result<Transaction, ProofError> {
     let tx: Transaction = deserialize(raw).map_err(|_| ProofError::Undecodable)?;
-    if tx.base_size() == 64 {
-        return Err(ProofError::SuspiciousSize);
-    }
     if tx.compute_txid() != expected {
         return Err(ProofError::WrongHash);
     }
+    if tx.base_size() == 64 {
+        return Err(ProofError::SuspiciousSize);
+    }
     Ok(tx)
+}
+
+/// Electrum-style merkle branch for the transaction at `pos`.
+pub fn merkle_branch(block: &Block, pos: usize) -> Vec<TxMerkleNode> {
+    let mut level: Vec<[u8; 32]> = block
+        .txdata
+        .iter()
+        .map(|t| t.compute_txid().to_byte_array())
+        .collect();
+    let mut idx = pos;
+    let mut branch = Vec::new();
+    while level.len() > 1 {
+        if level.len() % 2 == 1 {
+            level.push(*level.last().expect("non-empty"));
+        }
+        branch.push(TxMerkleNode::from_byte_array(level[idx ^ 1]));
+        level = level
+            .chunks(2)
+            .map(|p| {
+                let mut buf = [0u8; 64];
+                buf[..32].copy_from_slice(&p[0]);
+                buf[32..].copy_from_slice(&p[1]);
+                sha256d::Hash::hash(&buf).to_byte_array()
+            })
+            .collect();
+        idx /= 2;
+    }
+    branch
 }
 
 /// Check an Electrum-style merkle branch: `txid` at position `pos` in a block

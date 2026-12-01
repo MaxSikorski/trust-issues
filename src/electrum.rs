@@ -1,23 +1,26 @@
 //! Electrum 1.4 over newline-delimited JSON-RPC on a private TCP connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bitcoin::consensus::encode::serialize_hex;
+use bitcoin::hex::FromHex;
 use bitcoin::{BlockHash, Txid};
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, sleep_until, timeout_at};
 use tracing::{debug, warn};
 
 use crate::fees;
-use crate::node::{Node, RpcError, explorers_busy, header_hex};
+use crate::node::{HistoryPin, Node, RpcError, explorers_busy, header_hex};
 use crate::rpc::{RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR};
 
 const SERVER: &str = concat!("Trust Issues ", env!("CARGO_PKG_VERSION"));
@@ -25,6 +28,8 @@ const MAX_LINE: usize = 512 * 1024;
 const MAX_BATCH: usize = 100;
 const MAX_CONNECTIONS: usize = 16;
 const MAX_HEADERS: u32 = 2016;
+pub(crate) const MAX_TOTAL_SUBSCRIPTIONS: usize = 5000;
+const SCRIPT_SUBSCRIBE: &str = "blockchain.scripthash.subscribe";
 const SUBSCRIBE: &str = "blockchain.headers.subscribe";
 
 pub fn peer_allowed(ip: IpAddr) -> bool {
@@ -114,7 +119,69 @@ pub async fn run(listener: TcpListener, node: Arc<Node>) {
     }
 }
 
+struct Subscription {
+    refreshed: u64,
+    last_failed_tip: Option<u64>,
+    failures: u8,
+    yield_next_tip: bool,
+    wire: String,
+    v2: bool,
+    status: Option<String>,
+    generation: u64,
+    _slot: (OwnedSemaphorePermit, HistoryPin),
+}
+
+impl Subscription {
+    /// A failed refresh retains its priority through the next two tips.
+    fn advance_after_refresh(
+        &mut self,
+        success: bool,
+        attempted_tip: u64,
+        current_tip: u64,
+    ) -> bool {
+        if success {
+            self.failures = 0;
+            self.last_failed_tip = None;
+            return true;
+        }
+        if self.last_failed_tip == Some(attempted_tip) {
+            return false;
+        }
+        if self.last_failed_tip.and_then(|n| n.checked_add(1)) != Some(attempted_tip) {
+            self.failures = 0;
+        }
+        self.last_failed_tip = Some(attempted_tip);
+        self.failures += 1;
+        if self.failures < 3 {
+            return false;
+        }
+        self.failures = 0;
+        // If the next queue already exists the caller moves us to its back now.
+        self.yield_next_tip = attempted_tip == current_tip;
+        true
+    }
+}
+
+fn reserve_subscription(
+    slots: &Arc<Semaphore>,
+    count: usize,
+) -> Result<OwnedSemaphorePermit, RpcError> {
+    let full = || RpcError::new(1, "address subscription limit reached");
+    if count >= 1000 {
+        return Err(full());
+    }
+    slots.clone().try_acquire_owned().map_err(|_| full())
+}
+
+fn parse_scripthash(wire: &str) -> Result<[u8; 32], RpcError> {
+    let mut hash = <[u8; 32]>::from_hex(wire).map_err(|_| bad_params())?;
+    hash.reverse();
+    Ok(hash)
+}
+
 struct Session {
+    scripts: HashMap<[u8; 32], Subscription>,
+    generation: u64,
     version_seen: bool,
     close: bool,
     last_header: Option<BlockHash>,
@@ -142,6 +209,8 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     let mut session = Session {
+        scripts: HashMap::new(),
+        generation: 0,
         version_seen: false,
         close: false,
         last_header: None,
@@ -150,27 +219,76 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let mut timer = tokio::time::interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut last_tip = node.with_chain(|c| c.tip_hash());
+    let mut tip_number = 0u64;
+    let mut queue = VecDeque::new();
+    // At most one refresh per connection. Poll it beside the reader so a slow
+    // explorer cannot hold up pings, unsubscribes, partial frames or EOF.
+    let mut refresh = FuturesUnordered::new();
     while !session.close {
         let mut deadline = session.idle_at;
         loop {
+            if refresh.is_empty() {
+                while let Some(sh) = queue.pop_front() {
+                    let Some(sub) = session.scripts.get(&sh) else {
+                        continue;
+                    };
+                    let generation = sub.generation;
+                    refresh.push(async move {
+                        let _turn = node.subscription_refresh.lock().await;
+                        (
+                            sh,
+                            generation,
+                            tip_number,
+                            node.scripthash_history(sh).await.map(|h| h.status()),
+                        )
+                    });
+                    break;
+                }
+            }
             tokio::select! {
                 biased;
                 _ = sleep_until(deadline) => return Ok(()),
-                _ = timer.tick(), if session.last_header.is_some() => {
+                _ = timer.tick(), if session.last_header.is_some() || !session.scripts.is_empty() => {
+                    let tip_hash = node.with_chain(|c| c.tip_hash());
+                    if tip_hash != last_tip {
+                        tip_number += 1;
+                        let mut order: Vec<_> = session.scripts.iter_mut().map(|(&sh, sub)| {
+                            (std::mem::take(&mut sub.yield_next_tip), sub.refreshed, sh)
+                        }).collect();
+                        order.sort_unstable();
+                        queue = order.into_iter().map(|(_, _, sh)| sh).collect();
+                        last_tip = tip_hash;
+                    }
                     let changed = node.with_chain(|chain| {
-                        (Some(chain.tip_hash()) != session.last_header).then(|| {
+                        session.last_header.is_some_and(|h| h != chain.tip_hash()).then(|| {
                             (chain.tip_hash(), header_at_tip(chain))
                         })
                     });
                     if let Some((hash, tip)) = changed {
-                        let mut note = json!({"method": SUBSCRIBE, "params": [tip]});
-                        if session.subscriber_v2 {
-                            note["jsonrpc"] = json!("2.0");
-                        } else {
-                            note["id"] = Value::Null;
-                        }
+                        let note = notification(SUBSCRIBE, json!([tip]), session.subscriber_v2);
                         write_reply(&mut writer, b"", Some(&note), b"\n", deadline).await?;
                         session.last_header = Some(hash);
+                    }
+                }
+                Some(result) = refresh.next(), if !refresh.is_empty() => {
+                    let (sh, generation, attempted_tip, answer) = result;
+                    let Some(sub) = session.scripts.get_mut(&sh) else { continue };
+                    if generation != sub.generation { continue; }
+                    let current = attempted_tip == tip_number && node.with_chain(|c| c.tip_hash()) == last_tip;
+                    if (answer.is_err() || current)
+                        && sub.advance_after_refresh(answer.is_ok(), attempted_tip, tip_number) {
+                        session.generation += 1;
+                        sub.refreshed = session.generation;
+                        if let Some(at) = queue.iter().position(|&id| id == sh) {
+                            queue.remove(at);
+                            queue.push_back(sh);
+                        }
+                    }
+                    if let Ok(status) = answer && current && status != sub.status {
+                        let note = notification(SCRIPT_SUBSCRIBE, json!([sub.wire, status]), sub.v2);
+                        write_reply(&mut writer, b"", Some(&note), b"\n", deadline).await?;
+                        sub.status = status;
                     }
                 }
                 chunk = reader.fill_buf() => {
@@ -194,6 +312,14 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
         recycle_line(&mut line);
     }
     Ok(())
+}
+
+fn notification(method: &str, params: Value, v2: bool) -> Value {
+    if v2 {
+        json!({"jsonrpc":"2.0","method":method,"params":params})
+    } else {
+        json!({"id":null,"method":method,"params":params})
+    }
 }
 
 fn header_at_tip(chain: &crate::chain::HeaderChain) -> Value {
@@ -528,11 +654,63 @@ impl Session {
             | "blockchain.scripthash.get_mempool"
             | "blockchain.scripthash.get_balance"
             | "blockchain.scripthash.listunspent"
-            | "blockchain.scripthash.subscribe"
-            | "blockchain.scripthash.unsubscribe" => Err(RpcError::new(
-                1,
-                "address lookups are coming in the next version",
-            )),
+            | SCRIPT_SUBSCRIBE
+            | "blockchain.scripthash.unsubscribe" => {
+                let wire = arg(0, "scripthash")
+                    .and_then(Value::as_str)
+                    .ok_or_else(bad_params)?;
+                let sh = parse_scripthash(wire)?;
+                if method == "blockchain.scripthash.unsubscribe" {
+                    return Ok(json!(self.scripts.remove(&sh).is_some()));
+                }
+                chain_ready(node)?;
+                // Reserving before the lookup enforces both caps across concurrent clients.
+                // A failed or cancelled lookup releases the reservation automatically.
+                let slot = if method == SCRIPT_SUBSCRIBE && !self.scripts.contains_key(&sh) {
+                    let permit =
+                        reserve_subscription(&node.subscription_slots, self.scripts.len())?;
+                    Some((permit, node.pin_history(sh)))
+                } else {
+                    None
+                };
+                let history = node.scripthash_history(sh).await?;
+                match method {
+                    "blockchain.scripthash.get_history" => Ok(history.history()),
+                    "blockchain.scripthash.get_mempool" => Ok(history.mempool()),
+                    "blockchain.scripthash.get_balance" => Ok(history.balance()),
+                    "blockchain.scripthash.listunspent" => Ok(history.unspent()),
+                    _ => {
+                        let status = history.status();
+                        self.generation += 1;
+                        if let Some(slot) = slot {
+                            self.scripts.insert(
+                                sh,
+                                Subscription {
+                                    refreshed: self.generation,
+                                    last_failed_tip: None,
+                                    failures: 0,
+                                    yield_next_tip: false,
+                                    wire: wire.into(),
+                                    status: status.clone(),
+                                    v2,
+                                    generation: self.generation,
+                                    _slot: slot,
+                                },
+                            );
+                        } else if let Some(sub) = self.scripts.get_mut(&sh) {
+                            sub.status = status.clone();
+                            sub.v2 = v2;
+                            sub.wire = wire.into();
+                            sub.generation = self.generation;
+                            sub.refreshed = self.generation;
+                            sub.last_failed_tip = None;
+                            sub.failures = 0;
+                            sub.yield_next_tip = false;
+                        }
+                        Ok(json!(status))
+                    }
+                }
+            }
             _ => Err(RpcError::new(RPC_METHOD_NOT_FOUND, "unknown method")),
         }
     }
@@ -629,6 +807,22 @@ fn recycle_line(line: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p2wpkh_scripthash_reverses_the_electrum_wire_bytes_once() {
+        use bitcoin::hashes::{Hash, sha256};
+        let script = crate::demo::fakes::p2wpkh_like(7);
+        let digest = sha256::Hash::hash(script.as_bytes());
+        assert_eq!(
+            digest.to_string(),
+            "0ea2d48fdf09b1521eba65fa69ce789da92c0eebd5089508cbaa977032da3209"
+        );
+        let wire = "0932da327097aacb089508d5eb0e2ca99d78ce69fa65ba1e52b109df8fd4a20e";
+        assert_eq!(parse_scripthash(wire).unwrap(), digest.to_byte_array());
+        for bad in [&wire[1..], &format!("{wire}0"), &"zz".repeat(32)] {
+            assert!(parse_scripthash(bad).is_err());
+        }
+    }
 
     #[test]
     fn large_frame_storage_is_released_before_the_next_read() {

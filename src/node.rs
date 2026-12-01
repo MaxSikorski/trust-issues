@@ -31,7 +31,13 @@ use crate::source::{FeeMap, MerkleProof, Source, SourceError, TxStatus};
 #[cfg(feature = "server")]
 mod electrum;
 #[cfg(feature = "server")]
+mod history;
+#[cfg(feature = "server")]
 pub(crate) use electrum::busy as explorers_busy;
+#[cfg(feature = "server")]
+pub use history::History;
+#[cfg(feature = "server")]
+pub(crate) use history::HistoryPin;
 
 /// How deep below the agreed tip a bootstrap checkpoint is taken.
 pub const BOOTSTRAP_DEPTH: u32 = 6;
@@ -98,6 +104,8 @@ const BROADCAST_EARLY_ANSWER_SECS: u64 = 55;
 const MAX_BROADCAST_DRAINS: u32 = 16;
 const BROADCAST_WATCH_DEPTH: u32 = 6;
 const BROADCAST_SCAN_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(feature = "server")]
+const RECENT_BLOCKS: u32 = 6;
 pub const BLOCK_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Sources needed for "synced", for "unspent", and to count a broadcast as seen.
 pub const MIN_AGREEING: usize = 2;
@@ -601,12 +609,41 @@ struct BlockCache {
     map: HashMap<BlockHash, Arc<Vec<u8>>>,
     order: VecDeque<BlockHash>,
     bytes: usize,
+    recent: Vec<BlockHash>,
+    recent_depth: usize,
 }
 
 impl BlockCache {
     fn get(&self, h: &BlockHash) -> Option<Arc<Vec<u8>>> {
         self.map.get(h).cloned()
     }
+    #[cfg(feature = "server")]
+    fn pin_recent(&mut self, chain: &HeaderChain) {
+        let tip = chain.tip_height();
+        let heights = tip.saturating_sub(RECENT_BLOCKS - 1)..=tip;
+        self.recent_depth = (tip - *heights.start() + 1) as usize;
+        self.recent = heights
+            .rev()
+            .map_while(|h| chain.hash_at(h).or_else(|| chain.proven_hash_below(h)))
+            .collect();
+        self.extend_pins();
+    }
+
+    // At a fresh checkpoint the node may know only the hash of its parent.
+    // Each verified body authenticates the next hash further back.
+    fn extend_pins(&mut self) {
+        while self.recent.len() < self.recent_depth {
+            let Some(raw) = self.recent.last().and_then(|h| self.map.get(h)) else {
+                break;
+            };
+            let Ok((header, _)) = bitcoin::consensus::encode::deserialize_partial::<Header>(raw)
+            else {
+                break;
+            };
+            self.recent.push(header.prev_blockhash);
+        }
+    }
+
     fn insert(&mut self, h: BlockHash, raw: Arc<Vec<u8>>) {
         if self.map.contains_key(&h) {
             return;
@@ -614,10 +651,14 @@ impl BlockCache {
         self.bytes += raw.len();
         self.map.insert(h, raw);
         self.order.push_back(h);
+        self.extend_pins();
         while self.bytes > BLOCK_CACHE_BYTES {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
+            let at = self
+                .order
+                .iter()
+                .position(|h| !self.recent.contains(h))
+                .expect("six verified blocks fit in the cache");
+            let old = self.order.remove(at).expect("cache order");
             if let Some(r) = self.map.remove(&old) {
                 self.bytes -= r.len();
             }
@@ -647,6 +688,16 @@ pub struct Node {
     #[cfg(feature = "server")]
     pub(crate) electrum_connections: Mutex<crate::electrum::Connections>,
     #[cfg(feature = "server")]
+    pub(crate) subscription_slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "server")]
+    pub(crate) subscription_refresh: tokio::sync::Mutex<()>,
+    #[cfg(feature = "server")]
+    /// The chain lock and history cache mutex must never nest in either order.
+    /// Snapshot chain membership and release the lock before updating history.
+    history_cache: Arc<Mutex<history::Cache>>,
+    #[cfg(feature = "server")]
+    history_omissions: Mutex<history::OmissionAlarms>,
+    #[cfg(feature = "server")]
     electrum_slots: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "server")]
     electrum_relays: Mutex<HashMap<Txid, electrum::Relay>>,
@@ -656,6 +707,8 @@ pub struct Node {
     chain: RwLock<HeaderChain>,
     ready: AtomicBool,
     blocks: Mutex<BlockCache>,
+    #[cfg(feature = "server")]
+    recent_changed: std::sync::OnceLock<tokio::sync::Notify>,
     pending: Mutex<BTreeMap<Txid, Pending>>,
     // Shares explicit sends while there is no pending entry (before the first
     // acceptance, or when expiry finishes before an overlapping renewal).
@@ -796,7 +849,7 @@ enum BlockDispatch<'a> {
     Ordinary,
     Old(&'a OldBlockDeadline),
     #[cfg(feature = "server")]
-    Electrum,
+    Electrum(Arc<dyn Source>),
 }
 
 enum Fetched {
@@ -804,7 +857,7 @@ enum Fetched {
     Verified(Arc<Vec<u8>>),
     /// The source didn't supply it (not found, down, rate-limited).
     Missing,
-    /// The source served something provably false and is marked bad.
+    /// The source served something provably false.
     Lied,
     /// A real copy of the block, but we can't judge its signet signature.
     Unjudged(String),
@@ -1019,6 +1072,16 @@ impl Node {
             #[cfg(feature = "server")]
             electrum_connections: Default::default(),
             #[cfg(feature = "server")]
+            subscription_slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::electrum::MAX_TOTAL_SUBSCRIPTIONS,
+            )),
+            #[cfg(feature = "server")]
+            subscription_refresh: Default::default(),
+            #[cfg(feature = "server")]
+            history_omissions: Default::default(),
+            #[cfg(feature = "server")]
+            history_cache: Default::default(),
+            #[cfg(feature = "server")]
             electrum_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             #[cfg(feature = "server")]
             electrum_relays: Default::default(),
@@ -1028,6 +1091,8 @@ impl Node {
             sources: handles,
             ready: AtomicBool::new(false),
             blocks: Mutex::new(BlockCache::default()),
+            #[cfg(feature = "server")]
+            recent_changed: Default::default(),
             pending: Mutex::new(BTreeMap::new()),
             starting_posts: Default::default(),
             #[cfg(feature = "server")]
@@ -1650,18 +1715,23 @@ impl Node {
         if !token.dispatch(deadline)? {
             return futures::future::pending().await;
         }
-        self.dispatched(i, f).await
+        self.dispatched(i, None, f).await
     }
 
-    // Both admission paths record the same health, cooldown and backoff outcomes.
+    // A circuit-local failure cannot establish failure of the ordinary route.
     async fn dispatched<T, Fut: Future<Output = Result<T, SourceError>>>(
         &self,
         i: usize,
+        session: Option<Arc<dyn Source>>,
         f: impl FnOnce(Arc<dyn Source>) -> Fut,
     ) -> Result<T, SourceError> {
         let h = &self.sources[i];
-        let res = f(h.source.clone()).await;
+        let isolated = session.is_some();
+        let res = f(session.unwrap_or_else(|| h.source.clone())).await;
         self.mark_progress();
+        if isolated && !matches!(res, Err(SourceError::RateLimited { .. })) {
+            return res;
+        }
         let now = self.clock.now();
         let mut st = lock(&h.state);
         match &res {
@@ -1670,13 +1740,17 @@ impl Node {
                 st.last_ok = Some(now);
             }
             Err(e @ SourceError::RateLimited { retry_after }) => {
-                st.failures += 1;
+                let failures = st.failures.saturating_add(1);
+                if !isolated {
+                    st.failures = failures;
+                    st.last_error = Some(e.to_string());
+                }
                 let d = retry_after
+                    .filter(|&s| s > 0)
                     .map(Duration::from_secs)
-                    .unwrap_or_else(|| backoff(st.failures, (self.settings.jitter)()))
+                    .unwrap_or_else(|| backoff(failures, (self.settings.jitter)()))
                     .min(BACKOFF_CAP);
                 st.cooling_until = st.cooling_until.max(Some(Instant::now() + d));
-                st.last_error = Some(e.to_string());
                 warn!(source = %h.source.name(), wait_secs = d.as_secs(), "rate limited; backing off");
             }
             Err(
@@ -1686,7 +1760,6 @@ impl Node {
             ) => {
                 st.failures += 1;
                 let d = backoff(st.failures, (self.settings.jitter)());
-                // Never shorten a longer wait another answer asked for.
                 st.cooling_until = st.cooling_until.max(Some(Instant::now() + d));
                 st.last_error = Some(e.to_string());
             }
@@ -1801,7 +1874,14 @@ impl Node {
     }
 
     pub fn alarms(&self) -> BTreeMap<String, Alarm> {
-        lock(&self.alarms).clone()
+        let alarms = lock(&self.alarms).clone();
+        #[cfg(feature = "server")]
+        let alarms = {
+            let mut alarms = alarms;
+            lock(&self.history_omissions).omission_alarms(&mut alarms);
+            alarms
+        };
+        alarms
     }
 
     // ---------- starting up ----------
@@ -1997,7 +2077,7 @@ impl Node {
             s.best.clear();
         }
         let mut chain = self.restore_chain(&s).map_err(Restore::Discard)?;
-        if !s.best.is_empty() && !self.saved_tip_proven(chain.tip_hash()).await {
+        if !s.best.is_empty() && !self.fetch_verified_body(chain.tip_hash()).await {
             warn!(
                 "the saved tip's block couldn't be proven; keeping only the checkpoint and the walk"
             );
@@ -2005,9 +2085,8 @@ impl Node {
             chain = self.restore_chain(&s).map_err(Restore::Discard)?;
         }
         let (height, tip) = (chain.tip_height(), chain.tip_hash());
-        self.install_starting_chain(chain);
         self.restored.store(true, Ordering::SeqCst);
-        self.ready.store(true, Ordering::SeqCst);
+        self.install_starting_chain(chain);
         self.clear_alarm("starting");
         info!(height, hash = %tip, base = s.base_height, "resumed from the saved state");
         Ok(())
@@ -2074,9 +2153,9 @@ impl Node {
         Ok(())
     }
 
-    /// Whether some source gives the block of the saved tip, proven against
-    /// its header (and on signet signed).
-    async fn saved_tip_proven(&self, hash: BlockHash) -> bool {
+    /// Fetch a body by its authenticated hash through the ordinary download
+    /// slots. Restore and the recent-block worker share verification and caching.
+    async fn fetch_verified_body(&self, hash: BlockHash) -> bool {
         for i in self.rotated() {
             match self.fetch_block_from(i, hash).await {
                 Fetched::Verified(_) => return true,
@@ -2152,8 +2231,50 @@ impl Node {
     }
 
     fn install_starting_chain(&self, chain: HeaderChain) {
-        *self.chain.write().unwrap_or_else(|e| e.into_inner()) = chain;
+        let mut current = self.chain.write().unwrap_or_else(|e| e.into_inner());
+        *current = chain;
         self.tip_polled.store(false, Ordering::Relaxed);
+        self.ready.store(true, Ordering::SeqCst);
+        #[cfg(feature = "server")]
+        self.pin_recent_blocks(&current);
+    }
+
+    #[cfg(feature = "server")]
+    fn pin_recent_blocks(&self, chain: &HeaderChain) {
+        if let Some(changed) = self.recent_changed.get() {
+            lock(&self.blocks).pin_recent(chain);
+            changed.notify_one();
+        }
+    }
+
+    /// Background chain-follow work. A tip change (including restore) wakes the
+    /// worker. Ordinary per-hash download turns coalesce it with other readers.
+    /// A missing body gets another chance on the next poll.
+    #[cfg(feature = "server")]
+    pub async fn follow_recent_blocks(&self) {
+        let changed = self.recent_changed.get_or_init(Default::default);
+        while !self.is_ready() {
+            changed.notified().await;
+        }
+        self.pin_recent_blocks(&self.read_chain());
+        loop {
+            changed.notified().await;
+            let mut failed = Vec::new();
+            for _ in 0..RECENT_BLOCKS {
+                let missing = {
+                    let blocks = lock(&self.blocks);
+                    blocks
+                        .recent
+                        .iter()
+                        .find(|h| !blocks.map.contains_key(*h) && !failed.contains(*h))
+                        .copied()
+                };
+                let Some(hash) = missing else { break };
+                if !self.fetch_verified_body(hash).await {
+                    failed.push(hash);
+                }
+            }
+        }
     }
 
     fn update_watches(&self, chain: &HeaderChain) {
@@ -2216,7 +2337,6 @@ impl Node {
             None => HeaderChain::new(self.settings.network, height, header),
         };
         self.install_starting_chain(chain);
-        self.ready.store(true, Ordering::SeqCst);
         self.clear_alarm("starting");
         info!(height, hash = %header.block_hash(), "checkpoint set; following the chain from here");
         Ok(())
@@ -2419,6 +2539,10 @@ impl Node {
 
         let list = self.usable_list();
         join_all(list.into_iter().map(|i| self.poll_tip(i))).await;
+        #[cfg(feature = "server")]
+        if let Some(changed) = self.recent_changed.get() {
+            changed.notify_one();
+        }
         self.walk_back(WALK_BACK_PER_TICK).await;
         self.refresh_unjudged_alarm();
         let now = self.clock.now();
@@ -2444,6 +2568,7 @@ impl Node {
                 let mut st = lock(&self.sources[i].state);
                 st.tip_height = Some(h);
                 st.follows_us = true;
+                st.traced_tip = Some(tip);
             }
             self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
             return;
@@ -2518,6 +2643,8 @@ impl Node {
                 .is_some_and(|h| !chain.contains(&h.block_hash()));
             let result = chain.connect(&headers, now);
             if result.as_ref().is_ok_and(|c| c.new_best) {
+                #[cfg(feature = "server")]
+                self.pin_recent_blocks(&chain);
                 self.update_watches(&chain);
             }
             (result, new_headers)
@@ -3161,15 +3288,12 @@ impl Node {
             BlockDispatch::Old(deadline) => deadline.call(self, i, download).await,
             BlockDispatch::Ordinary => self.call(i, download).await,
             #[cfg(feature = "server")]
-            BlockDispatch::Electrum => self.dispatched(i, download).await,
+            BlockDispatch::Electrum(session) => self.dispatched(i, Some(session), download).await,
         };
         let Ok(raw) = reply else {
             return Fetched::Missing;
         };
-        self.check_downloaded_block(i, hash, raw)
-    }
 
-    fn check_downloaded_block(&self, i: usize, hash: BlockHash, raw: Vec<u8>) -> Fetched {
         match verify_block_for(self.settings.network, &raw, hash) {
             Ok(_) => {
                 let raw = Arc::new(raw);
@@ -3578,40 +3702,78 @@ impl Node {
             .call(i, |s| source_merkle(s, txid))
             .await
             .map_err(|_| ())?;
-        let (hash, header) = {
+        let header = {
             let chain = self.read_chain();
             let Some(hash) = chain.hash_at(proof.block_height) else {
                 // Beyond our tip, or below our checkpoint: can't check it yet.
                 return Err(());
             };
-            (hash, chain.header(&hash))
+            chain.header(&hash).ok_or(())?
         };
-        let Some(header) = header else { return Err(()) };
-        if status.block_hash.is_some_and(|h| h != hash) {
-            // The source is on another branch than our best chain (or a reorg is under way).
+        if status.block_height.is_some_and(|h| h != proof.block_height) {
             return Err(());
         }
-        self.check_branch(i, txid, &proof, &header)
-            .then_some(Some((hash, proof.block_height)))
+        let claimed = match status.block_hash {
+            Some(hash) => hash,
+            None => self
+                .call(
+                    i,
+                    |s| async move { s.block_hash_at(proof.block_height).await },
+                )
+                .await
+                .map_err(|_| ())?,
+        };
+        self.confirmation_in(i, txid, &proof, &header, claimed)
+            .map(|hash| Some((hash, proof.block_height)))
             .ok_or(())
     }
 
-    fn check_branch(&self, i: usize, txid: Txid, proof: &MerkleProof, header: &Header) -> bool {
-        if let Err(e) = verify_merkle_branch(txid, &proof.merkle, proof.pos, header) {
-            self.mark_bad(i, format!("merkle proof doesn't check out: {e}"));
-            return false;
+    /// A stale status can belong to another branch. Only a branch checked
+    /// against the intended header authenticates the height and position.
+    fn confirmation_in(
+        &self,
+        i: usize,
+        txid: Txid,
+        proof: &MerkleProof,
+        header: &Header,
+        claimed: BlockHash,
+    ) -> Option<BlockHash> {
+        let hash = header.block_hash();
+        if claimed != hash {
+            return None;
         }
-        true
+        if let Err(e) = verify_merkle_branch(txid, &proof.merkle, proof.pos, header) {
+            // A cross-checked deep header can authenticate a matching branch,
+            // but only a locally proven block justifies quarantining a supplier.
+            let chain = self.read_chain();
+            if chain
+                .hash_at(proof.block_height)
+                .or_else(|| chain.proven_hash_below(proof.block_height))
+                == Some(hash)
+            {
+                self.mark_bad(i, format!("merkle proof doesn't check out: {e}"));
+            }
+            return None;
+        }
+        Some(hash)
     }
 
     async fn verified_source_tx(&self, i: usize, txid: Txid) -> Option<Transaction> {
         let raw = self.call(i, |s| source_raw_tx(s, txid)).await.ok()?;
-        self.check_source_tx(i, txid, &raw)
+        self.check_source_tx(i, txid, &raw, true)
     }
 
-    fn check_source_tx(&self, i: usize, txid: Txid, raw: &[u8]) -> Option<Transaction> {
+    fn check_source_tx(
+        &self,
+        i: usize,
+        txid: Txid,
+        raw: &[u8],
+        blame_malformed: bool,
+    ) -> Option<Transaction> {
         match verify_tx(raw, txid) {
             Ok(tx) => Some(tx),
+            Err(crate::proof::ProofError::SuspiciousSize) => None,
+            Err(crate::proof::ProofError::Undecodable) if !blame_malformed => None,
             Err(e) => {
                 self.mark_bad(i, format!("served transaction that fails checks: {e}"));
                 None
@@ -3681,6 +3843,7 @@ impl Node {
                 Ok(tx) if tx.input.iter().any(|inp| inp.previous_output == outpoint) => {
                     SpendCheck::Proven
                 }
+                Err(crate::proof::ProofError::SuspiciousSize) => SpendCheck::Unknown,
                 _ => SpendCheck::Disproven,
             },
             Err(SourceError::NotFound) => SpendCheck::Disproven,

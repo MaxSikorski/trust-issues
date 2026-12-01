@@ -591,7 +591,10 @@ async fn a_source_that_forgets_a_broadcast_gets_it_again() {
     let blocks = build_chain(3, 1);
     let a = FakeSource::honest("a", &blocks);
     let b = FakeSource::honest("b", &blocks);
-    b.with(|s| s.forget_broadcasts = true);
+    b.with(|s| {
+        s.unknown_status_404 = true;
+        s.forget_broadcasts = true;
+    });
     let (node, clock) = started_node(&[a, b.clone()], &blocks).await;
     let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
     node.broadcast(&tx_hex(&tx)).await.unwrap();
@@ -612,6 +615,7 @@ async fn a_404_after_35_seconds_still_triggers_a_resend() {
     let txid = node.broadcast(&hex).await.unwrap();
     for source in [&a, &b] {
         source.with(|s| {
+            s.unknown_status_404 = true;
             s.mempool.clear();
             s.request_delay = Some(Duration::from_secs(35));
         });
@@ -634,7 +638,10 @@ async fn too_few_sources_seeing_a_broadcast_raises_a_critical_alarm() {
     let b = FakeSource::honest("b", &blocks);
     let (node, clock) = started_node(&[a, b.clone()], &blocks).await;
     b.with(|s| s.reject_body = Some("dropped".into()));
-    b.with(|s| s.forget_broadcasts = true);
+    b.with(|s| {
+        s.unknown_status_404 = true;
+        s.forget_broadcasts = true;
+    });
     let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
     node.broadcast(&tx_hex(&tx)).await.unwrap();
     clock.advance(BROADCAST_FIRST_CHECK_SECS);
@@ -702,7 +709,10 @@ async fn a_lost_broadcast_is_resent_during_a_long_tip_poll() {
     // B lost the transaction. A has it in a block just above B's tip,
     // which the node can't prove until it catches up.
     b.set_chain(&blocks);
-    b.with(|s| s.mempool.clear());
+    b.with(|s| {
+        s.unknown_status_404 = true;
+        s.mempool.clear();
+    });
     blocks.push(mine(
         &blocks.last().unwrap().header,
         blocks.len() as u32,
@@ -812,7 +822,10 @@ async fn resend_due_during_poll(submit_mid_round: bool) {
     let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks[..=3]).await;
     a.set_chain(&blocks);
     a.with(|s| s.header_delay = Some(Duration::from_secs(90)));
-    b.with(|s| s.forget_broadcasts = true);
+    b.with(|s| {
+        s.unknown_status_404 = true;
+        s.forget_broadcasts = true;
+    });
     let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
     if !submit_mid_round {
         node.broadcast(&hex).await.unwrap();
@@ -944,7 +957,10 @@ async fn a_new_rpc_broadcast_gets_checked_during_a_slow_backlog() {
     let hex = tx_hex(&tx);
     let (_, reply) = rpc(&node, "sendrawtransaction", json!([hex])).await;
     assert_eq!(reply["result"], tx.compute_txid().to_string());
-    fast.with(|s| s.mempool.remove(&tx.compute_txid()));
+    fast.with(|s| {
+        s.unknown_status_404 = true;
+        s.mempool.remove(&tx.compute_txid());
+    });
     slow.with(|s| s.request_delay = Some(Duration::from_secs(89)));
     for second in 1..=75 {
         clock.advance(1);
@@ -1024,7 +1040,10 @@ async fn an_offline_peer_does_not_hide_eviction_after_a_disconnect() {
     b.with(|s| s.fail = Some(SourceError::Transport("offline".into())));
     node.tick().await;
     assert_eq!(a.with(|s| s.received.len()), 2, "disconnect resend");
-    a.with(|s| s.mempool.clear());
+    a.with(|s| {
+        s.unknown_status_404 = true;
+        s.mempool.clear();
+    });
     clock.advance(15);
     tokio::time::advance(Duration::from_secs(15)).await;
     node.recheck_broadcasts().await;
@@ -1044,7 +1063,10 @@ async fn forty_due_transactions_leave_room_for_headers_and_resends() {
     node.start().await.unwrap();
     queue_broadcasts(&node, &blocks[1].txdata[0], 0..40).await;
     a.set_chain(&blocks);
-    a.with(|s| s.mempool.clear());
+    a.with(|s| {
+        s.unknown_status_404 = true;
+        s.mempool.clear();
+    });
     let before = a.with(|s| s.header_calls);
     clock.advance(60);
     let mut round = std::pin::pin!(node.tick());
@@ -1188,6 +1210,7 @@ async fn an_all_cooling_check_stays_due() {
     let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
     node.broadcast(&hex).await.unwrap();
     a.with(|s| {
+        s.unknown_status_404 = true;
         s.mempool.clear();
         s.fail_next.push_back(SourceError::RateLimited {
             retry_after: Some(10),
@@ -1253,7 +1276,10 @@ async fn a_slow_source_cannot_delay_another_sources_resend() {
     let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
     let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
     node.broadcast(&hex).await.unwrap();
-    b.with(|s| s.mempool.clear());
+    b.with(|s| {
+        s.unknown_status_404 = true;
+        s.mempool.clear();
+    });
     a.with(|s| s.request_delay = Some(Duration::from_secs(80)));
     clock.advance(BROADCAST_FIRST_CHECK_SECS);
     let mut check = std::pin::pin!(node.recheck_broadcasts());
@@ -1288,6 +1314,7 @@ async fn a_renewal_during_a_status_request_gets_a_fresh_first_check() {
     clock.advance(BROADCAST_ALARM_SECS);
     a.with(|s| s.request_delay = Some(Duration::from_secs(80)));
     b.with(|s| {
+        s.unknown_status_404 = true;
         s.mempool.clear();
         s.reject_body = Some("dropped".into());
     });
@@ -1396,6 +1423,7 @@ async fn expiry_replaces_the_unseen_alarm_only_if_every_final_send_failed() {
             .await
             .unwrap();
         b.with(|s| {
+            s.unknown_status_404 = true;
             s.mempool.clear();
             s.reject_body = Some("dropped".into());
         });

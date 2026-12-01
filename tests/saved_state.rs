@@ -182,6 +182,7 @@ async fn a_pending_broadcast_survives_a_restart() {
 
     // A third explorer that never saw it: the restarted node follows up there.
     let c = source("c", &blocks);
+    c.with(|s| s.unknown_status_404 = true);
     let (again, clock) = node_over(&[a.clone(), b.clone(), c.clone()], &blocks, 20);
     again.load_state(&saved).expect("loads");
     again.start().await.expect("start");
@@ -218,6 +219,7 @@ async fn a_version_one_file_resumes_its_pending_send() {
     bytes.extend(&sum.as_byte_array()[..4]);
 
     let a = source("a", &blocks);
+    a.with(|s| s.unknown_status_404 = true);
     let (node, clock) = node_over(std::slice::from_ref(&a), &blocks, 0);
     node.load_state(&bytes).unwrap();
     node.start().await.unwrap();
@@ -512,7 +514,10 @@ async fn too_few_answers_keep_the_saved_state_for_the_next_round() {
         (n.save_state().unwrap(), txid)
     };
     b.with(|st| st.fail = Some(trust_issues::source::SourceError::Transport("down".into())));
-    a.with(|s| s.mempool.clear());
+    a.with(|s| {
+        s.unknown_status_404 = true;
+        s.mempool.clear();
+    });
     let (n, clock) = bootstrapping_node(&[a.clone(), b.clone()], &blocks);
     let mut state = state::decode(&saved).unwrap();
     state.pending[0].first_sent -= trust_issues::node::BROADCAST_GIVE_UP_SECS;
@@ -581,4 +586,70 @@ async fn the_saved_tip_is_proven_by_another_source_when_one_lies() {
     n.load_state(&saved).unwrap();
     n.start().await.expect("start");
     assert_eq!(n.with_chain(|c| c.tip_height()), 30, "b's copy proves it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn restored_follow_work_fetches_each_recent_body_once_before_wallet_reads() {
+    let blocks = slow_chain(30);
+    let (a, b) = (source("a", &blocks), source("b", &blocks));
+    let saved = ran_once(&blocks, &a, &b).await;
+    let (node, _) = node_over(&[a.clone(), b.clone()], &blocks, 20);
+    let calls = || a.with(|s| s.raw_block_calls) + b.with(|s| s.raw_block_calls);
+    let before = calls();
+    let worker = tokio::spawn({
+        let node = node.clone();
+        async move { node.follow_recent_blocks().await }
+    });
+    node.load_state(&saved).unwrap();
+    node.poll_round().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while calls() - before < 6 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls() - before, 6);
+    node.poll_round().await;
+    assert!(
+        node.scripthash_history([0; 32])
+            .await
+            .unwrap()
+            .history()
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(calls() - before, 6);
+    worker.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_follow_work_warms_six_bodies_across_the_checkpoint() {
+    use bitcoin::hashes::{Hash, sha256};
+    let blocks = slow_chain(30);
+    let (a, b) = (source("a", &blocks), source("b", &blocks));
+    // Leave the node with only the checkpoint header and its parent's hash.
+    for s in [&a, &b] {
+        s.with(|st| st.missing_header = Some(blocks[29].block_hash()));
+    }
+    let (node, _) = node_over(&[a.clone(), b.clone()], &blocks, 30);
+    let calls = || a.with(|s| s.raw_block_calls) + b.with(|s| s.raw_block_calls);
+    let worker = tokio::spawn({
+        let node = node.clone();
+        async move { node.follow_recent_blocks().await }
+    });
+    node.tick().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while calls() < 6 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let sh = sha256::Hash::hash(p2wpkh_like(1).as_bytes()).to_byte_array();
+    let history = node.scripthash_history(sh).await.unwrap();
+    assert_eq!(history.balance()["confirmed"], 30_000_000_000u64);
+    assert_eq!(calls(), 6);
+    worker.abort();
 }

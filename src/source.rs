@@ -2,6 +2,7 @@
 //! tests use scripted fakes that lie in specific ways.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use async_trait::async_trait;
@@ -61,6 +62,17 @@ pub struct TxStatus {
     pub block_hash: Option<BlockHash>,
 }
 
+/// One entry from an explorer's script index. Confirmation fields are hints
+/// until the transaction and its merkle branch have been checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryItem {
+    pub txid: Txid,
+    pub confirmed: bool,
+    pub block_height: Option<u32>,
+    pub block_hash: Option<BlockHash>,
+    pub fee: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleProof {
     pub block_height: u32,
@@ -82,6 +94,23 @@ pub type FeeMap = BTreeMap<u16, f64>;
 pub trait Source: Send + Sync {
     /// A short label for logs and the status page (never a secret).
     fn name(&self) -> &str;
+    /// Open an isolated session for the lifetime of one address lookup.
+    fn history_session(self: Arc<Self>) -> Result<Arc<dyn Source>, SourceError> {
+        Err(SourceError::NotFound)
+    }
+
+    /// Both script index methods take SHA-256(scriptPubKey) in natural order.
+    async fn scripthash_chain_txs(
+        &self,
+        _sh: [u8; 32],
+        _last_seen: Option<Txid>,
+    ) -> Result<Vec<HistoryItem>, SourceError> {
+        Err(SourceError::NotFound)
+    }
+    async fn scripthash_mempool_txs(&self, _sh: [u8; 32]) -> Result<Vec<HistoryItem>, SourceError> {
+        Err(SourceError::NotFound)
+    }
+
     async fn tip_hash(&self) -> Result<BlockHash, SourceError>;
     async fn tip_height(&self) -> Result<u32, SourceError>;
     async fn block_hash_at(&self, height: u32) -> Result<BlockHash, SourceError>;

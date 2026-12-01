@@ -263,7 +263,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (103)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (107)
 | Test | Checks |
 |---|---|
 | hybrid_watches_at_55_seconds_and_logs_the_late_refusal | Alice accepts at 1 s. The watch is absent at 54.999 s and present when the RPC succeeds at 55 s. Bob’s refusal at 90 s is logged without transaction hex, and a newer witness keeps its bytes and send time. |
@@ -301,6 +301,10 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_long_held_broadcast_survives_one_check_where_explorers_are_busy | Held by both explorers for an hour, then one check where one is unreachable: no alarm (the clock starts at that check, not at the first send). |
 | a_refused_resend_then_an_accepted_one_still_counts_as_seen | A refused re-send followed by the first accepted one counts as seen, with no forgotten warning. |
 | repeated_already_in_the_chain_claims_dont_hide_a_dropped_broadcast | Both explorers drop the transaction and answer "already in the block chain" to every re-send without ever showing it: the first claim counts, repeats don't, and both the forgotten warning and the not-seen alarm fire. |
+| a_short_drop_recovers_before_the_alarm_with_minute_checks | An explorer drops the transaction, refuses two re-sends, then takes one: the node keeps checking every minute inside the five-minute window, so no false alarm. |
+| garbled_raw_reads_dont_hide_a_dropped_broadcast_forever | Both explorers answer the raw read with garbage: that counts as not holding it, and the not-seen alarm fires. |
+| a_status_5xx_round_is_unknown_not_a_drop | A round where both status reads get a 503 is unknown: no not-seen alarm. |
+| a_reorg_long_after_confirmation_doesnt_raise_an_instant_alarm | A reorg removes the confirming block long after it was mined: the not-seen clock starts again at the reorg, no instant alarm. |
 | an_unconfirmed_status_for_a_missing_broadcast_triggers_a_resend_and_alarm | The missing explorer reports unconfirmed and returns 404 for the bytes. It gets the transaction again after 60 seconds and continued refusal leaves the broadcast unseen by that explorer. |
 | an_unconfirmed_broadcast_is_seen_after_one_raw_read_per_check | Each explorer verifies its sighting with one raw read per check. Neither gets a resend and the alarm clears. |
 | an_unproven_confirmed_claim_does_not_count_as_a_broadcast_sighting | An explorer that never took the transaction claims it confirmed in a block off our chain. The claim is checked with one raw read, the explorer gets the transaction again, and the not-seen alarm still fires. |
@@ -581,4 +585,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-**Total: 495 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 499 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

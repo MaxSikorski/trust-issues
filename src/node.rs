@@ -2336,6 +2336,9 @@ impl Node {
         p.resend = Some(ResendRound::default());
         p.last_seen = 0;
         p.next_check = self.now();
+        // A reorg starts the not-seen clock again: the explorers had it mined.
+        p.unseen_since = self.now();
+        p.missed.clear();
     }
 
     /// Check every source's network, then settle on a checkpoint. Safe to
@@ -4550,14 +4553,23 @@ impl Node {
         p.next_check = started.saturating_add(BROADCAST_RECHECK_SECS);
         p.needs_restore_check = !ready;
         // The not-seen clock: while enough explorers hold it, it keeps
-        // moving; the first check that finds too few starts it there and
-        // looks again in a minute, so one busy round isn't an alarm but an
-        // explorer that really dropped it is caught within five minutes.
+        // moving; the first check that finds too few starts it there. Until
+        // five minutes have passed it looks again every minute, so a short
+        // outage clears before the alarm, and an explorer that really
+        // dropped it is caught within five minutes.
         if seen >= MIN_AGREEING {
             p.unseen_since = started;
-        } else if p.last_seen >= MIN_AGREEING {
-            p.unseen_since = started;
-            p.next_check = started.saturating_add(BROADCAST_FIRST_CHECK_SECS);
+        } else {
+            if p.last_seen >= MIN_AGREEING {
+                p.unseen_since = started;
+            }
+            // With fewer explorers than that, looking again can't change
+            // the answer: keep the normal pace (be polite).
+            if self.sources.len() >= MIN_AGREEING
+                && started.saturating_sub(p.unseen_since) < BROADCAST_ALARM_SECS
+            {
+                p.next_check = started.saturating_add(BROADCAST_FIRST_CHECK_SECS);
+            }
         }
         p.last_seen = seen;
         self.broadcast_alarm(txid, seen, self.now().saturating_sub(p.unseen_since));
@@ -4674,8 +4686,14 @@ impl Node {
             // Esplora can report an unknown transaction as unconfirmed.
             Ok(_) => self.call(i, |s| source_raw_tx(s, txid)).await,
             Err(SourceError::NotFound) => Err(SourceError::NotFound),
+            // Unreachable for now (including a 5xx): unknown, not a "no".
             Err(
-                SourceError::Cooling | SourceError::RateLimited { .. } | SourceError::Transport(_),
+                SourceError::Cooling
+                | SourceError::RateLimited { .. }
+                | SourceError::Transport(_)
+                | SourceError::Http {
+                    status: 500..=599, ..
+                },
             ) => return None,
             Err(_) => return Some(BroadcastSighting::Unverified),
         };
@@ -4706,8 +4724,11 @@ impl Node {
                     already_confirmed: sends.already_confirmed > 0,
                 })
             }
+            // A garbled body is an answer, and not our transaction: it doesn't
+            // count as holding it (and can't stall the follow-up forever).
+            Err(SourceError::Invalid(_)) => Some(BroadcastSighting::Unverified),
             // The status read answered; a failed second read (a 5xx, a cut
-            // connection, a garbled body) says nothing either way.
+            // connection) says nothing either way.
             Err(_) => None,
         }
     }

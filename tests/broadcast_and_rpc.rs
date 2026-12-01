@@ -3191,3 +3191,105 @@ fn hybrid_requires_permission_and_the_same_runtime() {
         assert_eq!(pair.posts(), [2, 2]);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_short_drop_recovers_before_the_alarm_with_minute_checks() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let code = format!("broadcast-not-seen:{}", pair.tx.compute_txid());
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(!has_alarm(&pair.node, &code));
+    // Bob loses it and refuses two re-sends, then takes the third: the node
+    // must keep looking every minute, so the drop clears before five minutes.
+    pair.b.with(|s| {
+        s.mempool.clear();
+        s.reject_body = Some("refused".into());
+    });
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    pair.b.with(|s| s.reject_body = None);
+    for _ in 0..5 {
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+        assert!(!has_alarm(&pair.node, &code), "recovered within the window");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn garbled_raw_reads_dont_hide_a_dropped_broadcast_forever() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let code = format!("broadcast-not-seen:{}", pair.tx.compute_txid());
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    for s in [&pair.a, &pair.b] {
+        s.with(|st| st.raw_tx_fail = Some(SourceError::Invalid("not hex".into())));
+    }
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    for _ in 0..BROADCAST_ALARM_SECS / BROADCAST_FIRST_CHECK_SECS {
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+    }
+    assert!(
+        has_alarm(&pair.node, &code),
+        "garbled bytes aren't our transaction"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_5xx_round_is_unknown_not_a_drop() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let code = format!("broadcast-not-seen:{}", pair.tx.compute_txid());
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    for s in [&pair.a, &pair.b] {
+        s.with(|st| {
+            st.fail_next.push_back(SourceError::Http {
+                status: 503,
+                body: "busy".into(),
+            })
+        });
+    }
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    pair.clock.advance(BROADCAST_ALARM_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(
+        !has_alarm(&pair.node, &code),
+        "a 5xx says nothing about the tx"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reorg_long_after_confirmation_doesnt_raise_an_instant_alarm() {
+    let branch = build_chain(6, 1);
+    let tx = spend(&branch[1].txdata[0], 0, 4000, 8);
+    let mut old = branch[..=3].to_vec();
+    old.push(mine(&old[3].header, 4, vec![tx.clone()], 2, REGTEST_BITS));
+    let a = FakeSource::honest("a", &old);
+    let b = FakeSource::honest("b", &old);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &old).await;
+    let txid = node.broadcast(&tx_hex(&tx)).await.unwrap();
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert_eq!(
+        node.status()["pending_broadcasts"],
+        json!([]),
+        "proven mined"
+    );
+    clock.advance(4 * BROADCAST_ALARM_SECS);
+    for s in [&a, &b] {
+        s.set_chain(&branch);
+    }
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), branch[6].block_hash());
+    assert!(
+        !has_alarm(&node, &format!("broadcast-not-seen:{txid}")),
+        "the clock starts again at the reorg"
+    );
+}

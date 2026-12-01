@@ -177,6 +177,18 @@ pub struct FakeState {
     pub header_calls: usize,
     /// `header` waits this long before answering (a slow explorer).
     pub header_delay: Option<Duration>,
+    /// How many times `block_hash_at` was asked.
+    pub hash_at_calls: usize,
+    /// Requested heights, when a test is tracking the order of lookups.
+    pub hash_at_heights: Option<Vec<u32>>,
+    /// How many times `tip_height` was asked.
+    pub tip_height_calls: usize,
+    /// Only the tip height endpoint fails.
+    pub tip_height_error: Option<SourceError>,
+    /// Only this hash-at-height lookup fails.
+    pub hash_at_error: Option<(u32, SourceError)>,
+    /// An archive miss while walking headers by hash.
+    pub missing_header: Option<BlockHash>,
     /// `block_hash_at` waits this long before answering.
     pub hash_at_delay: Option<Duration>,
     /// `raw_block` answers "not found" for these (withholding a block
@@ -267,16 +279,31 @@ impl Source for FakeSource {
     }
 
     async fn tip_height(&self) -> Result<u32, SourceError> {
+        self.with(|s| s.tip_height_calls += 1);
         let s = self.guard()?;
+        if let Some(e) = &s.tip_height_error {
+            return Err(e.clone());
+        }
         Ok(s.height_offset + Self::visible_blocks(&s).len() as u32 - 1)
     }
 
     async fn block_hash_at(&self, height: u32) -> Result<BlockHash, SourceError> {
-        let delay = self.state.lock().unwrap().hash_at_delay;
+        let delay = self.with(|s| {
+            s.hash_at_calls += 1;
+            if let Some(heights) = &mut s.hash_at_heights {
+                heights.push(height);
+            }
+            s.hash_at_delay
+        });
         if let Some(d) = delay {
             crate::time::sleep(d).await;
         }
         let s = self.guard()?;
+        if let Some((at, error)) = &s.hash_at_error
+            && *at == height
+        {
+            return Err(error.clone());
+        }
         if height == 0
             && let Some(g) = s.genesis_override
         {
@@ -304,6 +331,9 @@ impl Source for FakeSource {
             crate::time::sleep(d).await;
         }
         let s = self.guard()?;
+        if s.missing_header == Some(hash) {
+            return Err(SourceError::NotFound);
+        }
         if let Some(h) = s.header_lie {
             return Ok(h);
         }

@@ -35,6 +35,13 @@ pub const BOOTSTRAP_DEPTH: u32 = 6;
 pub const SAVED_STALE_SECS: u64 = 2 * 24 * 60 * 60;
 /// How far back we follow a source's tip looking for our chain.
 pub const MAX_WALK: usize = 2016;
+/// How many headers to try from the tip before asking the source about
+/// heights. Ordinary new blocks and short forks cost only their headers.
+const SHORT_WALK: usize = 6;
+/// The longest this round waits to continue after a discovery request
+/// puts the source on cooldown. Longer waits resume on the next eligible poll.
+const CATCH_UP_COOLDOWN_WAIT_MAX: Duration = Duration::from_secs(10);
+const MAX_STORED_STEPS: usize = 8;
 /// How many headers below the checkpoint each round's walk back proves at
 /// most (see [`Node::walk_back`]): 2015 take about 32 rounds.
 pub const WALK_BACK_PER_TICK: usize = 64;
@@ -53,11 +60,8 @@ pub const WALK_BACK_ROUND_LIMIT: Duration = Duration::from_secs(20);
 /// gets a header through, and fees and broadcasts wait at most this long,
 /// only while every source is that slow.
 pub const WALK_BACK_ROUND_LIMIT_MAX: Duration = Duration::from_secs(120);
-/// When we're more than one walk behind, how deep below our tip the
-/// source's chain may have forked from ours for a catch-up step to still
-/// connect (see [`Node::poll_tip`]). Each step starts this many blocks
-/// short of a full walk above our tip. A day of signet blocks: signet has
-/// one block signer, and its forks are a block or two deep.
+/// How far below our tip to first look for a shared block. If it differs,
+/// look twice as deep each time until we find one or reach our checkpoint.
 pub const CATCH_UP_OVERLAP: u32 = 144;
 /// A source must have answered within this long to count as healthy.
 pub const HEALTHY_WITHIN_SECS: u64 = 5 * 60;
@@ -197,6 +201,14 @@ struct SourceState {
     /// hold kept the newest ones back: polling the same tip again keeps
     /// `follows_us`.
     traced_tip: Option<BlockHash>,
+    /// After a walk fails to connect, keep trying nearby tips but give
+    /// this explorer a break from long walks until our tip changes or
+    /// the wait runs out.
+    catch_up_backoff: Option<CatchUpBackoff>,
+    /// Resume the tip walk after a discovery error with a long cooldown.
+    resume_tip_walk: bool,
+    /// Last stored step this source matched. Recheck it before stepping further.
+    last_matched_step: Option<(u32, BlockHash)>,
     behind_since: Option<u64>,
     lagging: bool,
     fees: Option<FeeMap>,
@@ -273,6 +285,18 @@ impl BlockCache {
             }
         }
     }
+}
+
+struct CatchUpBackoff {
+    our_tip: BlockHash,
+    retry_at: u64,
+    wait_secs: u64,
+}
+
+enum CatchUpStart {
+    Tip,
+    UnmatchedCheckpoint(u32),
+    Step(BlockHash),
 }
 
 enum SpendCheck {
@@ -467,6 +491,9 @@ impl Node {
                     tip_height: None,
                     follows_us: false,
                     traced_tip: None,
+                    catch_up_backoff: None,
+                    resume_tip_walk: false,
+                    last_matched_step: None,
                     behind_since: None,
                     lagging: false,
                     fees: None,
@@ -1700,41 +1727,8 @@ impl Node {
         if waiting {
             return;
         }
-        let mut from_tip = true;
-        let mut headers = match self.headers_to_our_chain(i, tip).await {
-            Ok(Some(h)) => h,
-            Ok(None) => {
-                from_tip = false;
-                // More than one walk behind (we were held, or down, for a
-                // long time): follow the source's chain in steps instead,
-                // from the block a little less than one walk above our
-                // tip, so the walk back from it still reaches a header we
-                // know when the source's chain forked from ours up to
-                // CATCH_UP_OVERLAP blocks below our tip (a step from a
-                // full walk above stalled for good on a fork one block
-                // deep). What it names there is checked like any header;
-                // a wrong answer just doesn't connect.
-                let above = self.read_chain().tip_height() + MAX_WALK as u32 - CATCH_UP_OVERLAP;
-                let Ok(step) = self
-                    .call(i, move |s| async move { s.block_hash_at(above).await })
-                    .await
-                else {
-                    return;
-                };
-                match self.headers_to_our_chain(i, step).await {
-                    Ok(Some(h)) => h,
-                    Ok(None) => {
-                        let mut st = lock(&self.sources[i].state);
-                        st.last_error = Some(format!(
-                            "its chain doesn't connect to ours within {MAX_WALK} headers"
-                        ));
-                        st.follows_us = false;
-                        return;
-                    }
-                    Err(()) => return,
-                }
-            }
-            Err(()) => return,
+        let Some((mut headers, from_tip)) = self.headers_to_our_chain(i, tip).await else {
+            return;
         };
         let now = self.clock.now();
         // The cheap checks first (links, proof of work, difficulty, times),
@@ -1778,11 +1772,13 @@ impl Node {
                 return;
             }
         }
-        let result = self
-            .chain
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .connect(&headers, now);
+        let (result, added_headers) = {
+            let mut chain = self.chain.write().unwrap_or_else(|e| e.into_inner());
+            let new_headers = headers
+                .last()
+                .is_some_and(|h| !chain.contains(&h.block_hash()));
+            (chain.connect(&headers, now), new_headers)
+        };
         match result {
             Ok(c) => {
                 if c.new_best {
@@ -1803,47 +1799,234 @@ impl Node {
                     }
                 }
                 let h = self.read_chain().height_of(&tip);
+                let follows_us = from_tip || h.is_some();
                 {
                     let mut st = lock(&self.sources[i].state);
+                    if added_headers {
+                        st.catch_up_backoff = None;
+                    }
                     st.tip_height = h;
-                    st.follows_us = true;
-                    st.traced_tip = from_tip.then_some(tip);
+                    st.follows_us = follows_us;
+                    st.traced_tip = follows_us.then_some(tip);
                 }
-                self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
+                if follows_us {
+                    self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
+                }
             }
             Err(e) => self.mark_bad(i, e.to_string()),
         }
     }
 
-    /// Source `i`'s headers from `from` back to the first one whose parent
-    /// we know, oldest first: `Ok(None)` if they don't get there within
-    /// [`MAX_WALK`], `Err` if the source failed or lied (then it is
-    /// already marked bad).
-    async fn headers_to_our_chain(
+    /// If discovery fails, continue the tip walk once the source is ready.
+    async fn catch_up_start(&self, i: usize) -> Option<CatchUpStart> {
+        if let Ok(start) = self.discover_catch_up_start(i).await {
+            return start;
+        }
+        let until = lock(&self.sources[i].state).cooling_until;
+        if let Some(until) = until {
+            let wait = until.saturating_duration_since(Instant::now());
+            if wait > CATCH_UP_COOLDOWN_WAIT_MAX || !crate::time::has_timer() {
+                lock(&self.sources[i].state).resume_tip_walk = true;
+                return None;
+            }
+            crate::time::sleep(wait).await;
+        }
+        Some(CatchUpStart::Tip)
+    }
+
+    /// Find a block we hold on the source's chain, including on a branch
+    /// that hasn't won on work yet. Its answers only choose where to walk.
+    async fn discover_catch_up_start(&self, i: usize) -> Result<Option<CatchUpStart>, SourceError> {
+        let (our_tip, base, saved) = {
+            let chain = self.read_chain();
+            let mut st = lock(&self.sources[i].state);
+            if st
+                .catch_up_backoff
+                .as_ref()
+                .is_some_and(|b| b.our_tip == chain.tip_hash() && self.clock.now() < b.retry_at)
+            {
+                return Ok(None);
+            }
+            if std::mem::take(&mut st.resume_tip_walk) {
+                return Ok(Some(CatchUpStart::Tip));
+            }
+            (
+                chain.tip_height(),
+                chain.base_height(),
+                st.last_matched_step,
+            )
+        };
+        let Some(mut anchor) = self.catch_up_anchor(i, our_tip, base, saved).await? else {
+            // The checkpoint lookup may be stale. Finish walking by hash.
+            return Ok(Some(CatchUpStart::UnmatchedCheckpoint(base)));
+        };
+        let height = self
+            .call(i, |s| async move { s.tip_height().await })
+            .await?;
+        for _ in 0..MAX_STORED_STEPS {
+            // The height endpoint can lag the tip hash by a few blocks.
+            if height <= anchor.saturating_add((MAX_WALK - SHORT_WALK) as u32) {
+                return Ok(Some(CatchUpStart::Tip));
+            }
+            let step = anchor.saturating_add(MAX_WALK as u32).min(height);
+            let hash = self
+                .call(i, move |s| async move { s.block_hash_at(step).await })
+                .await?;
+            if self.read_chain().height_of(&hash) != Some(step) {
+                return Ok(Some(CatchUpStart::Step(hash)));
+            }
+            lock(&self.sources[i].state).last_matched_step = Some((step, hash));
+            anchor = step;
+        }
+        Ok(None)
+    }
+
+    async fn catch_up_anchor(
         &self,
         i: usize,
-        from: BlockHash,
-    ) -> Result<Option<Vec<Header>>, ()> {
+        our_tip: u32,
+        base: u32,
+        saved: Option<(u32, BlockHash)>,
+    ) -> Result<Option<u32>, SourceError> {
+        let known_hash = async |height| -> Result<Option<BlockHash>, SourceError> {
+            let hash = self
+                .call(i, move |s| async move { s.block_hash_at(height).await })
+                .await?;
+            Ok((self.read_chain().height_of(&hash) == Some(height)).then_some(hash))
+        };
+        if let Some((height, hash)) = saved {
+            if known_hash(height).await? == Some(hash) {
+                return Ok(Some(height));
+            }
+            lock(&self.sources[i].state).last_matched_step = None;
+        }
+        let mut depth = CATCH_UP_OVERLAP;
+        let mut miss = None;
+        let mut anchor = loop {
+            let h = our_tip.saturating_sub(depth).max(base);
+            if known_hash(h).await?.is_some() {
+                break h;
+            }
+            if h == base {
+                return Ok(None);
+            }
+            miss = Some(h);
+            depth = depth.saturating_mul(2);
+        };
+        // On this branch, every parent of a header we hold is known back
+        // to the checkpoint. Between a miss and a match, find its last
+        // known header so the next step advances a full walk from there.
+        if let Some(mut upper) = miss {
+            while upper - anchor > 1 {
+                let mid = anchor + (upper - anchor) / 2;
+                if known_hash(mid).await?.is_some() {
+                    anchor = mid;
+                } else {
+                    upper = mid;
+                }
+            }
+        }
+        Ok(Some(anchor))
+    }
+
+    /// Headers back to a known parent, oldest first, and whether we
+    /// traced the source's tip all the way there.
+    async fn headers_to_our_chain(&self, i: usize, tip: BlockHash) -> Option<(Vec<Header>, bool)> {
         let mut headers = Vec::new();
-        let mut cur = from;
-        for _ in 0..MAX_WALK {
-            let hdr = self
+        let mut from_tip = true;
+        let mut unmatched_checkpoint = None;
+        let mut fallback_step = false;
+        let mut cur = tip;
+        while headers.len() < MAX_WALK {
+            let hdr = match self
                 .call(i, move |s| async move { s.header(cur).await })
                 .await
-                .map_err(|_| ())?;
+            {
+                Ok(header) => header,
+                Err(SourceError::NotFound) if unmatched_checkpoint.is_some() => break,
+                Err(SourceError::NotFound) if fallback_step => return None,
+                Err(SourceError::NotFound) if !from_tip || headers.len() >= SHORT_WALK => {
+                    self.failed_walk(i, format!("missing header {cur} during catch-up"));
+                    return None;
+                }
+                Err(_) => return None,
+            };
             if hdr.block_hash() != cur {
                 self.mark_bad(i, format!("served a header that doesn't hash to {cur}"));
-                return Err(());
+                return None;
             }
             let parent = hdr.prev_blockhash;
             headers.push(hdr);
             if self.read_chain().contains(&parent) {
                 headers.reverse();
-                return Ok(Some(headers));
+                return Some((headers, from_tip));
             }
             cur = parent;
+            let step = if from_tip && headers.len() == SHORT_WALK {
+                match self.catch_up_start(i).await? {
+                    CatchUpStart::Step(hash) if hash != tip => Some(hash),
+                    CatchUpStart::UnmatchedCheckpoint(base) => {
+                        unmatched_checkpoint = Some(base);
+                        None
+                    }
+                    _ => None,
+                }
+            } else if from_tip && headers.len() == MAX_WALK && unmatched_checkpoint.is_none() {
+                // Discovery failed or the reported height was stale. The tip
+                // walk ran out, so try the overlapping step from our best tip.
+                fallback_step = true;
+                let above = self
+                    .read_chain()
+                    .tip_height()
+                    .saturating_add(MAX_WALK as u32 - CATCH_UP_OVERLAP);
+                match self
+                    .call(i, move |s| async move { s.block_hash_at(above).await })
+                    .await
+                {
+                    Ok(hash) => Some(hash),
+                    Err(e @ SourceError::NotFound) => {
+                        self.failed_walk(
+                            i,
+                            format!("couldn't look up catch-up step at {above}: {e}"),
+                        );
+                        return None;
+                    }
+                    Err(_) => return None,
+                }
+            } else {
+                None
+            };
+            if let Some(start) = step {
+                from_tip = false;
+                headers.clear();
+                cur = start;
+            }
         }
-        Ok(None)
+        let reason = match unmatched_checkpoint {
+            Some(base) => format!("its chain forked from ours below our checkpoint at {base}"),
+            None => format!("its chain doesn't connect to ours within {MAX_WALK} headers"),
+        };
+        self.failed_walk(i, reason);
+        None
+    }
+
+    /// Wait ten minutes after a walk doesn't connect, then twice as long
+    /// after each further failure, up to an hour. Transport errors can
+    /// be tried again on the next poll.
+    fn failed_walk(&self, i: usize, reason: String) {
+        let our_tip = self.read_chain().tip_hash();
+        let mut st = lock(&self.sources[i].state);
+        let wait_secs = st
+            .catch_up_backoff
+            .as_ref()
+            .map_or(10 * 60, |b| (2 * b.wait_secs).min(60 * 60));
+        st.catch_up_backoff = Some(CatchUpBackoff {
+            our_tip,
+            retry_at: self.clock.now().saturating_add(wait_secs),
+            wait_secs,
+        });
+        st.last_error = Some(reason);
+        st.follows_us = false;
     }
 
     /// Walk back from the checkpoint by up to `max` headers (see

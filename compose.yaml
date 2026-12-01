@@ -28,6 +28,8 @@ services:
   trust-issues:
     build: .
     restart: unless-stopped
+    # Shutdown waits up to 30 s for broadcast drains, then saves.
+    stop_grace_period: 45s
     environment:
       TRUST_ISSUES_NETWORK: signet
       TRUST_ISSUES_TOR_SOCKS: tor:9050

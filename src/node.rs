@@ -87,6 +87,10 @@ pub const BROADCAST_RECHECK_SECS: u64 = 10 * 60;
 pub const BROADCAST_ALARM_SECS: u64 = 5 * 60;
 pub const BROADCAST_GIVE_UP_SECS: u64 = 14 * 24 * 60 * 60;
 const BROADCAST_SHARE_LIMIT: Duration = Duration::from_secs(30);
+#[cfg(feature = "server")]
+const BROADCAST_EARLY_ANSWER_SECS: u64 = 55;
+#[cfg(feature = "server")]
+const MAX_BROADCAST_DRAINS: u32 = 16;
 const BROADCAST_WATCH_DEPTH: u32 = 6;
 const BROADCAST_SCAN_INTERVAL: Duration = Duration::from_secs(15);
 pub const BLOCK_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -469,11 +473,111 @@ struct BroadcastPosts {
     sources: Mutex<HashMap<(usize, Arc<str>), InFlightPost>>,
 }
 
-type PostSlot = futures::lock::Mutex<Option<PostAnswer>>;
+#[derive(Default)]
+struct PostSlot {
+    sender: futures::lock::Mutex<()>,
+    answer: std::sync::OnceLock<CompletedPost>,
+}
+
+#[derive(Clone)]
+struct CompletedPost {
+    source: usize,
+    #[cfg(feature = "server")]
+    at: Instant,
+    answer: PostAnswer,
+}
+
+#[cfg(feature = "server")]
+struct BroadcastServer {
+    runtime: tokio::runtime::Handle,
+    node: Weak<Node>,
+    drains: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(feature = "server")]
+impl BroadcastServer {
+    /// None means a timely acceptance qualified and a drain owns the remaining POSTs.
+    async fn send(
+        &self,
+        node: Arc<Node>,
+        txid: Txid,
+        hex: &Arc<str>,
+        posts: &Arc<BroadcastPosts>,
+        list: &[usize],
+        cutoff: Instant,
+    ) -> Option<BroadcastSends> {
+        let mut pending = FuturesUnordered::new();
+        let mut slots = Vec::with_capacity(list.len());
+        for &i in list {
+            let slot = posts.slot(i, hex);
+            slots.push(slot.clone());
+            let (node, hex, posts) = (node.clone(), hex.clone(), posts.clone());
+            pending.push(async move { node.post_to_source(txid, &hex, &posts, i, slot).await });
+        }
+        let mut answers = Vec::with_capacity(list.len());
+        // Poll ready POSTs before the timer, including an answer at exactly 55 s.
+        let collect = async {
+            while let Some(answer) = pending.next().await {
+                answers.push(answer);
+            }
+        };
+        if tokio::time::timeout_at(cutoff, collect).await.is_err() {
+            // Sample eligibility when this caller processes the timer.
+            let now = node.now();
+            // Each slot covers one source, even if this caller's waiter has yet to wake.
+            if !pending.is_empty()
+                && slots.iter().filter_map(|s| s.answer.get()).any(|p| {
+                    p.at <= cutoff
+                        && matches!(p.answer, PostAnswer::Accepted)
+                        && node.usable(p.source, now)
+                })
+                && let Ok(permit) = self.drains.clone().try_acquire_owned()
+            {
+                info!(%txid, outstanding = pending.len(), "broadcast accepted at deadline");
+                self.runtime.spawn(async move {
+                    let _permit = permit;
+                    while pending.next().await.is_some() {}
+                });
+                return None;
+            }
+            while let Some(answer) = pending.next().await {
+                answers.push(answer);
+            }
+        }
+        answers.sort_unstable_by_key(|p| p.source);
+        Some(node.count_broadcast_answers(answers))
+    }
+}
 
 struct InFlightPost {
     slot: Weak<PostSlot>,
     started: Instant,
+}
+
+impl BroadcastPosts {
+    fn slot(&self, i: usize, hex: &Arc<str>) -> Arc<PostSlot> {
+        let key = (i, hex.clone());
+        let mut sources = lock(&self.sources);
+        let now = Instant::now();
+        sources.retain(|_, post| {
+            post.slot.strong_count() > 0
+                && now.saturating_duration_since(post.started) < BROADCAST_SHARE_LIMIT
+        });
+        sources
+            .get(&key)
+            .and_then(|post| post.slot.upgrade())
+            .unwrap_or_else(|| {
+                let slot = Arc::new(PostSlot::default());
+                sources.insert(
+                    key,
+                    InFlightPost {
+                        slot: Arc::downgrade(&slot),
+                        started: now,
+                    },
+                );
+                slot
+            })
+    }
 }
 
 #[derive(Clone)]
@@ -543,6 +647,8 @@ pub struct Node {
     // Shares explicit sends while there is no pending entry (before the first
     // acceptance, or when expiry finishes before an overlapping renewal).
     starting_posts: Mutex<HashMap<Txid, Weak<BroadcastPosts>>>,
+    #[cfg(feature = "server")]
+    broadcast_server: std::sync::OnceLock<BroadcastServer>,
     broadcast_slots: [futures::lock::Mutex<()>; 4],
     resend_slots: [futures::lock::Mutex<()>; 4],
     next_generation: AtomicU64,
@@ -894,6 +1000,8 @@ impl Node {
             blocks: Mutex::new(BlockCache::default()),
             pending: Mutex::new(BTreeMap::new()),
             starting_posts: Default::default(),
+            #[cfg(feature = "server")]
+            broadcast_server: Default::default(),
             broadcast_slots: Default::default(),
             resend_slots: Default::default(),
             next_generation: AtomicU64::new(0),
@@ -3623,8 +3731,35 @@ impl Node {
 
     // ---------- broadcasting ----------
 
+    /// Allow timed replies and background POSTs only on this server runtime.
+    #[cfg(feature = "server")]
+    pub fn enable_broadcast_drains(self: &Arc<Self>, runtime: tokio::runtime::Handle) {
+        self.broadcast_server.get_or_init(|| BroadcastServer {
+            runtime,
+            node: Arc::downgrade(self),
+            drains: Arc::new(tokio::sync::Semaphore::new(MAX_BROADCAST_DRAINS as usize)),
+        });
+    }
+
+    #[cfg(feature = "server")]
+    pub async fn wait_for_broadcast_drains(&self) {
+        if let Some(server) = self.broadcast_server.get() {
+            let live = MAX_BROADCAST_DRAINS as usize - server.drains.available_permits();
+            if live > 0 {
+                info!(live, "shutdown waiting for broadcast drains");
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_secs(30),
+                server.drains.acquire_many(MAX_BROADCAST_DRAINS),
+            )
+            .await;
+        }
+    }
+
     /// Send to every usable source at once. Success if any accepts.
     pub async fn broadcast(&self, hex: &str) -> Result<Txid, RpcError> {
+        #[cfg(feature = "server")]
+        let cutoff = Instant::now() + Duration::from_secs(BROADCAST_EARLY_ANSWER_SECS);
         let submission = self.next_submission.fetch_add(1, Ordering::Relaxed);
         let hex = hex.trim().to_ascii_lowercase();
         let bytes = Vec::<u8>::from_hex(&hex)
@@ -3665,6 +3800,20 @@ impl Node {
                 "no usable source to broadcast to",
             ));
         }
+        // The entry-time runtime check assumes a pending call stays on that runtime.
+        #[cfg(feature = "server")]
+        let sends = if let Some(server) = self.broadcast_server.get()
+            && tokio::runtime::Handle::try_current().is_ok_and(|h| h.id() == server.runtime.id())
+            && let Some(node) = server.node.upgrade()
+        {
+            let Some(sends) = server.send(node, txid, &hex, &posts, &list, cutoff).await else {
+                return self.watch_broadcast(txid, hex, posts, submission, watched);
+            };
+            sends
+        } else {
+            self.send_broadcast(txid, &hex, &posts, &list).await
+        };
+        #[cfg(not(feature = "server"))]
         let sends = self.send_broadcast(txid, &hex, &posts, &list).await;
         info!(%txid, tried = sends.answered.len(), accepted = sends.accepted, "broadcast finished");
         if sends.accepted == 0 {
@@ -3682,6 +3831,17 @@ impl Node {
             }));
         }
 
+        self.watch_broadcast(txid, hex, posts, submission, watched)
+    }
+
+    fn watch_broadcast(
+        &self,
+        txid: Txid,
+        hex: Arc<str>,
+        posts: Arc<BroadcastPosts>,
+        submission: u64,
+        watched: bool,
+    ) -> Result<Txid, RpcError> {
         let mut pending = lock(&self.pending);
         let now = self.now();
         let mut next_check = now.saturating_add(BROADCAST_FIRST_CHECK_SECS);
@@ -3760,16 +3920,23 @@ impl Node {
     ) -> BroadcastSends {
         let results = join_all(
             list.iter()
-                .map(|&i| self.post_to_source(txid, hex, posts, i)),
+                .map(|&i| self.post_to_source(txid, hex, posts, i, posts.slot(i, hex))),
         )
         .await;
+        self.count_broadcast_answers(results)
+    }
+
+    fn count_broadcast_answers(&self, results: Vec<CompletedPost>) -> BroadcastSends {
         let mut sends = BroadcastSends {
             answered: Default::default(),
             accepted: 0,
             already_confirmed: 0,
             errors: Vec::new(),
         };
-        for (&i, answer) in list.iter().zip(results) {
+        for CompletedPost {
+            source: i, answer, ..
+        } in results
+        {
             if !matches!(answer, PostAnswer::Unavailable(_)) {
                 sends.answered.insert(i);
             }
@@ -3781,6 +3948,10 @@ impl Node {
                 PostAnswer::Refused(e) | PostAnswer::Unavailable(e) => sends.errors.push(e),
                 _ => {}
             }
+            #[cfg(all(test, feature = "server"))]
+            if tests::DISQUALIFY_AFTER_ANSWER.take() {
+                self.mark_bad(0, "bad block".into());
+            }
         }
         sends
     }
@@ -3791,37 +3962,21 @@ impl Node {
         hex: &Arc<str>,
         posts: &BroadcastPosts,
         i: usize,
-    ) -> PostAnswer {
-        let key = (i, hex.clone());
-        let slot = {
-            let mut sources = lock(&posts.sources);
-            let now = Instant::now();
-            sources.retain(|_, post| {
-                post.slot.strong_count() > 0
-                    && now.saturating_duration_since(post.started) < BROADCAST_SHARE_LIMIT
-            });
-            sources
-                .get(&key)
-                .and_then(|post| post.slot.upgrade())
-                .unwrap_or_else(|| {
-                    let slot = Arc::new(PostSlot::new(None));
-                    sources.insert(
-                        key.clone(),
-                        InFlightPost {
-                            slot: Arc::downgrade(&slot),
-                            started: now,
-                        },
-                    );
-                    slot
-                })
-        };
+        slot: Arc<PostSlot>,
+    ) -> CompletedPost {
         // Waiters share even a refusal. If the sender is cancelled, a waiter
         // takes its place, and a slot with no remaining callers expires.
-        let mut result = slot.lock().await;
-        if let Some(answer) = result.as_ref() {
+        let _sender = slot.sender.lock().await;
+        if let Some(answer) = slot.answer.get() {
             return answer.clone();
         }
-        let answer = self.post_once(i, txid, hex).await;
+        let answer = CompletedPost {
+            source: i,
+            answer: self.post_once(i, txid, hex).await,
+            #[cfg(feature = "server")]
+            at: Instant::now(),
+        };
+        let key = (i, hex.clone());
         let mut sources = lock(&posts.sources);
         // A slow answer may arrive after a newer POST has taken this key.
         if sources
@@ -3830,8 +3985,7 @@ impl Node {
         {
             sources.remove(&key);
         }
-        *result = Some(answer.clone());
-        answer
+        slot.answer.get_or_init(|| answer).clone()
     }
 
     async fn post_once(&self, i: usize, txid: Txid, hex: &str) -> PostAnswer {
@@ -4379,6 +4533,36 @@ pub fn header_hex(h: &Header) -> String {
 mod tests {
     use super::*;
     use crate::proof::verify_block_for;
+
+    #[cfg(feature = "server")]
+    thread_local! {
+        pub(super) static DISQUALIFY_AFTER_ANSWER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test(start_paused = true)]
+    async fn hybrid_checks_eligibility_in_configured_order() {
+        use crate::demo::fakes::{FakeSource, build_chain, spend, started_node, tx_hex};
+
+        for enabled in [false, true] {
+            let blocks = build_chain(2, 1);
+            let a = FakeSource::honest("alice", &blocks);
+            let b = FakeSource::honest("bob", &blocks);
+            let (node, _) = started_node(&[a.clone(), b.clone()], &blocks).await;
+            if enabled {
+                node.enable_broadcast_drains(tokio::runtime::Handle::current());
+            }
+            a.with(|s| s.request_delay = Some(Duration::from_secs(4)));
+            b.with(|s| s.reject_body = Some("txn-already-confirmed".into()));
+            let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+            DISQUALIFY_AFTER_ANSWER.set(true);
+            assert_eq!(
+                node.broadcast(&tx_hex(&tx)).await.unwrap(),
+                tx.compute_txid()
+            );
+            assert!(node.alarms().contains_key("source-bad:alice"));
+        }
+    }
 
     fn settings(network: Network) -> Settings {
         Settings {

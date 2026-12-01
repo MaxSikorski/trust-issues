@@ -731,3 +731,46 @@ fn a_tor_address_with_a_login_is_refused_and_never_printed() {
     assert!(out(&o).contains("tor_socks"), "{}", out(&o));
     assert!(!out(&o).contains("sentinel"), "{}", out(&o));
 }
+
+#[test]
+fn electrum_is_opt_in_and_uses_flag_env_file_precedence() {
+    let fixture = file(
+        "electrum-bind",
+        "network = 'signet'\ntor_socks = '127.0.0.1:9050'\nelectrum_bind = '127.0.0.1:50001'\n",
+    );
+    for (env, flag, port) in [
+        (None, None, 50001),
+        (Some("127.0.0.1:50102"), None, 50102),
+        (Some("invalid"), Some("127.0.0.1:50103"), 50103),
+    ] {
+        let mut cmd = bin();
+        cmd.args(["check-config", "--config"]).arg(&fixture);
+        if let Some(env) = env {
+            cmd.env("TRUST_ISSUES_ELECTRUM_BIND", env);
+        }
+        if let Some(flag) = flag {
+            cmd.args(["--electrum-bind", flag]);
+        }
+        let o = cmd.output().unwrap();
+        assert!(
+            o.status.success() && out(&o).contains(&format!("electrum_bind: 127.0.0.1:{port}")),
+            "{}",
+            out(&o)
+        );
+    }
+    let o = base_env(&mut bin()).arg("check-config").output().unwrap();
+    assert!(
+        o.status.success() && out(&o).contains("electrum_bind: off"),
+        "{}",
+        out(&o)
+    );
+    let o = base_env(&mut bin())
+        .args(["check-config", "--electrum-bind", "invalid"])
+        .output()
+        .unwrap();
+    assert!(
+        !o.status.success() && out(&o).contains("electrum_bind"),
+        "{}",
+        out(&o)
+    );
+}

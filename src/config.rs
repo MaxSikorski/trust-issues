@@ -90,6 +90,7 @@ pub struct SourceSpec {
 pub struct Config {
     pub network: Network,
     pub rpc_bind: SocketAddr,
+    pub electrum_bind: Option<SocketAddr>,
     pub rpc_user: Option<String>,
     pub rpc_password: Option<String>,
     pub data_dir: PathBuf,
@@ -105,6 +106,7 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("network", &self.network)
             .field("rpc_bind", &self.rpc_bind)
+            .field("electrum_bind", &self.electrum_bind)
             .field("data_dir", &self.data_dir)
             .field("poll_interval_secs", &self.poll_interval_secs)
             .field("checkpoint", &self.checkpoint)
@@ -120,6 +122,7 @@ impl std::fmt::Debug for Config {
 struct FileConfig {
     network: Option<String>,
     rpc_bind: Option<String>,
+    electrum_bind: Option<String>,
     rpc_user: Option<String>,
     rpc_password: Option<String>,
     data_dir: Option<PathBuf>,
@@ -254,6 +257,7 @@ pub struct Overrides {
     pub network: Option<String>,
     pub tor_socks: Option<String>,
     pub rpc_bind: Option<String>,
+    pub electrum_bind: Option<String>,
     pub data_dir: Option<PathBuf>,
     /// The numbers arrive as text and are parsed only once they have won.
     pub poll_interval_secs: Option<String>,
@@ -359,9 +363,10 @@ fn parse_note(e: &toml::de::Error, text: &str) -> String {
     let line = before.matches('\n').count() + 1;
     let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
     let mut note = format!("line {line}, column {col}: wrong type or syntax");
-    const KEYS: [&str; 12] = [
+    const KEYS: [&str; 13] = [
         "network",
         "rpc_bind",
+        "electrum_bind",
         "rpc_user",
         "rpc_password",
         "data_dir",
@@ -426,6 +431,17 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
             .map_err(|_| {
                 ConfigError::BadValue("rpc_bind must be an address like 127.0.0.1:38332".into())
             })?;
+
+    let electrum_bind = text_setting(
+        "electrum_bind",
+        o.electrum_bind.as_deref(),
+        file.electrum_bind.as_deref(),
+    )?
+    .map(|addr| addr.parse())
+    .transpose()
+    .map_err(|_| {
+        ConfigError::BadValue("electrum_bind must be an address like 127.0.0.1:50001".into())
+    })?;
 
     if file.rpc_user.as_deref().is_some_and(|u| u.contains(':')) {
         return Err(ConfigError::BadValue(
@@ -541,6 +557,7 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
     Ok(Config {
         network,
         rpc_bind,
+        electrum_bind,
         rpc_user: file.rpc_user,
         rpc_password: file.rpc_password,
         data_dir,

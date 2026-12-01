@@ -18,6 +18,8 @@ pub mod time;
 #[cfg(feature = "server")]
 pub mod config;
 #[cfg(feature = "server")]
+pub mod electrum;
+#[cfg(feature = "server")]
 pub mod esplora;
 #[cfg(feature = "server")]
 pub mod rpc;

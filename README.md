@@ -80,6 +80,8 @@ Then point LND (`bitcoind.rpchost=127.0.0.1:38332`, `bitcoind.rpccookie=<data_di
 
 **Old blocks:** LND's wallet looks up blocks from long before Trust Issues's starting point (it searches from block 0 for its "birthday"). For those, two explorers must agree on the block, its header must check out, and a disagreement is refused and reported. That's cross-checked, not proven like the chain from the starting point on, so they're reported with 0 confirmations. The tip, which keeps your channels safe, always comes from the proven chain.
 
+For local Electrum clients, uncomment `electrum_bind = "127.0.0.1:50001"` in the signet config. Address history and home LAN wallet setup come later.
+
 ## Run it with Docker
 This starts Tor, Trust Issues and one Lightning node together. It's signet only.
 

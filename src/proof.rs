@@ -228,6 +228,9 @@ pub fn verify_merkle_branch(
             buf[..32].copy_from_slice(&acc);
             buf[32..].copy_from_slice(&sibling);
         } else {
+            if sibling == acc {
+                return Err(ProofError::BadMerkleProof);
+            }
             buf[..32].copy_from_slice(&sibling);
             buf[32..].copy_from_slice(&acc);
         }

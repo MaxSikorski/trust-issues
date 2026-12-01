@@ -150,6 +150,10 @@ pub struct FakeState {
     pub mempool: HashMap<Txid, Transaction>,
     /// Serve these transaction bytes independently of the block and its proof.
     pub raw_tx_override: Option<Transaction>,
+    /// Lie: answer every status as confirmed in this block, known or not.
+    pub claim_confirmed_in: Option<BlockHash>,
+    /// Only the raw-transaction read fails, with this error.
+    pub raw_tx_fail: Option<SourceError>,
     /// Only the Merkle endpoint fails.
     pub merkle_error: Option<SourceError>,
     pub calls: usize,
@@ -438,6 +442,9 @@ impl Source for FakeSource {
         let mut s = self.guard().await?;
         s.raw_tx_calls += 1;
         s.last_raw_tx = Some(txid);
+        if let Some(e) = &s.raw_tx_fail {
+            return Err(e.clone());
+        }
         if let Some(tx) = &s.raw_tx_override {
             return Ok(serialize(tx));
         }
@@ -449,6 +456,13 @@ impl Source for FakeSource {
     async fn tx_status(&self, txid: Txid) -> Result<TxStatus, SourceError> {
         self.with(|s| s.status_calls += 1);
         let s = self.guard().await?;
+        if let Some(hash) = s.claim_confirmed_in {
+            return Ok(TxStatus {
+                confirmed: true,
+                block_height: Some(1),
+                block_hash: Some(hash),
+            });
+        }
         if s.missing_status == Some(txid) {
             return Err(SourceError::NotFound);
         }

@@ -647,6 +647,72 @@ async fn an_unconfirmed_broadcast_is_seen_after_one_raw_read_per_check() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unproven_confirmed_claim_does_not_count_as_a_broadcast_sighting() {
+    use bitcoin::hashes::Hash;
+    let pair = RelayPair::new().await;
+    // Bob never takes the transaction and claims it confirmed in a block
+    // that isn't on our chain: two explorers like him could hide the alarm.
+    pair.b.with(|s| {
+        s.reject_body = Some("refused".into());
+        s.claim_confirmed_in = Some(bitcoin::BlockHash::all_zeros());
+    });
+    pair.send().await;
+    assert_eq!(pair.posts(), [1, 1]);
+
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.b.with(|s| s.raw_tx_calls), 1, "check the claim");
+    assert_eq!(pair.posts(), [1, 2], "re-send to the explorer that lied");
+
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(has_alarm(&pair.node, "broadcast-not-seen"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_raw_read_after_a_status_is_unknown_not_a_refusal() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    // A good check first: both explorers have it.
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(!has_alarm(&pair.node, "broadcast-not-seen"));
+    // Then every raw read fails with a 5xx after a good status.
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| {
+            s.raw_tx_fail = Some(SourceError::Http {
+                status: 500,
+                body: "busy".into(),
+            });
+        });
+    }
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    for source in [&pair.a, &pair.b] {
+        assert_eq!(source.with(|s| s.raw_tx_calls), 2);
+    }
+    assert_eq!(pair.posts(), [1, 1], "no re-send on a failed read");
+    assert!(
+        !has_alarm(&pair.node, "broadcast-not-seen"),
+        "explorers that answered the status aren't counted as missing it"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn already_in_the_chain_on_a_resend_counts_as_a_sighting() {
+    let pair = RelayPair::new().await;
+    // Bob's index lags its own node: unconfirmed status, no bytes, and the
+    // re-send says the transaction is already mined.
+    pair.b
+        .with(|s| s.reject_body = Some("Transaction already in block chain".into()));
+    pair.send().await;
+    pair.clock.advance(BROADCAST_ALARM_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts(), [1, 2]);
+    assert!(!has_alarm(&pair.node, "broadcast-not-seen"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_different_transaction_does_not_count_as_a_broadcast_sighting() {
     let pair = RelayPair::new().await;
     pair.send().await;

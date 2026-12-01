@@ -263,7 +263,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (94)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (97)
 | Test | Checks |
 |---|---|
 | hybrid_watches_at_55_seconds_and_logs_the_late_refusal | Alice accepts at 1 s. The watch is absent at 54.999 s and present when the RPC succeeds at 55 s. Bob’s refusal at 90 s is logged without transaction hex, and a newer witness keeps its bytes and send time. |
@@ -298,6 +298,9 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_source_that_forgets_a_broadcast_gets_it_again | Re-sent after the 60 s check |
 | an_unconfirmed_status_for_a_missing_broadcast_triggers_a_resend_and_alarm | The missing explorer reports unconfirmed and returns 404 for the bytes. It gets the transaction again after 60 seconds and continued refusal leaves the broadcast unseen by that explorer. |
 | an_unconfirmed_broadcast_is_seen_after_one_raw_read_per_check | Each explorer verifies its sighting with one raw read per check. Neither gets a resend and the alarm clears. |
+| an_unproven_confirmed_claim_does_not_count_as_a_broadcast_sighting | An explorer that never took the transaction claims it confirmed in a block off our chain. The claim is checked with one raw read, the explorer gets the transaction again, and the not-seen alarm still fires. |
+| a_failed_raw_read_after_a_status_is_unknown_not_a_refusal | After a good check, both explorers answer the status but fail the raw read with a 5xx. That round counts as unknown: no re-send and no false not-seen alarm. |
+| already_in_the_chain_on_a_resend_counts_as_a_sighting | An explorer whose index lags its node has no bytes, and the re-send answers "already in block chain". It counts as having the transaction, so no alarm. |
 | a_different_transaction_does_not_count_as_a_broadcast_sighting | Bytes for another txid leave the alarm active without a resend. |
 | a_404_after_35_seconds_still_triggers_a_resend | Both explorers evict the transaction. Each takes 35 seconds to return a 404 and another 35 seconds to accept the re-send. Both acceptances count toward clearing the alarm. |
 | too_few_sources_seeing_a_broadcast_raises_a_critical_alarm | Fewer than two after 5 min means an alarm |
@@ -572,4 +575,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-**Total: 486 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 489 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

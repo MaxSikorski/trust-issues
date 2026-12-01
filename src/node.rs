@@ -4571,12 +4571,21 @@ impl Node {
                     && let Some(tx) = self.transaction_in_block(i, txid, block).await
                 {
                     self.record_confirmation(txid, generation, block, tx);
+                    return Some(true);
                 }
-                return Some(true);
+                // A "confirmed" we couldn't prove (not ready yet, a block off
+                // our best chain, no valid proof) is only a claim: two lying
+                // explorers could otherwise hide the not-seen alarm. Check
+                // that it really has our transaction instead.
+                self.call(i, |s| source_raw_tx(s, txid)).await
             }
             // Esplora can report an unknown transaction as unconfirmed.
             Ok(_) => self.call(i, |s| source_raw_tx(s, txid)).await,
-            Err(e) => Err(e),
+            Err(SourceError::NotFound) => Err(SourceError::NotFound),
+            Err(
+                SourceError::Cooling | SourceError::RateLimited { .. } | SourceError::Transport(_),
+            ) => return None,
+            Err(_) => return Some(false),
         };
         match presence {
             Ok(raw) => {
@@ -4593,16 +4602,17 @@ impl Node {
                 {
                     return None;
                 }
-                let accepted = self.send_broadcast(txid, hex, posts, &[i]).await.accepted;
-                if accepted > 0 {
+                let sends = self.send_broadcast(txid, hex, posts, &[i]).await;
+                if sends.accepted > 0 {
                     info!(%txid, source = %self.name(i), "re-sent broadcast to a source that didn't have it");
                 }
-                Some(accepted > 0)
+                // "Already in the block chain" means its node has it mined
+                // even if its index hasn't caught up.
+                Some(sends.accepted > 0 || sends.already_confirmed > 0)
             }
-            Err(
-                SourceError::Cooling | SourceError::RateLimited { .. } | SourceError::Transport(_),
-            ) => None,
-            Err(_) => Some(false),
+            // The status read answered; a failed second read (a 5xx, a cut
+            // connection, a garbled body) says nothing either way.
+            Err(_) => None,
         }
     }
 

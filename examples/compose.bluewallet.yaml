@@ -45,10 +45,14 @@ services:
         target: /run/hub/tls.cert
         read_only: true
         bind: {create_host_path: false}
+    # Docker Desktop publishes no port for a container whose networks are all
+    # internal, so hub_publish exists only to carry the 127.0.0.1:3000 mapping.
+    # It is the one network here with a route out; lndhub needs none.
     ports: ["127.0.0.1:3000:3000"]
     networks:
       backend: {ipv4_address: 172.31.250.242}
       hub_db: {}
+      hub_publish: {}
     depends_on:
       lnd: {condition: service_started}
       postgres: {condition: service_healthy}
@@ -76,6 +80,9 @@ services:
 
 networks:
   hub_db: {internal: true}
+  hub_publish:
+    # No outbound NAT: this bridge only carries the loopback port mapping.
+    driver_opts: {com.docker.network.bridge.enable_ip_masquerade: "false"}
 
 secrets:
   db_password:

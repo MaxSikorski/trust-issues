@@ -88,11 +88,18 @@ for storage, extra in storage_configs.items():
     assert (port["host_ip"], str(port["published"]), port["target"], port["protocol"]) == (
         "127.0.0.1", "3000", 3000, "tcp"
     )
-    assert set(hub["networks"]) == {"backend", "hub_db"}
+    assert set(hub["networks"]) == {"backend", "hub_db", "hub_publish"}
     assert hub["networks"]["backend"]["ipv4_address"] == "172.31.250.242"
     assert set(db["networks"]) == {"hub_db"}
     assert {k for k, v in services.items() if "hub_db" in v["networks"]} == {"lndhub", "postgres"}
-    assert all(combined["networks"][n].get("internal") for n in hub["networks"])
+    assert all(combined["networks"][n].get("internal") for n in ("backend", "hub_db"))
+    # Only the hub may join the one non-internal network, which carries the loopback port.
+    assert {k for k, v in services.items() if "hub_publish" in v["networks"]} == {"lndhub"}
+    assert not combined["networks"]["hub_publish"].get("internal")
+    # Live check 2026-11-30: with masquerade off the port still publishes and egress times out.
+    assert combined["networks"]["hub_publish"].get("driver_opts") == {
+        "com.docker.network.bridge.enable_ip_masquerade": "false"
+    }, "hub_publish must not NAT outbound traffic"
     assert hub["platform"] == "linux/amd64"
     assert hub["image"] == "ghcr.io/getalby/lndhub.go:main-a0f7607@sha256:4dc147e54f611939359e7550f488a473aa5ce9478d8da599afc399c585197446"
     assert db["image"] == "postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37"

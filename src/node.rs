@@ -1639,11 +1639,6 @@ impl Node {
             .saturating_sub(self.last_progress.load(Ordering::Relaxed))
     }
 
-    #[cfg(feature = "server")]
-    pub(crate) fn electrum_headers_from(&self) -> Option<u32> {
-        self.settings.electrum_headers_from
-    }
-
     pub fn network(&self) -> Network {
         self.settings.network
     }
@@ -2078,6 +2073,11 @@ impl Node {
                     Err(why) => return Err(Restore::TryLater(Box::new(s), why)),
                 };
                 let mut chain = self.chain_at_checkpoint(height, header);
+                // The wallet floor first: with it the walk isn't "done" yet,
+                // so the saved headers are kept until the walk reaches them.
+                if let Some(floor) = self.settings.electrum_headers_from {
+                    chain.set_walk_floor(floor);
+                }
                 match self.restore_chain(&s) {
                     Ok(saved) => chain.reuse_ancestors(saved),
                     Err(why) => self.discard_saved_state(&why),

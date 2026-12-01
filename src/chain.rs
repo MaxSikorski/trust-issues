@@ -402,6 +402,15 @@ impl HeaderChain {
     }
 
     fn splice_saved_ancestors(&mut self) {
+        self.try_splice_saved_ancestors();
+        // Once the walk is finished it never reaches lower, so whatever is
+        // left can't link any more: don't keep it in memory.
+        if self.deep_walk_done() {
+            self.saved_ancestors = None;
+        }
+    }
+
+    fn try_splice_saved_ancestors(&mut self) {
         let Some(mut saved) = self.saved_ancestors.take() else {
             return;
         };
@@ -506,6 +515,11 @@ impl HeaderChain {
     /// How many headers below the checkpoint the walk has proven.
     pub fn walked_len(&self) -> usize {
         self.walked.len()
+    }
+
+    /// Saved headers from before a long break still waiting to link (diagnostics).
+    pub fn saved_ancestors_len(&self) -> usize {
+        self.saved_ancestors.as_ref().map_or(0, |s| s.headers.len())
     }
 
     /// Check a run of headers (oldest first) whose first header's parent we

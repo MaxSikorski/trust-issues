@@ -3810,3 +3810,48 @@ async fn single_headers_wait_for_the_walk_down_to_the_configured_floor() {
     assert_eq!(a.with(|s| s.hash_at_calls), votes_before[0] + 1);
     assert_eq!(b.with(|s| s.hash_at_calls), votes_before[1] + 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn single_headers_and_ranges_agree_during_the_consensus_walk() {
+    // No wallet floor, but consensus still walks back to the period start (0):
+    // a single header mid-walk must wait like a range, not go to a vote.
+    let blocks = build_chain(72, 1);
+    let sources = ["a", "b"].map(|n| FakeSource::honest(n, &blocks));
+    let mut params = bitcoin::params::Params::new(bitcoin::Network::Regtest);
+    params.no_pow_retargeting = false;
+    let node = Arc::new(
+        Node::new(
+            settings(Some((70, blocks[70].block_hash()))),
+            vec![sources[0].clone(), sources[1].clone()],
+            Arc::new(ManualClock::new(blocks[72].header.time.into())),
+        )
+        .with_chain_params(params),
+    );
+    node.start().await.unwrap();
+    let lowest = node.with_chain(|c| c.headers_proven_from());
+    assert!(lowest > 10, "the walk hasn't finished yet ({lowest})");
+    let votes = || {
+        sources
+            .iter()
+            .map(|s| s.with(|st| st.hash_at_calls))
+            .sum::<usize>()
+    };
+    let before = votes();
+    let mut client = Client::connect(node);
+    let one = client.call("blockchain.block.header", json!([10])).await;
+    let range = client
+        .call("blockchain.block.headers", json!([10, 1]))
+        .await;
+    assert_eq!(one["error"], range["error"], "{one} vs {range}");
+    assert!(
+        one["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("still being checked")
+    );
+    assert_eq!(
+        votes(),
+        before,
+        "no two-explorer vote for a height the walk will prove"
+    );
+}

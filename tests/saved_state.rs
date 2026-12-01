@@ -834,3 +834,29 @@ async fn a_fresh_checkpoints_retarget_waits_for_the_saved_walk_to_link() {
         }));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn saved_ancestors_the_walk_will_never_reach_are_released() {
+    // No wallet floor and no retarget: the fresh checkpoint needs no walk,
+    // so the old headers can never link and mustn't stay in memory.
+    let old = build_chain(150, 1);
+    let a = source("a", &old);
+    let b = source("b", &old);
+    let clock = Arc::new(ManualClock::new(old[150].header.time.into()));
+    let first = Node::new(settings(None), vec![a.clone(), b.clone()], clock.clone());
+    first.tick().await;
+    let saved = first.save_state().unwrap();
+    let fresh = fork(&old, 150, 300, 2);
+    clock.set(fresh[450].header.time.into());
+    for s in [&a, &b] {
+        s.set_chain(&fresh);
+    }
+    let restarted = Node::new(settings(None), vec![a.clone(), b.clone()], clock.clone());
+    restarted.load_state(&saved).unwrap();
+    restarted.start().await.unwrap();
+    restarted.tick().await;
+    restarted.with_chain(|c| {
+        assert!(c.walk_back_done());
+        assert_eq!(c.saved_ancestors_len(), 0);
+    });
+}

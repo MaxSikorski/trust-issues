@@ -67,12 +67,16 @@ impl TokenBucket {
     /// An ordinary burst of exactly `capacity` simultaneous calls arriving just
     /// after an Electrum dispatch waits at most `1 / rate` seconds for its last call.
     pub fn try_take_spare(&mut self, now: Instant) -> bool {
-        self.refill(now);
-        if self.rate < ELECTRUM_MIN_REQUESTS_PER_SEC || self.tokens < self.capacity {
+        if !self.has_spare(now) {
             return false;
         }
         self.tokens -= 1.0;
         true
+    }
+
+    pub(crate) fn has_spare(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        self.rate >= ELECTRUM_MIN_REQUESTS_PER_SEC && self.tokens >= self.capacity
     }
 
     /// Identifies the slot just taken, while the caller still holds the lock.

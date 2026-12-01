@@ -2,21 +2,24 @@
 //! or your own), reached over Tor for onions.
 //!
 //! Each source gets its own Tor circuit (a distinct SOCKS username, which Tor
-//! isolates by default), and every broadcast gets a fresh one.
+//! isolates by default), and each broadcast or address lookup gets a fresh one.
 
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::deserialize;
-use bitcoin::hex::FromHex;
+use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::{BlockHash, TxMerkleNode, Txid};
 use serde::Deserialize;
 
 use crate::config::{Route, SourceSpec};
-use crate::source::{FeeMap, MerkleProof, Outspend, Source, SourceError, TxStatus, clean_text};
+use crate::source::{
+    FeeMap, HistoryItem, MerkleProof, Outspend, Source, SourceError, TxStatus, clean_text,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(90);
 /// Signet and mainnet blocks are at most 4 MB; refuse anything far bigger.
@@ -30,7 +33,7 @@ pub struct EsploraSource {
     client: reqwest::Client,
     /// Session tag that keeps this source on its own circuit.
     session: String,
-    broadcasts: AtomicU64,
+    isolations: AtomicU64,
     /// Body bytes taken from this source's answers so far (a test checks
     /// that an oversized answer stops being read near the limit).
     body_bytes: AtomicU64,
@@ -80,7 +83,7 @@ impl EsploraSource {
             route: spec.route.clone(),
             client: build_client(&spec.route, &session)?,
             session,
-            broadcasts: AtomicU64::new(0),
+            isolations: AtomicU64::new(0),
             body_bytes: AtomicU64::new(0),
         })
     }
@@ -120,15 +123,19 @@ async fn read_body_counted(
     error: fn(u16, &str) -> SourceError,
 ) -> Result<Vec<u8>, SourceError> {
     let status = resp.status().as_u16();
-    let retry_after = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
     // A slow-down needs no body. Returning before reading one means the
     // instruction is recorded even if the caller stops waiting meanwhile.
-    if let Err(e @ SourceError::RateLimited { .. }) = classify(status, retry_after, &[], error) {
-        return Err(e);
+    let header = resp.headers().get(reqwest::header::RETRY_AFTER);
+    if status == 429 || (status == 503 && header.is_some()) {
+        let retry_after = header.and_then(|v| {
+            let value = v.to_str().ok()?.trim();
+            value.parse::<u64>().ok().or_else(|| {
+                let date = httpdate::parse_http_date(value).ok()?;
+                let delay = date.duration_since(std::time::SystemTime::now()).ok()?;
+                Some(delay.as_secs() + u64::from(delay.subsec_nanos() != 0))
+            })
+        });
+        return Err(SourceError::RateLimited { retry_after });
     }
     if resp.content_length().is_some_and(|l| l as usize > MAX_BODY) {
         return Err(SourceError::Invalid("answer too large".into()));
@@ -153,7 +160,12 @@ async fn read_body_counted(
         }
         body.extend_from_slice(&chunk);
     }
-    classify(status, retry_after, &body, error)
+    // Any 2xx counts: mempool.space answers /fee-estimates with 203.
+    if resp.status().is_success() {
+        Ok(body)
+    } else {
+        Err(error(status, &String::from_utf8_lossy(&body)))
+    }
 }
 
 fn http_error(status: u16, body: &str) -> SourceError {
@@ -166,41 +178,81 @@ fn http_error(status: u16, body: &str) -> SourceError {
     }
 }
 
-fn classify(
-    status: u16,
-    retry_after: Option<u64>,
-    body: &[u8],
-    error: fn(u16, &str) -> SourceError,
-) -> Result<Vec<u8>, SourceError> {
-    match status {
-        // Any 2xx counts: mempool.space answers /fee-estimates with 203.
-        200..=299 => Ok(body.to_vec()),
-        429 => Err(SourceError::RateLimited { retry_after }),
-        // A 503 that says when to come back is asking us to slow down too
-        // (RFC 9110 section 10.2.3).
-        503 if retry_after.is_some() => Err(SourceError::RateLimited { retry_after }),
-        s => Err(error(s, &String::from_utf8_lossy(body))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn retry_after_on_a_503_is_a_rate_limit() {
+    async fn classify_response(
+        status: u16,
+        retry_after: Option<&str>,
+    ) -> Result<Vec<u8>, SourceError> {
+        let mut response = axum::http::Response::builder().status(status);
+        if let Some(value) = retry_after {
+            response = response.header("retry-after", value);
+        }
+        read_body_counted(
+            response.body("").unwrap().into(),
+            &AtomicU64::new(0),
+            None,
+            http_error,
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_dates_and_malformed_headers_on_503_and_429() {
+        use crate::demo::fakes::{FakeSource, genesis, started_node};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let blocks = [genesis()];
+        let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+        let (node, _) = started_node(&sources, &blocks).await;
+        node.get_block(blocks[0].block_hash()).await.unwrap();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        for status in [503, 429] {
+            let now = SystemTime::now();
+            let retry_at = now + Duration::from_secs(120);
+            let date = httpdate::fmt_http_date(retry_at);
+            let error = classify_response(status, Some(&date)).await.unwrap_err();
+            let SourceError::RateLimited {
+                retry_after: Some(wait),
+            } = error
+            else {
+                panic!("{error:?}")
+            };
+            // HTTP dates have whole-second precision. Allow the wall clock to
+            // cross a second between formatting and parsing the header.
+            let epoch = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap().as_secs();
+            assert!((epoch(retry_at) - epoch(SystemTime::now())..=120).contains(&wait));
+            sources[0].with(|s| s.fail_next.push_back(error));
+            let mut lookup = std::pin::pin!(node.scripthash_history([0; 32]));
+            let _ = futures::poll!(&mut lookup);
+            let cooling = || node.status()["sources"][0]["cooling"].as_bool().unwrap();
+            assert!(cooling());
+            tokio::time::advance(Duration::from_secs(wait - 1)).await;
+            assert!(cooling());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(!cooling());
+            assert_eq!(
+                classify_response(status, Some("invalid")).await,
+                Err(SourceError::RateLimited { retry_after: None })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_on_a_503_is_a_rate_limit() {
         assert!(matches!(
-            classify(503, Some(600), b"", http_error),
+            classify_response(503, Some("600")).await,
             Err(SourceError::RateLimited {
                 retry_after: Some(600)
             })
         ));
         assert!(matches!(
-            classify(503, None, b"busy", http_error),
+            classify_response(503, None).await,
             Err(SourceError::Http { status: 503, .. })
         ));
         assert!(matches!(
-            classify(429, None, b"", http_error),
+            classify_response(429, None).await,
             Err(SourceError::RateLimited { retry_after: None })
         ));
     }
@@ -259,6 +311,44 @@ mod tests {
         }
         drop(partial);
         assert_eq!(source.body_bytes.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn history_pages_parse_only_wallet_fields_and_reject_malformed_rows() {
+        use serde_json::json;
+        let id = "ab".repeat(32);
+        let hash = "12".repeat(32);
+        let row = json!({"txid":id,"status":{"confirmed":true,"block_hash":hash,"block_height":42},
+                         "fee":123,"vin":"ignored","vout":[{}]});
+        let parse = |row| parse_history(&serde_json::to_vec(&json!([row])).unwrap(), true);
+        let item = parse(row.clone()).unwrap().remove(0);
+        assert_eq!(item.txid.to_string(), id);
+        assert_eq!(item.block_hash.unwrap().to_string(), hash);
+        assert_eq!(
+            (item.confirmed, item.block_height, item.fee),
+            (true, Some(42), Some(123))
+        );
+        for (field, value) in [
+            ("txid", json!("bad")),
+            ("fee", json!(-1)),
+            ("status", json!({"confirmed":true})),
+            ("status", json!({"confirmed":"true"})),
+            (
+                "status",
+                json!({"confirmed":true,"block_hash":"wrong","block_height":4}),
+            ),
+        ] {
+            let mut bad = row.clone();
+            bad[field] = value;
+            assert!(matches!(parse(bad), Err(SourceError::Invalid(_))));
+        }
+        let unconfirmed = json!([{"txid":id,"status":{"confirmed":false}}]);
+        let mem = parse_history(&serde_json::to_vec(&unconfirmed).unwrap(), false).unwrap();
+        assert_eq!(
+            (mem[0].confirmed, mem[0].fee, mem[0].block_height),
+            (false, None, None)
+        );
+        assert!(parse_history(b"{}", false).is_err());
     }
 
     /// A chunked answer has no length up front. A tiny HTTP server on
@@ -343,6 +433,42 @@ struct StatusJson {
     block_hash: Option<String>,
 }
 
+fn parse_history(bytes: &[u8], chain: bool) -> Result<Vec<HistoryItem>, SourceError> {
+    #[derive(Deserialize)]
+    struct Row {
+        txid: String,
+        status: StatusJson,
+        fee: Option<u64>,
+    }
+    let invalid = || SourceError::Invalid("invalid address history".into());
+    let rows: Vec<Row> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    if rows.len() > if chain { 25 } else { 50 } {
+        return Err(invalid());
+    }
+    rows.into_iter()
+        .map(|row| {
+            let status = row.status;
+            if status.confirmed != chain
+                || status.block_height.is_some() != chain
+                || status.block_hash.is_some() != chain
+            {
+                return Err(invalid());
+            }
+            Ok(HistoryItem {
+                txid: row.txid.parse().map_err(|_| invalid())?,
+                confirmed: status.confirmed,
+                block_height: status.block_height,
+                block_hash: status
+                    .block_hash
+                    .map(|s| s.parse())
+                    .transpose()
+                    .map_err(|_| invalid())?,
+                fee: row.fee,
+            })
+        })
+        .collect()
+}
+
 #[derive(Deserialize)]
 struct MerkleJson {
     block_height: u32,
@@ -361,6 +487,39 @@ struct OutspendJson {
 impl Source for EsploraSource {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn history_session(self: Arc<Self>) -> Result<Arc<dyn Source>, SourceError> {
+        let n = self.isolations.fetch_add(1, Ordering::Relaxed);
+        let session = format!("{}-history{n}-{}", self.session, random_tag());
+        Ok(Arc::new(Self {
+            client: build_client(&self.route, &session)
+                .map_err(|_| SourceError::Transport("cannot open address lookup session".into()))?,
+            session,
+            name: self.name.clone(),
+            base: self.base.clone(),
+            route: self.route.clone(),
+            isolations: AtomicU64::new(0),
+            body_bytes: AtomicU64::new(0),
+        }))
+    }
+
+    async fn scripthash_chain_txs(
+        &self,
+        sh: [u8; 32],
+        last_seen: Option<Txid>,
+    ) -> Result<Vec<HistoryItem>, SourceError> {
+        let mut path = format!("/scripthash/{}/txs/chain", sh.as_hex());
+        if let Some(after) = last_seen {
+            path.push('/');
+            path.push_str(&after.to_string());
+        }
+        parse_history(&self.get_bytes(&path, None).await?, true)
+    }
+
+    async fn scripthash_mempool_txs(&self, sh: [u8; 32]) -> Result<Vec<HistoryItem>, SourceError> {
+        let path = format!("/scripthash/{}/txs/mempool", sh.as_hex());
+        parse_history(&self.get_bytes(&path, None).await?, false)
     }
 
     async fn tip_hash(&self) -> Result<BlockHash, SourceError> {
@@ -465,7 +624,7 @@ impl Source for EsploraSource {
     async fn broadcast(&self, tx_hex: &str) -> Result<Txid, SourceError> {
         // A fresh circuit for every broadcast, so sends can't be linked to
         // each other or to this source's polling.
-        let n = self.broadcasts.fetch_add(1, Ordering::Relaxed);
+        let n = self.isolations.fetch_add(1, Ordering::Relaxed);
         let client = build_client(
             &self.route,
             &format!("{}-tx{n}-{}", self.session, random_tag()),

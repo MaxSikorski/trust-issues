@@ -2,6 +2,8 @@
 
 All tests are deterministic. They use generated regtest chains and scripted fake explorers (`src/demo/fakes.rs`, shared with the demo through `tests/common/mod.rs`), with no external network, a hand-set clock, and tokio's paused time where waits matter. Run them with `cargo test --locked`.
 
+Broadcast resend fixtures explicitly script HTTP 404 for unknown transactions. Other fake explorers return an unconfirmed status for unknown txids, matching Blockstream electrs.
+
 Two examples are not tests:
 - `examples/liar.rs` (`cargo run --example liar`) prints the five demo scenes from `src/demo/`. The browser version in `docs/` animates the same scenes from a WebAssembly build (`docs/build.sh`). Both refuse to say "caught" unless the code really caught it, and `demo.rs` below checks all five.
 - `examples/socks_probe.rs` checks the SOCKS path to a real onion through your Tor.
@@ -351,7 +353,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | basic_auth_matches_only_complete_credential_pairs | Either complete login works, including a colon in the password. Mixed pairs, partial matches and incomplete fixed-login settings fail. |
 | repeated_login_failures_warn_privately_until_a_quiet_minute | Only failed RPC POSTs with Basic credentials count. A paused monotonic clock controls the rolling window, quiet expiry and log throttle across wall-clock jumps. Status and logs exclude credentials and request bodies. |
 
-## saved_state.rs: restarts (17)
+## saved_state.rs: restarts (19)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
 
 | Test | Checks |
@@ -373,6 +375,8 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | too_few_answers_keep_the_saved_state_for_the_next_round | With no pinned checkpoint and one explorer down, the failed start skips the tip walk. The expired pending broadcast is visible and resent during warm-up, and the next round proves and resumes the saved chain once both explorers answer (427a364 threw it away). |
 | a_restored_node_isnt_synced_until_two_tips_connect | Right after resuming it isn't "synced"; after one round, with both explorers' tips on its chain, it is |
 | the_saved_tip_is_proven_by_another_source_when_one_lies | The first explorer serves a tampered tip block; the second one's copy proves it and the saved chain is kept (427a364 dropped it) |
+| restored_follow_work_fetches_each_recent_body_once_before_wallet_reads | Restoring the tip and warming its five predecessors costs six raw-block requests in total. A second poll and the first wallet lookup use the cached bodies. |
+| fresh_follow_work_warms_six_bodies_across_the_checkpoint | Starting with a checkpoint and no walked headers, the worker follows verified parent hashes to warm all six bodies. A wallet lookup finds all six coinbase payments. |
 
 ## src/main.rs: the program itself (13)
 | Test | Checks |
@@ -391,10 +395,13 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_changed_cookie_path_is_left_for_reuse | If the path changes after the inode check, the replacement cookie survives. |
 | the_state_file_is_private_and_replaced_in_one_step | `state.bin` is written at 0600 through `state.bin.tmp` (a leftover is replaced) and swapped in whole |
 
-## src/esplora.rs: unit tests (3)
+## src/esplora.rs: unit tests (5)
+
 | Test | Checks |
 |---|---|
+| history_pages_parse_only_wallet_fields_and_reject_malformed_rows | Reads the typed fields from Esplora transactions, skips unrelated fields, and rejects malformed hashes, status and fees |
 | retry_after_on_a_503_is_a_rate_limit | A 503 with `Retry-After` is a slow-down like a 429; a bare 503 stays a server error |
+| retry_after_dates_and_malformed_headers_on_503_and_429 | Both statuses use the deadline in an HTTP date. A malformed header requests the default backoff. |
 | only_successful_body_bytes_mark_a_block_started_and_cancelled_bytes_count | A loopback 404 leaves the progress flag clear. The first body chunk of a 200 sets it, and cancelling the download retains its byte count. |
 | a_chunked_answer_is_cut_off_at_the_limit_while_streaming | A loopback HTTP server streams 64 MiB chunked with no length: refused as too large, and reading stops within one 64 KiB chunk past 8 MiB (counted on our side) |
 
@@ -405,7 +412,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (51)
+## electrum.rs: the Electrum TCP protocol (114)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -418,9 +425,9 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | fees_use_btc_per_kb_and_signal_missing_estimates | No quotes give -1, and 10 sat/vB gives 0.0001 BTC/kB |
 | raw_transactions_and_bluewallet_verbose_fallback | Verified bytes, BlueWallet's exact verbose refusal and an unknown transaction |
 | merkle_branches_verify_in_display_order_and_bad_sources_are_excluded | Verifies the returned sibling and position against the header, refuses a wrong height, and quarantines the source of a bad branch |
-| a_merkle_proof_requires_a_verified_transaction_leaf | The same 64-byte leaf excluded by the transaction verifier also fails an Electrum proof request |
+| a_merkle_proof_requires_a_verified_transaction_leaf | An authentic 64-byte leaf cannot supply a proof. Both suppliers remain usable. |
 | broadcast_reaches_both_explorers_and_cleans_refusals | Both explorers receive the transaction, the wallet receives its txid, and a rejection returns the local reason |
-| address_methods_report_a2_and_unknown_methods_have_a_fixed_error | All six address methods return the next-version message, and an unknown method gets -32601 |
+| address_methods_require_a_scripthash_and_unknown_methods_have_a_fixed_error | All six address methods reject malformed scripthashes with -32602, and an unknown method gets -32601 |
 | only_loopback_and_private_network_peers_are_allowed | IPv4 and IPv6 loopback, private, link-local and IPv4-mapped addresses, including the edges of the allowed ranges |
 | abbreviated_versions_default_to_protocol_1_4 | Empty parameters and a client name alone negotiate 1.4 |
 | a_malformed_version_leaves_the_handshake_available | Invalid name and version parameters leave a later valid handshake available |
@@ -436,7 +443,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | confirmed_witness_bytes_come_from_the_verified_block | Raw transaction bytes with the correct txid and a different witness lose to the mined serialization |
 | electrum_relays_preserve_lnd_pending_witness_and_saved_state | Relaying another witness for an LND-pending txid leaves the saved state byte-for-byte intact. Junk fails decoding |
 | concurrent_and_recent_relays_post_once_per_source | Simultaneous and recent identical requests share one POST per explorer. After expiry both receive a fresh POST and the pending list stays empty |
-| lookup_errors_never_record_echoed_txids_in_status | Raw-transaction and Merkle errors retain their HTTP status and redact the echoed txid |
+| lookup_errors_never_record_echoed_txids_in_status | Ordinary raw-transaction errors retain the HTTP status. Isolated Merkle errors leave shared diagnostics alone. Neither exposes the echoed txid. |
 | an_electrum_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve wallet lookups compete for four-token buckets. An LND lookup for a transaction held only by explorers fetches raw bytes and status immediately. Excess wallet requests receive busy |
 | only_two_electrum_explorer_operations_run_at_once | Four duplex clients start lookups against delayed sources. Only two reach the explorers in the first interval |
 | spare_token_waits_end_at_ten_or_thirty_seconds | At 0.099 req/s even a full bucket returns busy at ten seconds for reads and thirty for relay. Explorer call counts stay fixed |
@@ -459,11 +466,100 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_batch_relay_cannot_start_another_post_after_its_deadline | One source receives the relay before the batch ends. A second source exits cooldown after the deadline and receives no POST |
 | idle_time_starts_when_the_last_lookup_finishes | Slow single and batched requests start just before idle expiry and get a full 900 seconds of idle time after completion |
 | a_header_change_during_a_batch_precedes_the_next_queued_reply | A subscribed client receives the finished batch, the new proven tip, then its already queued ping reply |
+| a_history_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve clients request payments. During transaction and parent verification, LND fetches raw bytes and status with zero elapsed time. Excess clients receive busy. |
+| omission_requires_ten_minutes_and_three_confirmations_and_clears | At ten minutes an omission is quiet at two confirmations and warns at three. The lagging source stays quiet. A repeated omission renews the 24-hour warning. Clean lookups of both the same and another address preserve it until expiry. |
+| only_foreign_transactions_and_corrupt_bytes_quarantine_the_supplier | A foreign transaction and substituted bytes quarantine their suppliers. An invalid branch raises a source-specific history warning. |
+| three_chain_pages_are_unioned_and_a_failed_second_page_is_incomplete | Both sources page through 60 entries. A cache hit makes no calls, and a failed second page after expiry leaves only one complete source |
+| two_hundred_full_pages_cannot_vote_for_completeness | One empty complete list bounds a 5,000-row pager. It stops after at most two chain pages and a mempool read. |
+| a_mempool_spend_subtracts_confirmed_funds_and_removes_only_its_prevout | Two confirmed outputs and a mempool spend produce a negative pending delta, one coin and a locally computed fee |
+| address_subscriptions_retry_failed_tips_and_unsubscribe_stops_notifications | An initial null status survives a failed refresh, the next tip sends the changed status, and unsubscribe succeeds exactly once |
+| bluewallet_batches_and_sparrow_subscriptions_use_the_same_proven_payment | Checks all 60 BlueWallet batch replies across 20 hashes, then Sparrow’s version negotiation, tip, subscriptions, history, transaction and proof |
+| old_history_requires_a_cross_checked_header_for_wallet_followups | A missing deep-header vote fails closed. After agreement the wallet reuses the authenticated branch with zero explorer calls and retrieves the mined serialization. |
+| parent_proofs_set_mempool_heights_and_unknown_parents_are_omitted | A confirmed parent yields height 0, a vouched pending parent yields −1, and a missing parent excludes the receipt from the balance. |
+| incomplete_pages_still_contribute_verified_entries_to_the_union | A third source loses its second page. Its 25 proven transactions still appear with two other complete votes |
+| unresolved_prevouts_silently_omit_the_pending_transaction | A pending spend with an unavailable prevout disappears from history and both explorers retain their standing. |
+| subscription_caps_allow_renewal_and_release_on_unsubscribe_and_disconnect | Five connections fill 5,000 subscriptions. Exercises the global and per-client caps, renewal at capacity, unsubscribe and disconnect |
+| a_confirmed_status_cannot_be_downgraded_by_mempool_lists_and_missing_proofs | Two stale mempool indexes and unavailable branches yield a confirmed height inside the local scan window. Outside that window the lookup fails closed. |
+| address_notifications_use_each_subscriptions_own_dialect | A single connection receives a legacy null ID and a 2.0 notification for two changed scripts, preserving each wire spelling |
+| conflicting_mempool_receipts_cannot_credit_the_same_input_twice | Both explorers vouch for both replacements. The query succeeds with zero pending balance and no coins. |
+| saturated_mempools_and_echoed_http_errors_cannot_supply_a_second_vote | A 50-entry response cannot establish completeness, and an echoed HTTP body stays out of diagnostics |
+| twenty_one_external_confirmed_parents_give_height_zero | All 21 external parents supply confirmed outputs to the fee calculation and the child has height 0. |
+| a_complete_index_on_a_side_branch_cannot_supply_a_second_vote | Moving a source to a shorter fork invalidates a cached vote even with the same local tip. Its complete index also fails a fresh quorum |
+| a_spend_revealing_an_unlisted_wallet_coin_fails_closed | An omitted funding transaction pays the script twice. Spending one output fails closed while pending, on four mined retries, and after both the listing and the recent body disappear. |
+| first_sighting_of_a_deep_omission_is_quiet | An already three-deep payment starts its own observation period. |
+| unknown_status_cannot_vouch_for_a_mempool_credit_or_debit | A liar lists both a credit and a debit. The honest explorer returns unconfirmed for unknown txids and later knows the credit bytes. Both transactions still lack a second address-list voucher. |
+| a_cached_or_fresh_vote_from_an_ancestor_tip_is_insufficient | A source rolls back one block on the best chain. Its cached vote and fresh list both lose eligibility. |
+| unverifiable_nominations_cost_only_their_listers_a_vote | Missing bytes, an unavailable branch and a false confirmation each exclude the nominator. Two honest lists still return their payment. |
+| a_proven_foreign_coinbase_costs_no_proof_requests | An unrelated coinbase immediately disqualifies its lister with zero Merkle reads. |
+| history_deadline_includes_in_flight_list_reads | Two 40-second reads hit the shared 60-second deadline and return busy. |
+| excess_unique_entries_cannot_buy_a_complete_vote | Against an empty list, a source with 26 exclusive nominations loses its vote before verification exceeds the allowance. |
+| a_tip_refresh_refetches_only_lists_and_a_reorg_invalidates_the_position | With the recent blocks cached, a new tip costs exactly four explorer calls, all list reads. After a reorg the same transaction is verified at its new height. |
+| a_cooling_third_explorer_does_not_delay_two_current_lists | Two ready indexes finish within one second while a third source observes a 120-second cooldown. |
+| each_address_listing_requests_fresh_source_isolation | Two distinct addresses request two isolated sessions per explorer. |
+| same_block_coins_follow_block_position_then_vout | Two confirmed payments in reverse txid order retain block position. Two pending payments follow by txid, with all four pairs of outputs ordered by vout. |
+| a_branch_from_another_block_is_unusable_without_quarantine | Both sources change forks. Their valid branches for the other block fail quietly. |
+| consecutive_tips_refresh_the_least_recent_subscription_first | After one notification per tip, each of three subscriptions has received an update. |
+| two_complete_lists_survive_a_runaway_third_pager | A 5,000-row third index cannot exhaust the deadline for two honest complete lists. |
+| an_external_parent_proof_suffices_even_when_status_is_missing | A valid Merkle branch and the supplier’s hash at height authenticate a parent despite a missing status. |
+| a_supplier_status_on_another_fork_prevents_merkle_blame | An explicit status on a competing fork protects the supplier even when its height endpoint has caught up. |
+| an_unvouched_external_parent_cannot_fund_a_vouched_child | A pending external parent known to both explorers lacks address-list vouchers and cannot fund the listed child. |
+| an_unresolved_touch_cannot_trigger_a_proof_request | Unknown prevouts on a claimed-confirmed row prevent a proof read. Two independent complete lists still answer. |
+| quarantining_a_mempool_voucher_invalidates_the_cached_credit | Quarantining one of two vouchers invalidates a cached receipt while two complete index voters remain. |
+| the_external_parent_budget_accepts_one_hundred_and_omits_one_hundred_one | Checks both sides of the external-parent cap using previously verified funding transactions. |
+| get_merkle_keeps_the_block_selected_before_a_concurrent_reorg | A reorg replaces the requested block during a raw read. The original request fails quietly. |
+| an_unproven_status_from_a_nonlister_cannot_veto_two_mempool_lists | A third source’s unsupported confirmation leaves two independent mempool nominations intact. |
+| fresh_mempool_lists_renew_a_checked_receipt_without_refetching_its_ancestry | Renewal costs four list reads across two explorers. Losing one voucher on the next lookup removes the credit. |
+| stale_complete_lists_cannot_hide_a_newest_block_spend_or_credit | Both indexes follow the new tip and retain the old lists. A locally verified spend removes an older listed coin and credits an address with two empty lists. |
+| fork_switch_between_listing_and_proof_only_raises_a_history_alarm | Both sources list the payment in block A and return branches for block B at the same height. Each gets a history warning and keeps its global standing. |
+| a_false_confirmation_costs_only_its_claimant_a_vote | An unproved chain nomination leaves two independent mempool nominations and their funded receipt intact. |
+| a_foreign_mempool_spend_is_rejected_before_status_or_parent_proofs | A foreign prevout establishes that the spend does not touch the address. Its lister is quarantined with zero status or proof reads. |
+| refresh_retries_the_front_subscription_then_yields_after_three_failed_tips | Records list request order across four tips. The broken subscription goes first three times, then the healthy one leads. |
+| two_complete_voters_abandon_an_in_flight_list_or_page | An admitted explorer stalls its mempool list or chain page for 120 seconds. Two current voters finish in under two seconds in both cases. |
+| an_over_budget_list_cannot_cancel_the_needed_second_voter | An empty list and 26 exclusive entries still need the slower index. Its overlapping page allows a quorum. |
+| a_full_block_authenticates_a_64_byte_payment_and_ages_its_omission | A full block proves a 64-byte receipt and starts its omission timer. Displacing the block prevents reuse for a standalone branch. |
+| an_omitted_spend_survives_seven_confirmations_then_loses_its_block | Both lists retain only the funding transaction. Its spend still appears at seven confirmations with no spendable coin. Replacing its block restores the coin even when both lists are empty. |
+| a_remembered_nomination_can_be_mined_outside_the_window_without_a_listing | A vouched receipt is mined and later re-mined on a fork. Both confirmations fall outside the scan window. The receipt reuses a proof learned for the spending address, then verifies its new position after the fork with no receipt listing. |
+| subscribed_proofs_survive_churn_and_other_scripts_use_a_5000_entry_lru | A live subscription survives more than 5,000 ordinary probes. At capacity, rereading an older script protects it and the next insertion evicts the least recently used script. |
+| a_recent_external_spend_excludes_a_vouched_receipt_and_its_child | A verified block spends the receipt’s external input elsewhere. Two stale lists still vouch for the receipt and its child, but the wallet shows no history, coins or balance. |
+| a_lagging_mempool_voucher_loses_its_cached_and_fresh_vote | One of two vouchers rolls back one block while two complete indexes stay current. The cached credit disappears immediately and a fresh lookup also returns zero. |
+| blockchain_info_and_history_hits_finish_during_tip_updates | Two Tokio tasks each make 1,024 reads while a third advances the tip. Barriers coordinate the readers and writer, and an independent deadline detects a deadlock. |
+| correcting_both_indexes_removes_a_below_base_fork_credit | Below the checkpoint, proving the same receipt again after ten minutes preserves its omission warning. When both indexes correct the fork, the receipt disappears immediately and stays absent after the answer TTL. |
+| five_thousand_remembered_entries_fit_and_the_next_fails_closed | At 5,000 receipts a reorg replaces one receipt in its existing slot. A 5,001st current receipt triggers “address history too long” on consecutive lookups. |
+| a_proven_spend_survives_an_unavailable_unrelated_parent | A verified block and a standalone branch each establish a spend with an unavailable second parent. After two indexes omit it and the block leaves the scan window, both wallet RPCs fail closed. Restoring the parent gives zero balance and no coins. |
+| confirmed_accounting_caps_distinct_external_parents_at_one_hundred | A mined receipt with 100 distinct external parents credits 900 sats. At 101 the address returns “address history too long” within the parent request budget. |
+| sixty_missing_claims_cost_one_probe_per_lookup_and_expire_per_txid | With 60 invented txids and a fourth explorer offline, three answering explorers receive one raw probe each per lookup. A refresh skips the cached miss and ten-minute expiry permits probing it again. |
+| wallet_transaction_followups_use_history_evidence_or_fresh_sessions | A wallet gets mined bytes and a branch with zero requests or new sessions. On a miss, each follow-up sends all its requests through fresh isolated sessions. |
 
-## src/electrum.rs: unit tests (1)
+## src/electrum.rs: unit tests (2)
 
 | Test | Checks |
 |---|---|
+| p2wpkh_scripthash_reverses_the_electrum_wire_bytes_once | Compares a fixed P2WPKH script digest with its reversed Electrum hex and rejects malformed lengths and characters |
 | large_frame_storage_is_released_before_the_next_read | Recycling a maximum-size frame leaves at most 64 KiB of buffer capacity |
 
-**Total: 387 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+## src/node/history.rs: unit tests (20)
+
+| Test | Checks |
+|---|---|
+| status_uses_block_position_then_mempool_height_and_display_txid | A fixed digest checks two same-block positions, both mempool heights and the txid tie-break. An empty history has null status |
+| two_refilled_sources_skip_a_third_with_no_spare_tokens | Two sources refill and serve both lists in one second with genesis already cached. The depleted third source receives no requests. |
+| verified_cache_evicts_the_least_recently_used_transaction | A recent hit survives insertion of the 20,001st transaction while the oldest untouched entry is evicted. |
+| a_missing_recent_cached_block_returns_busy_without_a_download | With five of six verified bodies cached, the lookup returns busy and both raw-block counters stay fixed. An ordinary getblock fills the gap. The cached answer survives body eviction until its TTL expires, then the cold lookup returns busy again. |
+| blockchain_warnings_are_available_while_the_history_cache_is_locked | An independent thread completes a real getblockchaininfo call while the test keeps the history cache mutex locked. |
+| remembered_and_verified_bytes_share_one_budget_and_evict_idle_scripts_first | Adding a verified transaction to 63 scripts’ retained output data evicts the oldest idle scripts. The subscribed script survives and the combined estimate stays within 64 MiB. |
+| old_block_rescans_cannot_evict_the_six_recent_verified_bodies | A full 256 MiB of older insertions and an ordinary historical getblock leave all six recent verified bodies cached. |
+| a_remembered_position_serves_mined_bytes_after_verified_tx_eviction | After decoded transactions are evicted, the remembered position retrieves the mined serialization from the verified block with zero explorer calls or new sessions. |
+| isolated_session_failures_leave_ordinary_dispatch_available | Transport and HTTP 502 on the isolated session leave the ordinary caller dispatching at the same virtual instant. A 120-second rate limit still blocks dispatch. |
+| removing_remembered_entries_releases_the_script_table | Dropping 1,024 entries reduces retained bytes and the per-script hash table capacity to zero. |
+| ordinary_chain_following_leaves_the_block_cache_unpinned | An ordinary regtest node follows eight headers with zero block downloads and no recent-body pins. The fresh and restored worker tests cover Electrum-enabled warming. |
+| a_proven_spend_outlives_a_full_pinned_budget | Pinned scripts exhaust the budget. A mined spend survives two omitting lists and six more blocks, including when an earlier credit in the same block triggers a budget refusal. |
+| isolated_results_preserve_ordinary_health_and_synced | After an ordinary failure, isolated success, 404, transport and 503 replies preserve the health fields and leave the node unsynced. A rate limit changes only the shared cooldown. |
+| negative_claims_need_two_404s_and_no_conflicting_answer | With a cooling explorer, a single 404 is insufficient, two 404s suffice, and a malformed answer prevents a unanimous miss. |
+| reloading_a_mined_prevout_cannot_replace_its_block_witness | After decoded-cache eviction another script loads altered prevout bytes. With both status endpoints missing, transaction.get returns the block witness from cache and then from a single download. |
+| a_position_learned_during_transaction_get_selects_the_block_witness | A history lookup proves the position while transaction.get waits for status. The caller receives the mined witness. |
+| large_cached_merkle_branches_require_admission_and_a_blocking_thread | A 1,001-transaction block returns busy when both permits are held. With a permit available, the branch waits for the blocking thread and verifies at position 1,000. |
+| cached_mined_transactions_need_admission_and_decode_off_the_async_workers | Reading a confirmed transaction out of a cached block takes an Electrum admission permit (busy when both are taken) and decodes the block on the blocking pool, so wallets can't occupy the async workers LND's RPCs need |
+| below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
+| warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
+
+**Total: 475 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

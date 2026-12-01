@@ -22,6 +22,7 @@ server = [
     "signet-check",
     "dep:tokio",
     "dep:reqwest",
+    "dep:httpdate",
     "dep:axum",
     "dep:toml",
     "dep:base64",
@@ -45,6 +46,7 @@ required-features = ["server"]
 bitcoin = { version = "0.32", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal", "io-util"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["socks", "rustls-tls-native-roots"], optional = true }
+httpdate = { version = "1", optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

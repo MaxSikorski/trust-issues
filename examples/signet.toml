@@ -8,7 +8,7 @@ tor_socks = "127.0.0.1:9050"
 rpc_bind = "127.0.0.1:38332"
 data_dir = ".data/signet"
 
-# Optional local Electrum TCP listener. Home LAN wallet setup comes later.
+# Optional Electrum TCP listener. For a trusted home LAN, use the node's private LAN IP.
 # electrum_bind = "127.0.0.1:50001"
 
 # Optional: also accept a fixed user/password besides the cookie file.

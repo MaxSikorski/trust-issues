@@ -757,6 +757,8 @@ async fn main() -> Result<()> {
             );
         }
         info!(bind = %socket.local_addr()?, "Electrum server listening");
+        let recent = node.clone();
+        tokio::spawn(async move { recent.follow_recent_blocks().await });
         Some(tokio::spawn(trust_issues::electrum::run(
             socket,
             node.clone(),

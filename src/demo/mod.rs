@@ -279,7 +279,10 @@ async fn dropped_broadcast(r: &mut Recorder) {
     );
     let blocks = build_chain(3, 1);
     let [alice, bob, mallory] = trio(&blocks);
-    mallory.with(|s| s.forget_broadcasts = true);
+    mallory.with(|s| {
+        s.unknown_status_404 = true;
+        s.forget_broadcasts = true;
+    });
     let (node, clock) = started_node(&[alice.clone(), bob.clone(), mallory.clone()], &blocks).await;
     let justice = spend(&blocks[1].txdata[0], 0, 4000, 8);
     let sent = node.broadcast(&tx_hex(&justice)).await.is_ok();

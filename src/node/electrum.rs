@@ -13,17 +13,21 @@ pub(crate) fn busy() -> RpcError {
     RpcError::new(RPC_MISC_ERROR, "explorers are busy, try again shortly")
 }
 
-struct Spare<'a> {
+pub(super) struct Spare<'a> {
     node: &'a Node,
     until: Instant,
+    sessions: Option<HashMap<usize, Arc<dyn Source>>>,
+    address_lookup: bool,
     _permit: OwnedSemaphorePermit,
 }
 
 impl<'a> Spare<'a> {
-    fn new(node: &'a Node, wait: Duration) -> Result<Self, RpcError> {
+    fn new(node: &'a Node, until: Instant) -> Result<Self, RpcError> {
         Ok(Self {
             node,
-            until: Instant::now() + wait,
+            until,
+            sessions: None,
+            address_lookup: false,
             _permit: node
                 .electrum_slots
                 .clone()
@@ -32,41 +36,120 @@ impl<'a> Spare<'a> {
         })
     }
 
-    fn try_take(&self, i: usize) -> bool {
+    pub(super) async fn for_history(node: &'a Node, until: Instant) -> Result<Self, RpcError> {
+        let mut spare = Self::new(node, until)?;
+        let sources = loop {
+            let usable = node.usable_list();
+            if usable.iter().filter(|&&i| node.history_voter(i)).count() < MIN_AGREEING {
+                return Err(history::need_explorers());
+            }
+            let now = Instant::now();
+            let ready: Vec<_> = usable
+                .into_iter()
+                .filter(|&i| {
+                    let mut st = lock(&node.sources[i].state);
+                    st.booked == 0
+                        && st.cooling_until.is_none_or(|t| t <= now)
+                        && st.bucket.has_spare(now)
+                })
+                .collect();
+            if ready.iter().filter(|&&i| node.history_voter(i)).count() >= MIN_AGREEING {
+                break ready;
+            }
+            spare.wait_for_spare(until).await?;
+        };
+        spare.open_sessions(sources);
+        spare.address_lookup = true;
+        Ok(spare)
+    }
+
+    fn open_sessions(&mut self, sources: Vec<usize>) {
+        self.sessions = Some(
+            sources
+                .into_iter()
+                .filter_map(|i| {
+                    Some((
+                        i,
+                        self.node.sources[i].source.clone().history_session().ok()?,
+                    ))
+                })
+                .collect(),
+        );
+    }
+
+    fn for_transaction(node: &'a Node) -> Result<Self, RpcError> {
+        let mut spare = Self::new(node, Instant::now() + LOOKUP_WAIT)?;
+        spare.open_sessions(node.usable_list());
+        Ok(spare)
+    }
+
+    fn cooling(&self, i: usize) -> bool {
+        lock(&self.node.sources[i].state)
+            .cooling_until
+            .is_some_and(|t| t > Instant::now())
+    }
+
+    fn try_take(&self, i: usize, until: Instant) -> bool {
         let mut st = lock(&self.node.sources[i].state);
         let now = Instant::now();
-        now < self.until
+        now < until
             && st.booked == 0
             && st.cooling_until.is_none_or(|t| now >= t)
             && st.bucket.try_take_spare(now)
     }
 
-    async fn wait_for_spare(&self) -> Result<(), RpcError> {
+    async fn wait_for_spare(&self, until: Instant) -> Result<(), RpcError> {
         let now = Instant::now();
-        if now >= self.until {
+        if now >= until {
             return Err(busy());
         }
-        tokio::time::sleep_until(self.until.min(now + Duration::from_millis(250))).await;
+        tokio::time::sleep_until(until.min(now + Duration::from_millis(250))).await;
         Ok(())
     }
 
     /// Dispatch to the first eligible source with a spare token. Only sources
     /// actually tried are removed, so a busy first choice cannot stall its peers.
-    async fn call_next<T, Fut: Future<Output = Result<T, SourceError>>>(
+    pub(super) async fn call_next<T, Fut: Future<Output = Result<T, SourceError>>>(
         &self,
         sources: &mut Vec<usize>,
         f: impl FnOnce(Arc<dyn Source>) -> Fut,
     ) -> Result<Option<(usize, Result<T, SourceError>)>, RpcError> {
+        let until = self.until;
         loop {
-            sources.retain(|&i| self.node.usable(i, self.node.now()));
+            sources.retain(|&i| {
+                self.node.usable(i, self.node.now())
+                    && self
+                        .sessions
+                        .as_ref()
+                        .is_none_or(|sessions| sessions.contains_key(&i))
+            });
+            if let Some(sessions) = &self.sessions
+                && sources.iter().any(|&i| self.cooling(i))
+                && sessions
+                    .keys()
+                    .filter(|&&i| self.node.history_voter(i) && !self.cooling(i))
+                    .count()
+                    >= MIN_AGREEING
+            {
+                sources.retain(|&i| !self.cooling(i));
+            }
             if sources.is_empty() {
                 return Ok(None);
             }
-            if let Some(at) = sources.iter().position(|&i| self.try_take(i)) {
+            if let Some(at) = sources.iter().position(|&i| self.try_take(i, until)) {
                 let i = sources.remove(at);
-                return Ok(Some((i, self.node.dispatched(i, f).await)));
+                return Ok(Some((
+                    i,
+                    self.node
+                        .dispatched(
+                            i,
+                            self.sessions.as_ref().map(|sessions| sessions[&i].clone()),
+                            f,
+                        )
+                        .await,
+                )));
             }
-            self.wait_for_spare().await?;
+            self.wait_for_spare(until).await?;
         }
     }
 
@@ -86,14 +169,117 @@ impl<'a> Spare<'a> {
         Ok(None)
     }
 
+    // Count explicit misses among answering sources. Unavailable circuits
+    // abstain, while an answer containing invalid bytes prevents unanimity.
+    pub(super) async fn fetch_raw_tx(
+        &self,
+        txid: Txid,
+    ) -> Result<(Option<Transaction>, bool), RpcError> {
+        let mut sources = self.node.rotated();
+        let mut not_found = 0;
+        let mut unanimous = true;
+        while let Some((i, answer)) = self
+            .call_next(&mut sources, |s| source_raw_tx(s, txid))
+            .await?
+        {
+            match answer {
+                Ok(raw) => {
+                    if let Some(tx) = self
+                        .node
+                        .check_source_tx(i, txid, &raw, !self.address_lookup)
+                    {
+                        return Ok((Some(tx), false));
+                    }
+                    unanimous = false;
+                }
+                Err(SourceError::NotFound) => not_found += 1,
+                Err(
+                    SourceError::Transport(_)
+                    | SourceError::RateLimited { .. }
+                    | SourceError::Cooling
+                    | SourceError::Http {
+                        status: 500..=599, ..
+                    },
+                ) => {}
+                Err(_) => unanimous = false,
+            }
+        }
+        Ok((None, unanimous && not_found >= MIN_AGREEING))
+    }
+
     async fn raw_tx(&self, txid: Txid) -> Result<Transaction, RpcError> {
-        self.find(
-            self.node.rotated(),
-            |s| source_raw_tx(s, txid),
-            |i, raw| self.node.check_source_tx(i, txid, &raw),
-        )
-        .await?
-        .ok_or_else(|| RpcError::new(RPC_NOT_FOUND, "No such mempool or blockchain transaction"))
+        self.fetch_raw_tx(txid).await?.0.ok_or_else(|| {
+            RpcError::new(RPC_NOT_FOUND, "No such mempool or blockchain transaction")
+        })
+    }
+
+    /// Check the same branch and transaction-leaf rules as verified_confirmation.
+    /// A proof older than our checkpoint needs the independent deep-header votes.
+    pub(super) async fn check_proof(
+        &self,
+        i: usize,
+        txid: Txid,
+        proof: &MerkleProof,
+        expected_hash: Option<BlockHash>,
+    ) -> Result<Option<BlockHash>, RpcError> {
+        let height = proof.block_height;
+        let claimed = match expected_hash {
+            Some(hash) => hash,
+            None => match self
+                .call_next(&mut vec![i], |s| source_tx_status(s, txid))
+                .await?
+            {
+                Some((_, Ok(status)))
+                    if status.confirmed && status.block_height.is_some_and(|h| h != height) =>
+                {
+                    return Ok(None);
+                }
+                Some((
+                    _,
+                    Ok(TxStatus {
+                        confirmed: true,
+                        block_hash: Some(hash),
+                        ..
+                    }),
+                )) => hash,
+                _ => {
+                    let reply = self
+                        .call_next(&mut vec![i], |s| async move {
+                            s.block_hash_at(height).await.map_err(|e| {
+                                clean_lookup_error(
+                                    e,
+                                    "block hash request failed",
+                                    "invalid block hash",
+                                )
+                            })
+                        })
+                        .await?;
+                    let Some((_, Ok(hash))) = reply else {
+                        return Ok(None);
+                    };
+                    hash
+                }
+            },
+        };
+        let local = self.node.with_chain(|c| {
+            (height >= c.base_height()).then(|| c.hash_at(height).and_then(|h| c.header(&h)))
+        });
+        let header = match local {
+            Some(Some(header)) => header,
+            Some(None) => return Ok(None),
+            None => match self.node.old_header_with_spare(height, self).await {
+                Ok(header) => header,
+                Err(e) if e.message == busy().message => return Err(e),
+                Err(_) => return Ok(None),
+            },
+        };
+        if self.address_lookup {
+            // The list, status and branch can straddle a source reorg.
+            return Ok((claimed == header.block_hash()
+                && verify_merkle_branch(txid, &proof.merkle, proof.pos, &header).is_ok())
+            .then_some(claimed));
+        }
+        Ok(self.node.confirmation_in(i, txid, proof, &header, claimed))
     }
 
     async fn proof(
@@ -102,36 +288,29 @@ impl<'a> Spare<'a> {
         expected_hash: Option<BlockHash>,
         height: Option<u32>,
     ) -> Result<Option<(BlockHash, MerkleProof)>, RpcError> {
-        self.find(
-            self.node.rotated(),
-            |s| source_merkle(s, txid),
-            |i, proof| {
-                if height.is_some_and(|h| h != proof.block_height) {
-                    return None;
-                }
-                let (hash, header) = self.node.with_chain(|chain| {
-                    let hash = chain.hash_at(proof.block_height)?;
-                    let header = chain
-                        .header(&hash)
-                        .or_else(|| chain.walked_header(&hash).map(|(_, header)| header))?;
-                    Some((hash, header))
-                })?;
-                if expected_hash.is_some_and(|h| h != hash) {
-                    return None;
-                }
-                self.node
-                    .check_branch(i, txid, &proof, &header)
-                    .then_some((hash, proof))
-            },
-        )
-        .await
+        let mut sources = self.node.rotated();
+        while let Some((i, reply)) = self
+            .call_next(&mut sources, |s| source_merkle(s, txid))
+            .await?
+        {
+            if let Ok(proof) = reply
+                && height.is_none_or(|h| h == proof.block_height)
+                && let Some(hash) = self.check_proof(i, txid, &proof, None).await?
+                && expected_hash.is_none_or(|expected| expected == hash)
+            {
+                return Ok(Some((hash, proof)));
+            }
+        }
+        Ok(None)
     }
 
     async fn block(&self, hash: BlockHash) -> Result<Fetched, RpcError> {
         let node = self.node;
         let entry = InFlightEntry::join(&node.in_flight, hash);
         let slot = entry.slot();
+        let sessions = self.sessions.as_ref().expect("transaction sessions");
         let mut sources = node.rotated();
+        sources.retain(|i| sessions.contains_key(i));
         loop {
             if let Some(fetched) = node.cached_block(hash) {
                 return Ok(fetched);
@@ -154,7 +333,7 @@ impl<'a> Spare<'a> {
                             return None;
                         }
                         let turn = node.try_idle_download_turn(i)?;
-                        if !self.try_take(i) {
+                        if !self.try_take(i, self.until) {
                             return None;
                         }
                         Some((at, turn, progress.register(slot, i)))
@@ -163,7 +342,12 @@ impl<'a> Spare<'a> {
                 if let Some((at, _download, attempt)) = next {
                     let i = sources.remove(at);
                     let fetched = node
-                        .download_block(i, hash, BlockDispatch::Electrum, &attempt.started)
+                        .download_block(
+                            i,
+                            hash,
+                            BlockDispatch::Electrum(sessions[&i].clone()),
+                            &attempt.started,
+                        )
                         .await;
                     if !matches!(fetched, Fetched::Missing | Fetched::Lied) {
                         return Ok(fetched);
@@ -171,7 +355,7 @@ impl<'a> Spare<'a> {
                     continue;
                 }
             }
-            self.wait_for_spare().await?;
+            self.wait_for_spare(self.until).await?;
         }
     }
 
@@ -189,7 +373,7 @@ impl<'a> Spare<'a> {
             .ok()
             .and_then(|b| b.txdata.into_iter().find(|tx| tx.compute_txid() == txid))
             .ok_or_else(unavailable)?;
-        (self.node.read_chain().hash_at(height) == Some(hash))
+        (self.node.electrum_hash_at(height) == Some(hash))
             .then_some(tx)
             .ok_or_else(unavailable)
     }
@@ -238,19 +422,65 @@ pub(super) struct Relay {
 }
 
 impl Node {
-    pub(crate) async fn get_tx_for_electrum(&self, txid: Txid) -> Result<Transaction, RpcError> {
-        let spare = Spare::new(self, LOOKUP_WAIT)?;
-        let confirmation = lock(&self.pending).get(&txid).and_then(|p| p.confirmation);
-        if let Some((hash, height)) = confirmation.and_then(|h| {
+    async fn mined_wallet_transaction(
+        &self,
+        txid: Txid,
+        cached: Option<&history::WalletTransaction>,
+        session: Option<&Spare<'_>>,
+    ) -> Result<Option<Transaction>, RpcError> {
+        let pending_block = lock(&self.pending).get(&txid).and_then(|p| p.confirmation);
+        let mined = pending_block.and_then(|hash| {
             self.with_chain(|c| {
-                c.height_of(&h)
-                    .filter(|_| c.is_best(&h))
-                    .map(|height| (h, height))
+                c.height_of(&hash)
+                    .filter(|_| c.is_best(&hash))
+                    .map(|height| (hash, height))
             })
-        }) {
-            return spare.mined_tx(txid, hash, height).await;
+        });
+        let mined = match cached {
+            Some(history::WalletTransaction::BlockBytes(tx)) if mined.is_none() => {
+                return Ok(Some((**tx).clone()));
+            }
+            Some(history::WalletTransaction::Mined(hash, height)) => {
+                mined.or(Some((*hash, *height)))
+            }
+            _ => mined.or_else(|| self.remembered_wallet_block(txid)),
+        };
+        let Some((hash, height)) = mined else {
+            return Ok(None);
+        };
+        if let Some(tx) = self
+            .cached_mined_tx(txid, hash, height, session.is_some())
+            .await?
+        {
+            return Ok(Some(tx));
         }
-        let tx = spare.raw_tx(txid).await?;
+        let fresh;
+        let spare = match session {
+            Some(spare) => spare,
+            None => {
+                fresh = Spare::for_transaction(self)?;
+                &fresh
+            }
+        };
+        spare.mined_tx(txid, hash, height).await.map(Some)
+    }
+
+    pub(crate) async fn get_tx_for_electrum(&self, txid: Txid) -> Result<Transaction, RpcError> {
+        let cached = self.cached_wallet_transaction(txid);
+        if let Some(tx) = self
+            .mined_wallet_transaction(txid, cached.as_ref(), None)
+            .await?
+        {
+            return Ok(tx);
+        }
+        if let Some(history::WalletTransaction::Pending(tx)) = cached {
+            return Ok((*tx).clone());
+        }
+        let spare = Spare::for_transaction(self)?;
+        let tx = match cached {
+            Some(history::WalletTransaction::Raw(tx)) => (*tx).clone(),
+            _ => spare.raw_tx(txid).await?,
+        };
         let mut sources = self.rotated();
         let mut claimed_confirmed = false;
         let mut saw_unconfirmed = false;
@@ -285,6 +515,15 @@ impl Node {
                 saw_unconfirmed = true;
             }
         }
+        // A concurrent history lookup may have proved the position while
+        // this session was waiting for bytes or status.
+        let cached = self.cached_wallet_transaction(txid);
+        if let Some(mined) = self
+            .mined_wallet_transaction(txid, cached.as_ref(), Some(&spare))
+            .await?
+        {
+            return Ok(mined);
+        }
         if claimed_confirmed {
             Err(RpcError::new(
                 RPC_MISC_ERROR,
@@ -299,36 +538,122 @@ impl Node {
     pub async fn get_merkle(&self, txid: Txid, height: u32) -> Result<MerkleProof, RpcError> {
         let unavailable =
             || RpcError::new(RPC_NOT_FOUND, "no verified merkle proof at this height");
-        let hash = self.read_chain().hash_at(height).ok_or_else(unavailable)?;
-        let spare = Spare::new(self, LOOKUP_WAIT)?;
+
+        let local = self.electrum_hash_at(height);
+        if let Some(hash) = local {
+            if let Some(proof) = self.cached_history_branch(txid, hash, height) {
+                return (self.electrum_hash_at(height) == Some(hash))
+                    .then_some(proof)
+                    .ok_or_else(unavailable);
+            }
+            let raw = lock(&self.blocks).get(&hash);
+            if let Some(raw) = raw {
+                let permit = self
+                    .electrum_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| busy())?;
+                // Read the CompactSize following the 80-byte header before
+                // decoding a potentially large block on the runtime thread.
+                let (count, _) = raw
+                    .get(Header::SIZE..)
+                    .and_then(|bytes| {
+                        bitcoin::consensus::deserialize_partial::<bitcoin::VarInt>(bytes).ok()
+                    })
+                    .ok_or_else(unavailable)?;
+                let build = move || {
+                    // A cancelled caller may leave a blocking job running.
+                    let _permit = permit;
+                    let block = deserialize::<bitcoin::Block>(&raw).ok()?;
+                    let pos = block
+                        .txdata
+                        .iter()
+                        .position(|tx| tx.compute_txid() == txid)?;
+                    Some(MerkleProof {
+                        block_height: height,
+                        pos: pos as u32,
+                        merkle: crate::proof::merkle_branch(&block, pos),
+                    })
+                };
+                let proof = if count.0 > 1_000 {
+                    tokio::task::spawn_blocking(build)
+                        .await
+                        .map_err(|_| unavailable())?
+                } else {
+                    build()
+                }
+                .ok_or_else(unavailable)?;
+                return (self.electrum_hash_at(height) == Some(hash))
+                    .then_some(proof)
+                    .ok_or_else(unavailable);
+            }
+        }
+        let spare = Spare::for_transaction(self)?;
         // Bind the branch to an actual transaction leaf before returning the position.
-        spare.raw_tx(txid).await?;
-        let (_, proof) = spare
-            .proof(txid, Some(hash), Some(height))
+        let expected = match local {
+            Some(hash) => hash,
+            None if height < self.read_chain().base_height() => self
+                .old_header_with_spare(height, &spare)
+                .await?
+                .block_hash(),
+            None => return Err(unavailable()),
+        };
+        if !self.cached_transaction_leaf(txid, expected) {
+            spare.raw_tx(txid).await?;
+        }
+        let (hash, proof) = spare
+            .proof(txid, Some(expected), Some(height))
             .await?
             .ok_or_else(unavailable)?;
-        (self.read_chain().hash_at(height) == Some(hash))
+        (self.electrum_hash_at(height) == Some(hash))
             .then_some(proof)
             .ok_or_else(unavailable)
     }
 
+    pub(super) fn electrum_hash_at(&self, height: u32) -> Option<BlockHash> {
+        let chain = self.read_chain();
+        if height >= chain.base_height() {
+            return chain.hash_at(height);
+        }
+        if let Some(hash) = chain.proven_hash_below(height) {
+            return Some(hash);
+        }
+        let hash = lock(&self.deep).hash_at(height)?;
+        drop(chain);
+        (!self.impossible_below_checkpoint(height, &hash)).then_some(hash)
+    }
+
+    fn cached_old_header(&self, height: u32) -> Option<Header> {
+        if height == 0 {
+            return Some(bitcoin::constants::genesis_block(self.network()).header);
+        }
+        let hash = self.electrum_hash_at(height)?;
+        if self.impossible_below_checkpoint(height, &hash) {
+            return None;
+        }
+        let (h, header) = self.deep_header(&hash)?;
+        (h == height).then_some(header)
+    }
+
     pub(crate) async fn old_header_for_electrum(&self, height: u32) -> Result<Header, RpcError> {
-        let proven = self.read_chain().proven_hash_below(height);
-        let cached = lock(&self.deep).hash_at(height);
-        let cached = cached.filter(|hash| !self.impossible_below_checkpoint(height, hash));
-        if let Some(hash) = proven.or(cached)
-            && let Some((h, header)) = self.deep_header(&hash)
-            && h == height
-        {
+        if let Some(header) = self.cached_old_header(height) {
             return Ok(header);
         }
-        if height == 0 {
-            return Ok(bitcoin::constants::genesis_block(self.network()).header);
+        let spare = Spare::new(self, Instant::now() + LOOKUP_WAIT)?;
+        self.old_header_with_spare(height, &spare).await
+    }
+
+    async fn old_header_with_spare(
+        &self,
+        height: u32,
+        spare: &Spare<'_>,
+    ) -> Result<Header, RpcError> {
+        if let Some(header) = self.cached_old_header(height) {
+            return Ok(header);
         }
-        let spare = Spare::new(self, LOOKUP_WAIT)?;
         tokio::time::timeout(
             OLD_BLOCK_DEADLINE,
-            self.fetch_electrum_header(height, &spare),
+            self.fetch_electrum_header(height, spare),
         )
         .await
         .map_err(|_| old_block_timeout())?
@@ -341,10 +666,18 @@ impl Node {
     ) -> Result<Header, RpcError> {
         // Keep slow wallet votes out of LND's serialized deep_lookup and proven_fetch.
         let unavailable = || RpcError::new(RPC_MISC_ERROR, "old header unavailable");
+        let history = spare.address_lookup;
+        let proven_hash = |votes: &[(usize, BlockHash)]| {
+            if history {
+                self.read_chain().proven_hash_below(height)
+            } else {
+                self.refuse_votes_against_proof(height, votes)
+            }
+        };
         let mut votes = Vec::new();
         let mut sources = self.old_block_sources();
         let (hash, voters) = loop {
-            if let Some(hash) = self.refuse_votes_against_proof(height, &votes) {
+            if let Some(hash) = proven_hash(&votes) {
                 if let Some((_, header)) = self.deep_header(&hash) {
                     return Ok(header);
                 }
@@ -366,10 +699,15 @@ impl Node {
                 );
             }
             let Some((i, reply)) = spare
-                .call_next(
-                    &mut sources,
-                    |s| async move { s.block_hash_at(height).await },
-                )
+                .call_next(&mut sources, |s| async move {
+                    s.block_hash_at(height).await.map_err(|e| {
+                        clean_lookup_error(
+                            e,
+                            "old block hash request failed",
+                            "invalid old block hash",
+                        )
+                    })
+                })
                 .await?
             else {
                 self.warn_old_block_disagreement(height, &votes);
@@ -377,14 +715,22 @@ impl Node {
             };
             if let Ok(hash) = reply {
                 votes.push((i, hash));
-                self.drop_impossible_votes(height, &mut votes);
+                if history {
+                    votes.retain(|(_, hash)| !self.impossible_below_checkpoint(height, hash));
+                } else {
+                    self.drop_impossible_votes(height, &mut votes);
+                }
             }
         };
         let params = bitcoin::params::Params::new(self.network());
         let header = spare
             .find(
                 voters,
-                |s| async move { s.header(hash).await },
+                |s| async move {
+                    s.header(hash).await.map_err(|e| {
+                        clean_lookup_error(e, "old header request failed", "invalid old header")
+                    })
+                },
                 |i, header| {
                     if header.block_hash() == hash
                         && derive_target(header.bits, &params)
@@ -392,16 +738,16 @@ impl Node {
                     {
                         Some(header)
                     } else {
-                        self.mark_bad(i, "served a bad old header".into());
+                        if !history {
+                            self.mark_bad(i, "served a bad old header".into());
+                        }
                         None
                     }
                 },
             )
             .await?
             .ok_or_else(unavailable)?;
-        if self
-            .refuse_votes_against_proof(height, &votes)
-            .is_some_and(|h| h != hash)
+        if proven_hash(&votes).is_some_and(|h| h != hash)
             || self.impossible_below_checkpoint(height, &hash)
         {
             return Err(unavailable());
@@ -462,6 +808,8 @@ impl Node {
                     let spare = Spare {
                         node: &node,
                         until: batch_until.map_or(until, |batch| batch.min(until)),
+                        sessions: None,
+                        address_lookup: false,
                         _permit: permit,
                     };
                     let result = spare.relay(txid, &hex).await;

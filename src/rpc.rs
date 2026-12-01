@@ -673,6 +673,7 @@ fn blockchain_info(node: &Node) -> Value {
     } else {
         0.99
     };
+    let warnings = warnings(node);
     node.with_chain(|c| {
         let tip = c.tip_hash();
         let h = c.tip_header();
@@ -689,7 +690,7 @@ fn blockchain_info(node: &Node) -> Value {
             "chainwork": c.tip_work().to_be_bytes().to_lower_hex_string(),
             "size_on_disk": 0,
             "pruned": false,
-            "warnings": warnings(node),
+            "warnings": warnings,
         })
     })
 }

@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::node::{ManualClock, Node, Settings};
-use crate::source::{FeeMap, MerkleProof, Outspend, Source, SourceError, TxStatus};
+use crate::source::{FeeMap, HistoryItem, MerkleProof, Outspend, Source, SourceError, TxStatus};
 use async_trait::async_trait;
 use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header, Version as BlockVersion};
 use bitcoin::consensus::encode::serialize;
-use bitcoin::hashes::{Hash, sha256d};
+use bitcoin::hashes::Hash;
 use bitcoin::hex::DisplayHex;
 use bitcoin::transaction::Version;
 use bitcoin::{
@@ -116,33 +116,9 @@ pub fn fork(blocks: &[Block], fork_at: u32, n: u32, tag: u8) -> Vec<Block> {
     f
 }
 
-/// Electrum-style merkle branch for the transaction at `pos`.
-pub fn merkle_branch(block: &Block, pos: usize) -> Vec<TxMerkleNode> {
-    let mut level: Vec<[u8; 32]> = block
-        .txdata
-        .iter()
-        .map(|t| t.compute_txid().to_byte_array())
-        .collect();
-    let mut idx = pos;
-    let mut branch = Vec::new();
-    while level.len() > 1 {
-        if level.len() % 2 == 1 {
-            level.push(*level.last().expect("non-empty"));
-        }
-        branch.push(TxMerkleNode::from_byte_array(level[idx ^ 1]));
-        level = level
-            .chunks(2)
-            .map(|p| {
-                let mut buf = [0u8; 64];
-                buf[..32].copy_from_slice(&p[0]);
-                buf[32..].copy_from_slice(&p[1]);
-                sha256d::Hash::hash(&buf).to_byte_array()
-            })
-            .collect();
-        idx /= 2;
-    }
-    branch
-}
+pub use crate::proof::merkle_branch;
+
+type ChainPages = HashMap<([u8; 32], Option<Txid>), Result<Vec<HistoryItem>, SourceError>>;
 
 #[derive(Default)]
 pub struct FakeState {
@@ -165,9 +141,12 @@ pub struct FakeState {
     pub fees: FeeMap,
     /// Reject broadcasts with this HTTP 400 body.
     pub reject_body: Option<String>,
-    /// Accept broadcasts but then forget them (status says not found).
+    /// Accept broadcasts but then forget them (drop their bytes).
     pub forget_broadcasts: bool,
     pub received: Vec<String>,
+    /// Scripted pages can omit, add or lag entries, or fail at a specific cursor.
+    pub chain_pages: ChainPages,
+    pub mempool_lists: HashMap<[u8; 32], Result<Vec<HistoryItem>, SourceError>>,
     pub mempool: HashMap<Txid, Transaction>,
     /// Serve these transaction bytes independently of the block and its proof.
     pub raw_tx_override: Option<Transaction>,
@@ -176,6 +155,18 @@ pub struct FakeState {
     pub calls: usize,
     pub request_delay: Option<Duration>,
     pub status_calls: usize,
+    pub missing_status: Option<Txid>,
+    /// Model an index that explicitly returns HTTP 404 for a missing transaction.
+    pub unknown_status_404: bool,
+    pub raw_tx_calls: usize,
+    pub last_raw_tx: Option<Txid>,
+    pub isolated_calls: usize,
+    pub merkle_calls: usize,
+    pub history_isolations: usize,
+    /// Delay either chain pages (true) or mempool lists (false).
+    pub history_delay: Option<(bool, Duration)>,
+    pub delayed_lists: usize,
+    pub list_order: Option<Vec<[u8; 32]>>,
     /// How many times `raw_block` was asked.
     pub raw_block_calls: usize,
     /// Wait before the first byte of a block.
@@ -215,7 +206,8 @@ pub struct FakeState {
 
 pub struct FakeSource {
     pub name: String,
-    pub state: Mutex<FakeState>,
+    pub state: Arc<Mutex<FakeState>>,
+    isolated: bool,
 }
 
 impl FakeSource {
@@ -226,12 +218,13 @@ impl FakeSource {
         fees.insert(144, 2.0);
         Arc::new(Self {
             name: name.into(),
-            state: Mutex::new(FakeState {
+            isolated: false,
+            state: Arc::new(Mutex::new(FakeState {
                 visible: blocks.len() as u32 - 1,
                 blocks: blocks.to_vec(),
                 fees,
                 ..Default::default()
-            }),
+            })),
         })
     }
 
@@ -258,6 +251,7 @@ impl FakeSource {
         }
         let mut s = self.state.lock().unwrap();
         s.calls += 1;
+        s.isolated_calls += usize::from(self.isolated);
         if let Some(e) = &s.fail {
             return Err(e.clone());
         }
@@ -265,6 +259,17 @@ impl FakeSource {
             return Err(e);
         }
         Ok(s)
+    }
+
+    async fn delay_list(&self, page: bool) {
+        let delay = self.with(|s| {
+            let (_, delay) = s.history_delay.filter(|(chain, _)| *chain == page)?;
+            s.delayed_lists += 1;
+            Some(delay)
+        });
+        if let Some(delay) = delay {
+            crate::time::sleep(delay).await;
+        }
     }
 
     fn find_tx(s: &FakeState, txid: Txid) -> Option<(Transaction, Option<(u32, usize)>)> {
@@ -281,6 +286,37 @@ impl FakeSource {
 impl Source for FakeSource {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn history_session(self: Arc<Self>) -> Result<Arc<dyn Source>, SourceError> {
+        self.with(|s| s.history_isolations += 1);
+        Ok(Arc::new(Self {
+            name: self.name.clone(),
+            state: self.state.clone(),
+            isolated: true,
+        }))
+    }
+
+    async fn scripthash_chain_txs(
+        &self,
+        sh: [u8; 32],
+        after: Option<Txid>,
+    ) -> Result<Vec<HistoryItem>, SourceError> {
+        self.delay_list(true).await;
+        self.guard()
+            .await?
+            .chain_pages
+            .get(&(sh, after))
+            .cloned()
+            .unwrap_or(Ok(vec![]))
+    }
+    async fn scripthash_mempool_txs(&self, sh: [u8; 32]) -> Result<Vec<HistoryItem>, SourceError> {
+        self.delay_list(false).await;
+        let mut state = self.guard().await?;
+        if let Some(order) = &mut state.list_order {
+            order.push(sh);
+        }
+        state.mempool_lists.get(&sh).cloned().unwrap_or(Ok(vec![]))
     }
 
     async fn tip_hash(&self) -> Result<BlockHash, SourceError> {
@@ -399,7 +435,9 @@ impl Source for FakeSource {
     }
 
     async fn raw_tx(&self, txid: Txid) -> Result<Vec<u8>, SourceError> {
-        let s = self.guard().await?;
+        let mut s = self.guard().await?;
+        s.raw_tx_calls += 1;
+        s.last_raw_tx = Some(txid);
         if let Some(tx) = &s.raw_tx_override {
             return Ok(serialize(tx));
         }
@@ -411,23 +449,27 @@ impl Source for FakeSource {
     async fn tx_status(&self, txid: Txid) -> Result<TxStatus, SourceError> {
         self.with(|s| s.status_calls += 1);
         let s = self.guard().await?;
+        if s.missing_status == Some(txid) {
+            return Err(SourceError::NotFound);
+        }
         match Self::find_tx(&s, txid) {
             Some((_, Some((h, _)))) => Ok(TxStatus {
                 confirmed: true,
                 block_height: Some(h),
                 block_hash: Some(s.blocks[h as usize].block_hash()),
             }),
-            Some((_, None)) => Ok(TxStatus {
+            None if s.unknown_status_404 => Err(SourceError::NotFound),
+            _ => Ok(TxStatus {
                 confirmed: false,
                 block_height: None,
                 block_hash: None,
             }),
-            None => Err(SourceError::NotFound),
         }
     }
 
     async fn merkle_proof(&self, txid: Txid) -> Result<MerkleProof, SourceError> {
-        let s = self.guard().await?;
+        let mut s = self.guard().await?;
+        s.merkle_calls += 1;
         if let Some(e) = &s.merkle_error {
             return Err(e.clone());
         }

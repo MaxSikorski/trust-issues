@@ -401,3 +401,41 @@ fn config_debug_omits_credentials() {
         assert!(!output.contains("fixture-password") && !output.contains("fixture-user"));
     }
 }
+
+#[test]
+fn zmq_settings_accept_only_private_tcp_endpoints_and_default_off() {
+    let base = "network='signet'\ntor_socks='127.0.0.1:9050'\n";
+    let cfg = parse_config(base).unwrap();
+    assert_eq!((cfg.zmq_pub_raw_block, cfg.zmq_pub_raw_tx), (None, None));
+    for key in ["zmq_pub_raw_block", "zmq_pub_raw_tx"] {
+        for local in [
+            "127.0.0.1:23332",
+            "192.168.1.3:23333",
+            "[::1]:1000",
+            "[fd00::1]:1000",
+        ] {
+            let cfg = parse_config(&format!("{base}{key}='tcp://{local}'")).unwrap();
+            assert_eq!(
+                cfg.zmq_pub_raw_block.or(cfg.zmq_pub_raw_tx),
+                Some(local.parse().unwrap())
+            );
+        }
+        for bad in [
+            "",
+            "tcp://8.8.8.8:100",
+            "tcp://[2606:4700::1]:80",
+            "tcp://0.0.0.0:123",
+            "tcp://[::]:123",
+            "ipc:///tmp/test",
+            "127.0.0.1:12",
+            "tcp://127.0.0.1",
+            "tcp://127.0.0.1:65536",
+            "tcp://127.0.0.1:20/path",
+        ] {
+            assert!(
+                parse_config(&format!("{base}{key}='{bad}'")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}

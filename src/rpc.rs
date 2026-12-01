@@ -562,7 +562,10 @@ pub async fn dispatch(node: &Node, method: &str, params: &Value) -> Result<Value
             Ok(Value::Array(res))
         }
         "getindexinfo" => Ok(json!({})),
-        "getzmqnotifications" => Ok(json!([])),
+        "getzmqnotifications" => Ok(node
+            .zmq
+            .get()
+            .map_or_else(|| json!([]), |p| p.notifications())),
         "getnodeaddresses" => Ok(json!([])),
         "getmininginfo" => Ok(json!({
             "blocks": node.with_chain(|c| c.tip_height()),

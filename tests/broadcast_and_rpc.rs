@@ -2452,15 +2452,41 @@ async fn raspiblitz_stop_requires_cookie_and_replies_during_warmup() {
     let mut shutdown = std::pin::pin!(node.wait_for_shutdown());
     assert_eq!(request(&app, "/", None, body).await.0.as_u16(), 401);
     assert!(futures::poll!(&mut shutdown).is_pending());
+    assert_eq!(
+        request(&app, "/", Some(&basic(b"__cookie__:wrong")), body)
+            .await
+            .0
+            .as_u16(),
+        401
+    );
+    assert!(
+        futures::poll!(&mut shutdown).is_pending(),
+        "a wrong cookie can't stop it"
+    );
+    // The library entry points refuse stop: only the authenticated server can.
+    let (_, refused) = rpc(&node, "stop", json!([])).await;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("only available")
+    );
+    assert!(futures::poll!(&mut shutdown).is_pending());
     let request = Request::post("/")
         .header(header::AUTHORIZATION, basic(b"__cookie__:c00k1e"))
         .body(Body::from(body))
         .unwrap();
     let response = app.oneshot(request).await.unwrap();
     assert_eq!(response.status().as_u16(), 200);
+    let length: usize = response.headers()[header::CONTENT_LENGTH]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(futures::poll!(&mut shutdown).is_pending());
     let mut stream = response.into_body().into_data_stream();
     let bytes = stream.next().await.unwrap().unwrap();
+    assert_eq!(bytes.len(), length, "the stop reply says its length");
     let reply: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         reply,
@@ -2558,6 +2584,29 @@ async fn raspiblitz_validateaddress_checks_network_checksums_and_scripts() {
             assert_eq!(result["error_locations"], json!([]));
             assert_eq!(result.as_object().unwrap().len(), 3);
         }
+        // All-uppercase bech32 is valid and echoed lowercase, like Core.
+        let upper = addresses[0].to_uppercase();
+        let (_, reply) = rpc(&node, "validateaddress", json!([upper])).await;
+        assert_eq!(reply["result"]["isvalid"], true);
+        assert_eq!(reply["result"]["address"], addresses[0]);
+        // Overlong input is refused without decoding it.
+        let long = "1".repeat(1 << 20);
+        let (_, reply) = rpc(&node, "validateaddress", json!([long])).await;
+        assert_eq!(reply["result"]["isvalid"], false);
+        // An unknown witness version: Core gives no isscript field at all.
+        let program =
+            bitcoin::WitnessProgram::new(bitcoin::WitnessVersion::V2, &[7u8; 32]).unwrap();
+        let hrp = if network == Network::Regtest {
+            bitcoin::KnownHrp::Regtest
+        } else {
+            bitcoin::KnownHrp::Testnets
+        };
+        let v2 = bitcoin::Address::from_witness_program(program, hrp).to_string();
+        let (_, reply) = rpc(&node, "validateaddress", json!([v2])).await;
+        let result = &reply["result"];
+        assert_eq!(result["isvalid"], true, "{result}");
+        assert_eq!(result["witness_version"], 2);
+        assert!(result.get("isscript").is_none(), "{result}");
     }
 }
 

@@ -160,6 +160,8 @@ async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
     };
     let (status, value) = process_request_body(&stop.node, &body, Some(&mut stop.requested)).await;
     let reply = to_core_json(&value);
+    // The streamed stop reply still says its length, like every other reply.
+    let length = stop.requested.then_some(reply.len());
     let body = if stop.requested {
         // Yield the full reply before signalling. Dropping the body on a
         // disconnect also honours the stop. Axum drains the active connection.
@@ -175,7 +177,13 @@ async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
     } else {
         Body::from(reply)
     };
-    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+    let mut response = (status, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+    if let Some(length) = length {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, header::HeaderValue::from(length));
+    }
+    response
 }
 
 /// Fields Bitcoin Core prints as BTC amounts.
@@ -419,11 +427,16 @@ async fn dispatch_request(
             SUPPORTED.join(", ")
         ))),
         "stop" => {
-            if let Some(requested) = defer_stop {
-                *requested = true;
-            } else {
-                node.request_shutdown();
-            }
+            // Only the authenticated HTTP server can stop us, after its reply.
+            // Library callers of dispatch/process_body get an error, so a future
+            // caller can't turn this into an unauthenticated stop.
+            let Some(requested) = defer_stop else {
+                return Err(RpcError::new(
+                    RPC_MISC_ERROR,
+                    "stop is only available through the RPC server",
+                ));
+            };
+            *requested = true;
             Ok(json!("Bitcoin Core stopping"))
         }
         "uptime" => Ok(json!(node.uptime())),
@@ -688,6 +701,10 @@ pub const SUPPORTED: &[&str] = &[
 ];
 
 fn validate_address(network: Network, input: &str) -> Value {
+    // No address is longer than 90 characters (BIP173); don't decode more.
+    if input.len() > 128 {
+        return json!({"isvalid": false, "error": "Invalid address format", "error_locations": []});
+    }
     let address = match input
         .parse::<Address<_>>()
         .and_then(|address| address.require_network(network))
@@ -702,9 +719,16 @@ fn validate_address(network: Network, input: &str) -> Value {
         "isvalid": true,
         "address": address.to_string(),
         "scriptPubKey": address.script_pubkey().as_bytes().to_lower_hex_string(),
-        "isscript": matches!(address.address_type(), Some(AddressType::P2sh | AddressType::P2wsh | AddressType::P2tr | AddressType::P2a)),
         "iswitness": witness.is_some(),
     });
+    // Like Core (DescribeAddressVisitor): P2SH, P2WSH, P2TR and P2A are
+    // "scripts"; an unknown witness version gets no isscript field at all.
+    if let Some(kind) = address.address_type() {
+        result["isscript"] = json!(matches!(
+            kind,
+            AddressType::P2sh | AddressType::P2wsh | AddressType::P2tr | AddressType::P2a
+        ));
+    }
     if let Some(witness) = witness {
         result["witness_version"] = json!(witness.version().to_num());
         result["witness_program"] = json!(witness.program().as_bytes().to_lower_hex_string());

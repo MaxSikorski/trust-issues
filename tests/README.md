@@ -153,7 +153,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | Test | Checks |
 |---|---|
 | verified_block_must_match_hash_and_merkle_root | Wrong hash, edited transaction, garbage: all refused |
-| verified_tx_must_match_txid_and_not_be_64_bytes | Wrong txid refused; 64-byte transactions refused |
+| verified_tx_must_match_txid_and_not_be_64_bytes | Checks the txid and refuses a 64-byte base size with or without a witness |
 | merkle_branch_checks_every_position_and_rejects_tampering | Electrum-style proofs at every position; flipped bits and edited nodes fail |
 | fee_pick_uses_the_nearest_target_that_is_not_slower | Choosing a source's estimate for a target |
 | fees_use_median_normally_and_highest_when_urgent_and_are_clamped | Median, max for 6 blocks or sooner, floor and ceiling |
@@ -237,14 +237,35 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (40)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (61)
 | Test | Checks |
 |---|---|
 | broadcast_goes_to_every_source_and_succeeds_if_any_accepts | Every source is sent it; one acceptance is success |
 | when_every_source_rejects_the_error_is_bitcoinds_own | bitcoind's error code and message come through; bad hex is -22 |
 | a_source_that_forgets_a_broadcast_gets_it_again | Re-sent after the 60 s check |
+| a_404_after_35_seconds_still_triggers_a_resend | Both explorers evict the transaction. Each takes 35 seconds to return a 404 and another 35 seconds to accept the re-send. Both acceptances count toward clearing the alarm. |
 | too_few_sources_seeing_a_broadcast_raises_a_critical_alarm | Fewer than two after 5 min means an alarm |
-| a_confirmed_broadcast_is_forgotten_once_proven | Dropped from our mempool once its merkle proof checks |
+| a_proven_broadcast_is_watched_until_six_confirmations | A single status read and a verified proof hide the transaction from our mempool. Its bytes stay in state through five confirmations and are retired at six. |
+| a_broadcast_aged_59_seconds_is_checked_during_the_poll | A transaction one second short of its first check gets resent while headers are still arriving. |
+| an_rpc_broadcast_during_the_poll_gets_its_first_check | A transaction submitted through RPC during catch-up gets resent in the same round. |
+| a_proof_on_the_replaced_branch_resumes_follow_up | While the heavier fork loads, a proven transaction is hidden from the mempool and RPC reports its confirming block. Both explorers still report the disconnected block. Each gets one explicit resend, including the explorer that rate-limits the first attempt. |
+| a_new_rpc_broadcast_gets_checked_during_a_slow_backlog | Two batches of 20 transactions occupy three slots while one explorer takes 89 seconds to answer. A new RPC broadcast gets the fourth slot, and the healthy explorer receives its re-send within 75 seconds of submission. |
+| a_disconnect_resend_skips_a_slow_backlog | While 40 transactions are due and one explorer takes 89 seconds per answer, the healthy explorer gets the disconnected transaction again within 29 seconds. |
+| an_offline_peer_does_not_hide_eviction_after_a_disconnect | One explorer stays offline after a disconnect. The other accepts the resend, evicts the transaction, and receives it again on the next 15-second scan. |
+| forty_due_transactions_leave_room_for_headers_and_resends | With 40 missing transactions and one request slot per second, the next header request and the first 404-triggered POST both start within 7.5 seconds. |
+| forty_disconnected_watches_reserve_only_four_posts_ahead_of_a_header | A reorg disconnects 40 watches with one explorer offline. Across overlapping scans, exactly four POSTs reach the healthy explorer ahead of the tip poll’s header request. Later scans deliver the other 36 in batches of four. |
+| a_confirmed_watch_rejects_testmempoolaccept_locally | The RPC returns `txn-already-known` for a watch without making any explorer requests. |
+| a_witness_cannot_hide_a_64_byte_merkle_leaf | A broadcast with a 64-byte base stays pending even when a witness makes it longer and the explorer reports its txid confirmed. |
+| an_all_cooling_check_stays_due | A skipped check leaves both saved counters alone. The five-minute alarm fires and follow-up resumes when the cooldown ends. |
+| final_rejections_count_once_and_rate_limits_wait | A 429 and a cooling source leave the final send due. Each explorer's rejection counts once across retries. |
+| a_slow_source_cannot_delay_another_sources_resend | A healthy explorer gets the missing transaction within two seconds while another explorer takes 80 seconds to answer. The next check is due ten minutes after the first one started. |
+| a_renewal_during_a_status_request_gets_a_fresh_first_check | An old result cannot alarm or postpone an RPC renewal. The fresh entry gets checked at 60 seconds. |
+| expiry_waits_until_a_final_send_can_go_on_the_wire | The transaction survives expiry while every source is cooling or unreachable. The first reachable final send retires it. |
+| expiry_replaces_the_unseen_alarm_only_if_every_final_send_failed | Retirement clears the unseen alarm. If every final send was rejected, the txid gets a warning. |
+| a_stale_checkpoint_is_catching_up_until_a_live_poll_finishes | At startup and restore, an old local tip reports critical catch-up until a poll reaches a source’s tip, including when a source supplies only the tip hash. |
+| a_lost_broadcast_is_resent_during_a_long_tip_poll | Within 12 seconds the source that lost the transaction receives it again. The source reporting a confirmation above our tip counts as seeing it. |
+| a_stale_tip_is_reported_while_the_round_is_polling | The stale-tip alarm is visible during a slow header request and clears when the round proves a fresh tip. |
+| an_expiring_broadcast_gets_one_last_send_to_every_usable_source | At 14 days each usable source gets one final send. Overlapping checks send once. The log counts sources tried and accepted without including the transaction bytes. |
 | test_accept_refuses_a_spent_input_and_allows_a_fresh_one | `testmempoolaccept` from local checks |
 | before_a_checkpoint_chain_calls_answer_warming_up | -28 until started; `getnetworkinfo` reports a version LND and CLN accept |
 | getblockchaininfo_looks_like_a_synced_unpruned_bitcoind | `pruned=false`, not in IBD, progress 1.0 |
@@ -281,12 +302,15 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | an_unauthenticated_unknown_method_gets_401_and_is_not_listed | Over HTTP, no or wrong login gets 401 and the name isn't listed; a good login lists it |
 | every_supported_method_is_known_to_the_dispatcher | Every name in `SUPPORTED` is dispatched (never -32601) |
 
-## saved_state.rs: restarts (11)
+## saved_state.rs: restarts (14)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
 
 | Test | Checks |
 |---|---|
 | a_restarted_node_resumes_from_its_saved_state | Saved after following to 30 and walking back; a new node loading it starts at tip 30 with the same walked headers, fetching no headers at all |
+| a_version_one_file_resumes_its_pending_send | A hand-encoded version 1 file resumes its transaction at the first deadline. Saving before that check reproduces the fixture byte for byte. |
+| a_saved_watch_returns_as_pending_and_is_proven_again | A watch saves as a v1 pending entry. On restart, a fresh check recovers the mined transaction from the verified block even if the saved witness changed. No resend occurs. |
+| restoring_a_queue_staggers_the_first_checks | An overdue queue of 40 transactions starts in batches after restart, with every entry checked within a minute. |
 | a_pending_broadcast_survives_a_restart | A broadcast saved before the restart is in our mempool after it, and is re-sent to an explorer that never had it at the first follow-up |
 | a_tampered_saved_chain_is_discarded_and_the_node_starts_fresh | One header's time changed (checksum fixed up): the checks at start catch it, the whole state is dropped with `saved-state-discarded`, and the node follows the chain anyway |
 | a_corrupted_or_cut_off_file_is_refused | A flipped byte, a cut-off file and junk are refused at load with the warning; the node starts from its checkpoint |
@@ -294,7 +318,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_forged_saved_chain_whose_tip_cant_be_proven_is_dropped | Four headers with valid links and proof of work but no block anywhere, added to a saved chain: only the checkpoint and walk are kept, then the explorers' chain is followed (b4a0aa0 kept the forged tip) |
 | without_a_pin_the_saved_checkpoint_is_proven_again | With no pinned checkpoint the saved one is proven like a fresh bootstrap: as saved it's used; a real block saved at the wrong height is dropped and the node bootstraps afresh (b4a0aa0 trusted it) |
 | a_saved_chain_days_old_gives_no_head_start | A saved tip more than two days old: pinned, the checkpoint and walk are kept and the chain is followed again; not pinned, a fresh bootstrap |
-| too_few_answers_keep_the_saved_state_for_the_next_round | No pinned checkpoint and one of two explorers down: the pending broadcast is back at once, the state is kept, and the next round proves and resumes it (427a364 threw it away) |
+| too_few_answers_keep_the_saved_state_for_the_next_round | No pinned checkpoint and one of two explorers down: the expired pending broadcast is visible and resent to the reachable explorer during warm-up, the state is kept, and the next round proves and resumes it (427a364 threw it away) |
 | a_restored_node_isnt_synced_until_two_tips_connect | Right after resuming it isn't "synced"; after one round, with both explorers' tips on its chain, it is |
 | the_saved_tip_is_proven_by_another_source_when_one_lies | The first explorer serves a tampered tip block; the second one's copy proves it and the saved chain is kept (427a364 dropped it) |
 
@@ -317,4 +341,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 254 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 278 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

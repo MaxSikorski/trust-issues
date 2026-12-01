@@ -46,8 +46,8 @@ const MAX_STORED_STEPS: usize = 8;
 /// most (see [`Node::walk_back`]): 2015 take about 32 rounds.
 pub const WALK_BACK_PER_TICK: usize = 64;
 /// How long one round's walk back from the checkpoint may take, whatever
-/// the sources do. It runs before fees and broadcast rechecks in the same
-/// round, so a slow source must not hold those up. 20 s keeps a round well
+/// the sources do. It runs before the fee refresh in the same
+/// round, so a slow source must not hold that up. 20 s keeps a round well
 /// inside the default 60 s poll interval and is plenty for a few dozen
 /// headers from a working explorer over Tor; the rest wait for the next
 /// round (see [`Node::walk_back`]).
@@ -57,7 +57,7 @@ pub const WALK_BACK_ROUND_LIMIT: Duration = Duration::from_secs(20);
 /// round gets twice as long, up to this; a round that proves some but runs
 /// out of time halves it, and one that ends in time sets it back to
 /// [`WALK_BACK_ROUND_LIMIT`]. So a slow but working explorer always
-/// gets a header through, and fees and broadcasts wait at most this long,
+/// gets a header through, and fees wait at most this long,
 /// only while every source is that slow.
 pub const WALK_BACK_ROUND_LIMIT_MAX: Duration = Duration::from_secs(120);
 /// How far below our tip to first look for a shared block. If it differs,
@@ -84,6 +84,8 @@ pub const BROADCAST_FIRST_CHECK_SECS: u64 = 60;
 pub const BROADCAST_RECHECK_SECS: u64 = 10 * 60;
 pub const BROADCAST_ALARM_SECS: u64 = 5 * 60;
 pub const BROADCAST_GIVE_UP_SECS: u64 = 14 * 24 * 60 * 60;
+const BROADCAST_WATCH_DEPTH: u32 = 6;
+const BROADCAST_SCAN_INTERVAL: Duration = Duration::from_secs(15);
 pub const BLOCK_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Sources needed for "synced", for "unspent", and to count a broadcast as seen.
 pub const MIN_AGREEING: usize = 2;
@@ -258,10 +260,33 @@ struct DownloadSlot {
 }
 
 struct Pending {
+    claim: Arc<futures::lock::Mutex<()>>,
+    generation: u64,
+    confirmation: Option<BlockHash>,
+    next_check: u64,
+    // Even an expired saved entry might have been a watch. Check it on the
+    // installed chain before deciding whether to make a final send.
+    needs_restore_check: bool,
+    // A disconnect or expiry calls for a POST even if the index says confirmed.
+    resend: Option<ResendRound>,
+    last_seen: usize,
     hex: String,
     first_sent: u64,
     last_check: u64,
     checks: u32,
+}
+
+#[derive(Default)]
+struct ResendRound {
+    final_send: bool,
+    answered: BTreeSet<usize>,
+    last_attempt: Option<u64>,
+}
+
+struct BroadcastSends {
+    answered: BTreeSet<usize>,
+    accepted: usize,
+    errors: Vec<RpcError>,
 }
 
 #[derive(Default)]
@@ -319,6 +344,10 @@ pub struct Node {
     ready: AtomicBool,
     blocks: Mutex<BlockCache>,
     pending: Mutex<BTreeMap<Txid, Pending>>,
+    broadcast_slots: [futures::lock::Mutex<()>; 4],
+    resend_slots: [futures::lock::Mutex<()>; 4],
+    next_generation: AtomicU64,
+    tip_polled: AtomicBool,
     /// State loaded from disk, used by the next [`Node::start`].
     saved: Mutex<Option<crate::state::SavedState>>,
     /// We resumed from a saved state: not "synced" until two sources' tips
@@ -648,6 +677,10 @@ impl Node {
             ready: AtomicBool::new(false),
             blocks: Mutex::new(BlockCache::default()),
             pending: Mutex::new(BTreeMap::new()),
+            broadcast_slots: Default::default(),
+            resend_slots: Default::default(),
+            next_generation: AtomicU64::new(0),
+            tip_polled: AtomicBool::new(false),
             saved: Mutex::new(None),
             restored: AtomicBool::new(false),
             alarms: Mutex::new(BTreeMap::new()),
@@ -1210,11 +1243,10 @@ impl Node {
         self.call_before(i, None, f).await
     }
 
-    /// [`Node::call`] with an absolute deadline for one wallet RPC: a slot
+    /// [`Node::call`] with an absolute request deadline: a slot
     /// that would only come after it isn't booked (the source answers
     /// `Cooling`, so the caller can try another), and a request isn't sent
-    /// once it has passed. Only call it with a deadline from inside
-    /// `OldBlockDeadline::run`, which ends the wait at the deadline.
+    /// once it has passed. The caller must also end the wait at the deadline.
     async fn call_before<T, F, Fut>(
         &self,
         i: usize,
@@ -1427,7 +1459,15 @@ impl Node {
             }
         });
         match decoded {
-            Ok(s) => {
+            Ok(mut s) => {
+                // Only broadcasts from this network and pin may be relayed.
+                // Make them visible before even the first genesis request.
+                if let Err(why) = self.check_saved_checkpoint(&s) {
+                    self.discard_saved_state(&why);
+                    *lock(&self.saved) = None;
+                    return Ok(());
+                }
+                self.restore_broadcasts(std::mem::take(&mut s.pending));
                 *lock(&self.saved) = Some(s);
                 Ok(())
             }
@@ -1436,6 +1476,23 @@ impl Node {
                 Err(why)
             }
         }
+    }
+
+    fn check_saved_checkpoint(&self, s: &crate::state::SavedState) -> Result<(), String> {
+        if let Some((h, hash)) = self.settings.checkpoint {
+            if s.base_height != h || s.base.block_hash() != hash {
+                return Err(format!(
+                    "saved from checkpoint {} at {}, but the checkpoint is now {hash} at {h}",
+                    s.base.block_hash(),
+                    s.base_height
+                ));
+            }
+            let genesis = bitcoin::constants::genesis_block(self.settings.network).block_hash();
+            if (h == 0) != (hash == genesis) {
+                return Err("the saved checkpoint breaks the genesis rule".into());
+            }
+        }
+        Ok(())
     }
 
     fn discard_saved_state(&self, why: &str) {
@@ -1499,6 +1556,7 @@ impl Node {
         for (txid, p) in lock(&self.pending).iter() {
             txid.hash(&mut b);
             p.hex.hash(&mut b);
+            p.first_sent.hash(&mut b);
             p.checks.hash(&mut b);
             p.last_check.hash(&mut b);
         }
@@ -1528,23 +1586,6 @@ impl Node {
     ///   "synced", so a saved branch they've left can't pass for current.
     async fn restore(&self, s: crate::state::SavedState) -> Result<(), Restore> {
         let discard = |why: String| Err(Restore::Discard(why));
-        if let Some((h, hash)) = self.settings.checkpoint {
-            if s.base_height != h || s.base.block_hash() != hash {
-                return discard(format!(
-                    "saved from checkpoint {} at {}, but the checkpoint is now {hash} at {h}",
-                    s.base.block_hash(),
-                    s.base_height
-                ));
-            }
-            let genesis = bitcoin::constants::genesis_block(self.settings.network).block_hash();
-            if (h == 0) != (hash == genesis) {
-                return discard("the saved checkpoint breaks the genesis rule".into());
-            }
-        }
-        // Our broadcasts first, before anything else can fail: they matter
-        // most (a force close, a justice transaction) and don't depend on
-        // the chain. Only a file from another pinned checkpoint is skipped.
-        self.restore_broadcasts(&s);
         if self.settings.checkpoint.is_none() {
             match self.reprove_saved_base(&s).await {
                 Ok(()) => {}
@@ -1573,7 +1614,7 @@ impl Node {
             chain = self.restore_chain(&s).map_err(Restore::Discard)?;
         }
         let (height, tip) = (chain.tip_height(), chain.tip_hash());
-        *self.chain.write().unwrap_or_else(|e| e.into_inner()) = chain;
+        self.install_starting_chain(chain);
         self.restored.store(true, Ordering::SeqCst);
         self.ready.store(true, Ordering::SeqCst);
         self.clear_alarm("starting");
@@ -1690,21 +1731,60 @@ impl Node {
     }
 
     /// Resume our broadcasts from a saved state; each must match its txid.
-    fn restore_broadcasts(&self, s: &crate::state::SavedState) {
+    fn restore_broadcasts(&self, saved: Vec<crate::state::SavedBroadcast>) {
         let mut pending = lock(&self.pending);
-        for b in &s.pending {
+        let now = self.now();
+        for (index, b) in saved.into_iter().enumerate() {
             let ok = bitcoin::consensus::deserialize::<bitcoin::Transaction>(&b.raw)
                 .is_ok_and(|tx| tx.compute_txid() == b.txid);
             if !ok {
                 continue;
             }
-            pending.entry(b.txid).or_insert(Pending {
+            pending.entry(b.txid).or_insert_with(|| Pending {
+                claim: Default::default(),
+                generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
+                // Spread overdue entries across four 15-second scans.
+                next_check: now
+                    .max(b.first_sent.saturating_add(BROADCAST_FIRST_CHECK_SECS))
+                    .saturating_add((index % 4) as u64 * BROADCAST_SCAN_INTERVAL.as_secs()),
+                needs_restore_check: true,
+                resend: None,
+                last_seen: 0,
+                confirmation: None,
                 hex: b.raw.to_lower_hex_string(),
                 first_sent: b.first_sent,
                 last_check: b.last_check,
                 checks: b.checks,
             });
         }
+    }
+
+    fn install_starting_chain(&self, chain: HeaderChain) {
+        *self.chain.write().unwrap_or_else(|e| e.into_inner()) = chain;
+        self.tip_polled.store(false, Ordering::Relaxed);
+    }
+
+    fn update_watches(&self, chain: &HeaderChain) {
+        lock(&self.pending).retain(|txid, p| {
+            let Some(block) = p.confirmation else {
+                return true;
+            };
+            if let Some(depth) = chain.confirmations(&block) {
+                return depth < BROADCAST_WATCH_DEPTH;
+            }
+            info!(%txid, %block, "broadcast confirmation disconnected; resending");
+            self.schedule_disconnect(p);
+            true
+        });
+    }
+
+    fn schedule_disconnect(&self, p: &mut Pending) {
+        p.claim = Default::default();
+        p.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        p.confirmation = None;
+        p.resend = Some(ResendRound::default());
+        p.last_seen = 0;
+        p.next_check = self.now();
     }
 
     /// Check every source's network, then settle on a checkpoint. Safe to
@@ -1746,7 +1826,7 @@ impl Node {
             Some(p) => HeaderChain::with_params(p.clone(), height, header),
             None => HeaderChain::new(self.settings.network, height, header),
         };
-        *self.chain.write().unwrap_or_else(|e| e.into_inner()) = chain;
+        self.install_starting_chain(chain);
         self.ready.store(true, Ordering::SeqCst);
         self.clear_alarm("starting");
         info!(height, hash = %header.block_hash(), "checkpoint set; following the chain from here");
@@ -1906,8 +1986,32 @@ impl Node {
 
     // ---------- the polling loop ----------
 
-    /// One round: check networks, poll tips, update lag, fees, broadcasts and alarms.
+    /// Run chain maintenance alongside broadcast follow-ups that become due during it.
     pub async fn tick(&self) {
+        self.follow_broadcasts_during(self.poll_round()).await;
+    }
+
+    /// Run due checks immediately and every 15 seconds while other work is
+    /// pending. Let checks already on the wire finish, including the final send.
+    pub async fn follow_broadcasts_during(&self, work: impl Future<Output = ()>) {
+        let timer = futures::stream::repeat_with(|| ()).then(|()| async {
+            if crate::time::has_timer() {
+                crate::time::sleep(BROADCAST_SCAN_INTERVAL).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        });
+        futures::stream::once(std::future::ready(()))
+            .chain(timer)
+            .take_until(work)
+            .for_each_concurrent(None, |()| self.recheck_broadcasts())
+            .await;
+        // Also pick up a watch disconnected by the last poll of the round.
+        self.recheck_broadcasts().await;
+    }
+
+    /// Poll the chain and refresh alarms and fees once.
+    pub async fn poll_round(&self) {
         if !self.is_ready() {
             if let Err(e) = self.start().await {
                 warn!(error = %e, "not started yet");
@@ -1915,6 +2019,7 @@ impl Node {
             self.mark_progress();
             return;
         }
+        self.update_alarms(self.clock.now());
         let unchecked: Vec<usize> = (0..self.sources.len())
             .filter(|&i| lock(&self.sources[i].state).genesis_ok.is_none())
             .collect();
@@ -1927,7 +2032,6 @@ impl Node {
         let now = self.clock.now();
         self.update_lag(now);
         self.refresh_fees_if_due(now).await;
-        self.recheck_broadcasts().await;
         self.update_alarms(self.clock.now());
         self.mark_progress();
     }
@@ -1936,6 +2040,13 @@ impl Node {
         let Ok(tip) = self.call(i, |s| async move { s.tip_hash().await }).await else {
             return;
         };
+        self.follow_tip(i, tip).await;
+        if self.read_chain().contains(&tip) {
+            self.tip_polled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    async fn follow_tip(&self, i: usize, tip: BlockHash) {
         if let Some(h) = self.read_chain().height_of(&tip) {
             {
                 let mut st = lock(&self.sources[i].state);
@@ -2013,7 +2124,11 @@ impl Node {
             let new_headers = headers
                 .last()
                 .is_some_and(|h| !chain.contains(&h.block_hash()));
-            (chain.connect(&headers, now), new_headers)
+            let result = chain.connect(&headers, now);
+            if result.as_ref().is_ok_and(|c| c.new_best) {
+                self.update_watches(&chain);
+            }
+            (result, new_headers)
         };
         match result {
             Ok(c) => {
@@ -2277,7 +2392,7 @@ impl Node {
     /// It runs a step at a time each round, after the tips are polled, so
     /// it never holds up following the chain, and stops for the round
     /// after [`WALK_BACK_ROUND_LIMIT`], so a slow source can't hold up the
-    /// fees and broadcast rechecks after it either. The source that
+    /// fee refresh after it either. The source that
     /// answered fastest last time is asked first. A source that says it
     /// doesn't have a header isn't blamed (explorers can be missing old
     /// headers), but isn't asked for walk headers again until a backoff
@@ -2711,17 +2826,26 @@ impl Node {
 
     fn update_alarms(&self, now: u64) {
         let age = self.tip_age();
+        let catching_up = !self.tip_polled.load(Ordering::Relaxed);
         if age >= TIP_CRITICAL_SECS {
             self.set_alarm(
                 "tip-stale",
                 AlarmLevel::Critical,
-                format!("no new block for {} minutes: sources may be hiding blocks; reporting NOT synced", age / 60),
+                if catching_up {
+                    format!("catching up from a tip {} minutes old; reporting NOT synced", age / 60)
+                } else {
+                    format!("no new block for {} minutes: sources may be hiding blocks; reporting NOT synced", age / 60)
+                },
             );
         } else if age >= TIP_WARN_SECS {
             self.set_alarm(
                 "tip-stale",
                 AlarmLevel::Warning,
-                format!("no new block for {} minutes", age / 60),
+                if catching_up {
+                    format!("catching up from a tip {} minutes old", age / 60)
+                } else {
+                    format!("no new block for {} minutes", age / 60)
+                },
             );
         } else {
             self.clear_alarm("tip-stale");
@@ -2983,12 +3107,27 @@ impl Node {
         &self,
         txid: Txid,
     ) -> Result<(Transaction, Option<(BlockHash, u32)>), RpcError> {
-        let ours = lock(&self.pending).get(&txid).map(|p| p.hex.clone());
+        let ours = {
+            let chain = self.read_chain();
+            lock(&self.pending).get(&txid).map(|p| {
+                let proven = p.confirmation.as_ref().and_then(|c| {
+                    chain
+                        .height_of(c)
+                        .filter(|_| chain.is_best(c))
+                        .map(|h| (*c, h))
+                });
+                (p.hex.clone(), proven)
+            })
+        };
         let mut tx_found = None;
-        if let Some(hex) = ours
+        let our_broadcast = ours.is_some();
+        if let Some((hex, proven)) = ours
             && let Ok(bytes) = Vec::<u8>::from_hex(&hex)
             && let Ok(tx) = verify_tx(&bytes, txid)
         {
+            if proven.is_some() {
+                return Ok((tx, proven));
+            }
             tx_found = Some(tx);
         }
         for i in self.rotated() {
@@ -3013,6 +3152,12 @@ impl Node {
             };
             tx_found = Some(tx.clone());
             if let Ok(conf) = self.verified_confirmation(i, txid).await {
+                if our_broadcast && let Some((block, _)) = conf {
+                    if let Some(mined) = self.transaction_in_block(i, txid, block).await {
+                        return Ok((mined, conf));
+                    }
+                    continue;
+                }
                 return Ok((tx, conf));
             }
         }
@@ -3118,14 +3263,18 @@ impl Node {
             v["reject-reason"] = json!(reason);
             Ok(v)
         };
-        if bytes.len() == 64 {
+        if tx.base_size() == 64 {
             return reject("tx-size-small");
         }
         if tx.is_coinbase() {
             return reject("coinbase");
         }
-        if lock(&self.pending).contains_key(&txid) {
-            return reject("txn-already-in-mempool");
+        if let Some(p) = lock(&self.pending).get(&txid) {
+            return reject(if p.confirmation.is_some() {
+                "txn-already-known"
+            } else {
+                "txn-already-in-mempool"
+            });
         }
         for inp in &tx.input {
             let prev = inp.previous_output;
@@ -3172,14 +3321,65 @@ impl Node {
                 "no usable source to broadcast to",
             ));
         }
-        let results = join_all(list.iter().map(|&i| {
-            let hex = hex.clone();
-            self.call(i, move |s| async move { s.broadcast(&hex).await })
+        let BroadcastSends {
+            answered,
+            accepted,
+            errors,
+        } = self.send_broadcast(txid, &hex, &list).await;
+        info!(%txid, tried = answered.len(), accepted, "broadcast finished");
+        if accepted > 0 {
+            let now = self.clock.now();
+            let mut pending = lock(&self.pending);
+            // An RPC renewal can supply a different witness for the same txid.
+            // Keep the bytes already proven in the confirming block.
+            if pending.get(&txid).is_some_and(|p| p.confirmation.is_some()) {
+                return Ok(txid);
+            }
+            pending.insert(
+                txid,
+                Pending {
+                    claim: Default::default(),
+                    generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
+                    next_check: now.saturating_add(BROADCAST_FIRST_CHECK_SECS),
+                    needs_restore_check: false,
+                    resend: None,
+                    last_seen: 0,
+                    confirmation: None,
+                    hex,
+                    first_sent: now,
+                    last_check: now,
+                    checks: 0,
+                },
+            );
+            self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+            self.clear_alarm(&format!("broadcast-gave-up:{txid}"));
+            return Ok(txid);
+        }
+        Err(most_common(errors).unwrap_or_else(|| {
+            RpcError::new(RPC_VERIFY_REJECTED, "no source accepted the transaction")
         }))
+    }
+
+    async fn send_broadcast(&self, txid: Txid, hex: &str, list: &[usize]) -> BroadcastSends {
+        let results = join_all(
+            list.iter()
+                .map(|&i| self.call(i, move |s| async move { s.broadcast(hex).await })),
+        )
         .await;
+        // A transport failure can happen before a POST reaches the explorer.
+        // Only a source response establishes that the final send was tried.
+        let mut answered = BTreeSet::new();
         let mut accepted = 0;
         let mut errors: Vec<RpcError> = Vec::new();
         for (&i, r) in list.iter().zip(results) {
+            if !matches!(
+                r,
+                Err(SourceError::Cooling
+                    | SourceError::RateLimited { .. }
+                    | SourceError::Transport(_))
+            ) {
+                answered.insert(i);
+            }
             match r {
                 Ok(t) if t == txid => accepted += 1,
                 Ok(t) => self.mark_bad(
@@ -3199,121 +3399,287 @@ impl Node {
                 Err(e) => errors.push(RpcError::new(RPC_MISC_ERROR, e.to_string())),
             }
         }
-        info!(%txid, accepted, of = list.len(), "broadcast sent to every usable source");
-        if accepted > 0 {
-            let now = self.clock.now();
-            lock(&self.pending).insert(
-                txid,
-                Pending {
-                    hex,
-                    first_sent: now,
-                    last_check: now,
-                    checks: 0,
-                },
-            );
-            return Ok(txid);
+        BroadcastSends {
+            answered,
+            accepted,
+            errors,
         }
-        Err(most_common(errors).unwrap_or_else(|| {
-            RpcError::new(RPC_VERIFY_REJECTED, "no source accepted the transaction")
-        }))
     }
 
-    /// Follow up on our broadcasts: re-send to any source that doesn't know
-    /// them, forget them once proven confirmed, alarm if too few sources see them.
+    /// Claim each due generation once, including while waiting for a source slot.
     pub async fn recheck_broadcasts(&self) {
-        let now = self.clock.now();
-        let due: Vec<(Txid, String, u64)> = {
-            let mut pending = lock(&self.pending);
-            pending.retain(|_, p| now.saturating_sub(p.first_sent) < BROADCAST_GIVE_UP_SECS);
-            pending
-                .iter()
-                .filter(|(_, p)| {
-                    let wait = if p.checks == 0 {
-                        BROADCAST_FIRST_CHECK_SECS
-                    } else {
-                        BROADCAST_RECHECK_SECS
-                    };
-                    now.saturating_sub(p.last_check) >= wait
-                })
-                .map(|(t, p)| (*t, p.hex.clone(), p.first_sent))
-                .collect()
-        };
-        for (txid, hex, first_sent) in due {
-            let mut seen = BTreeSet::new();
-            let mut confirmed = false;
-            for i in self.usable_list() {
-                match self
-                    .call(i, move |s| async move { s.tx_status(txid).await })
-                    .await
-                {
-                    Ok(st) if st.confirmed => {
-                        if let Ok(Some(_)) = self.verified_confirmation(i, txid).await {
-                            confirmed = true;
-                            break;
-                        }
-                        seen.insert(i);
-                    }
-                    Ok(_) => {
-                        seen.insert(i);
-                    }
-                    Err(SourceError::NotFound) => {
-                        let h = hex.clone();
-                        if let Ok(t) = self
-                            .call(i, move |s| async move { s.broadcast(&h).await })
-                            .await
-                            && t == txid
-                        {
-                            info!(%txid, source = %self.name(i), "re-sent broadcast to a source that didn't have it");
-                            seen.insert(i);
-                        }
-                    }
-                    Err(_) => {}
-                }
-            }
-            let code = format!("broadcast-not-seen:{txid}");
-            if confirmed {
-                lock(&self.pending).remove(&txid);
-                self.clear_alarm(&code);
-                info!(%txid, "our broadcast is confirmed");
+        let now = self.now();
+        let ready = self.is_ready();
+        let mut due = Vec::new();
+        let mut resends = Vec::new();
+        for (&txid, p) in lock(&self.pending).iter_mut() {
+            if p.confirmation.is_some() {
                 continue;
             }
-            if let Some(p) = lock(&self.pending).get_mut(&txid) {
-                p.checks += 1;
-                p.last_check = now;
+            let age = now.saturating_sub(p.first_sent);
+            if p.last_seen < MIN_AGREEING && age >= BROADCAST_ALARM_SECS {
+                self.broadcast_alarm(txid, p.last_seen, age);
             }
-            if seen.len() < MIN_AGREEING && now.saturating_sub(first_sent) >= BROADCAST_ALARM_SECS {
-                self.set_alarm(
-                    &code,
-                    AlarmLevel::Critical,
-                    format!(
-                        "transaction {txid} is known to only {} source(s) after {} minutes",
-                        seen.len(),
-                        now.saturating_sub(first_sent) / 60
-                    ),
-                );
-            } else if seen.len() >= MIN_AGREEING {
-                self.clear_alarm(&code);
+            if ready
+                && !p.needs_restore_check
+                && age >= BROADCAST_GIVE_UP_SECS
+                && p.resend.as_ref().is_none_or(|r| !r.final_send)
+            {
+                p.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                p.claim = Default::default();
+                p.resend = Some(ResendRound {
+                    final_send: true,
+                    ..Default::default()
+                });
             }
+            if (p.resend.is_some() || now >= p.next_check)
+                && let Some(claim) = p.claim.try_lock_owned()
+            {
+                if let Some(round) = &p.resend {
+                    resends.push((round.last_attempt, txid, p.generation, claim));
+                } else {
+                    let fresh = p.checks == 0
+                        && !p.needs_restore_check
+                        && now.saturating_sub(p.next_check) <= BROADCAST_SCAN_INTERVAL.as_secs();
+                    due.push((txid, p.generation, claim, fresh));
+                }
+            }
+        }
+        // A batch of first checks can occupy three slots for a full transport
+        // timeout. Keep the fourth for a fresh RPC arriving on its own.
+        let mut fresh = due.iter().filter(|entry| entry.3);
+        let priority = fresh
+            .next()
+            .map(|entry| entry.1)
+            .filter(|_| fresh.next().is_none());
+        let checks = join_all(
+            due.into_iter()
+                .map(|(txid, generation, claim, _)| async move {
+                    let _claim = claim;
+                    let slots = if Some(generation) == priority {
+                        &self.broadcast_slots[..]
+                    } else {
+                        &self.broadcast_slots[..3]
+                    };
+                    let _slot = futures::future::select_all(slots.iter().rev().map(|s| s.lock()))
+                        .await
+                        .0;
+                    self.check_broadcast(txid, generation).await;
+                }),
+        );
+
+        // Take only the re-send slots free at the start of this scan. An
+        // offline peer can keep a round open, so give older attempts priority.
+        resends.sort_by_key(|entry| entry.0);
+        let free_slots = self.resend_slots.iter().filter_map(|s| s.try_lock());
+        let posts = join_all(resends.into_iter().zip(free_slots).map(
+            |((_, txid, generation, claim), slot)| async move {
+                let (_claim, _slot) = (claim, slot);
+                self.check_broadcast(txid, generation).await;
+            },
+        ));
+        futures::join!(checks, posts);
+    }
+
+    async fn check_broadcast(&self, txid: Txid, generation: u64) {
+        let list = self.usable_list();
+        let started = self.now();
+        let (hex, resend, status_sources) = {
+            let pending = lock(&self.pending);
+            let Some(p) = pending.get(&txid).filter(|p| p.generation == generation) else {
+                return;
+            };
+            let (post, mut check): (Vec<_>, Vec<_>) = list
+                .iter()
+                .copied()
+                .partition(|i| p.resend.as_ref().is_some_and(|r| !r.answered.contains(i)));
+            // A peer that already got its disconnect POST still needs regular
+            // status checks while another peer's POST keeps failing.
+            if p.resend.as_ref().is_some_and(|r| r.final_send) {
+                check.clear();
+            }
+            (p.hex.clone(), post, check)
+        };
+        let ready = self.is_ready();
+        let checks = join_all(
+            status_sources
+                .into_iter()
+                .map(|i| self.check_broadcast_source(i, txid, generation, &hex, ready)),
+        );
+        let posts = self.send_broadcast(txid, &hex, &resend);
+        let (sends, sightings) = futures::join!(posts, checks);
+        let mut pending = lock(&self.pending);
+        let Some(p) = pending
+            .get_mut(&txid)
+            .filter(|p| p.generation == generation && p.confirmation.is_none())
+        else {
+            return;
+        };
+        if let Some(round) = &mut p.resend {
+            round.last_attempt = Some(started);
+            round.answered.extend(sends.answered);
+            let all_answered = !list.is_empty() && list.iter().all(|i| round.answered.contains(i));
+            if round.final_send {
+                if sends.accepted == 0 && !all_answered {
+                    return;
+                }
+                info!(%txid, tried = round.answered.len(), accepted = sends.accepted, "giving up broadcast after 14 days");
+                pending.remove(&txid);
+                self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+                if sends.accepted == 0 {
+                    self.set_alarm(&format!("broadcast-gave-up:{txid}"), AlarmLevel::Warning,
+                        format!("gave up broadcasting transaction {txid} after 14 days; no source accepted the final send"));
+                }
+                return;
+            }
+            if all_answered {
+                p.resend = None;
+                p.next_check = started.saturating_add(BROADCAST_FIRST_CHECK_SECS);
+                return;
+            }
+        }
+        if sightings.iter().all(Option::is_none) {
+            return;
+        }
+        let seen = sends.accepted
+            + sightings
+                .iter()
+                .filter(|known| **known == Some(true))
+                .count();
+        p.checks = p.checks.saturating_add(1);
+        p.last_check = started;
+        p.next_check = started.saturating_add(BROADCAST_RECHECK_SECS);
+        p.needs_restore_check = !ready;
+        p.last_seen = seen;
+        self.broadcast_alarm(txid, seen, self.now().saturating_sub(p.first_sent));
+    }
+
+    /// A txid proof alone cannot identify the mined witness. Take the bytes
+    /// we will report and resend from the witness-verified block.
+    async fn transaction_in_block(
+        &self,
+        i: usize,
+        txid: Txid,
+        block: BlockHash,
+    ) -> Option<Transaction> {
+        let Fetched::Verified(raw) = self.fetch_block_from(i, block).await else {
+            return None;
+        };
+        deserialize::<bitcoin::Block>(&raw)
+            .ok()?
+            .txdata
+            .into_iter()
+            .find(|tx| tx.compute_txid() == txid)
+    }
+
+    fn record_confirmation(&self, txid: Txid, generation: u64, block: BlockHash, tx: Transaction) {
+        // Use the same lock order as a tip switch: a proof must still be on
+        // the best chain at the instant it changes the pending entry.
+        let chain = self.read_chain();
+        let mut pending = lock(&self.pending);
+        let Some(p) = pending
+            .get_mut(&txid)
+            .filter(|p| p.generation == generation && p.confirmation.is_none())
+        else {
+            return;
+        };
+        p.hex = serialize(&tx).to_lower_hex_string();
+        let Some(depth) = chain.confirmations(&block) else {
+            self.schedule_disconnect(p);
+            return;
+        };
+        info!(%txid, %block, depth, "our broadcast is confirmed");
+        if depth >= BROADCAST_WATCH_DEPTH {
+            pending.remove(&txid);
+        } else {
+            p.confirmation = Some(block);
+            p.needs_restore_check = false;
+        }
+        self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+    }
+
+    fn broadcast_alarm(&self, txid: Txid, seen: usize, age: u64) {
+        let code = format!("broadcast-not-seen:{txid}");
+        if seen >= MIN_AGREEING {
+            self.clear_alarm(&code);
+        } else if age >= BROADCAST_ALARM_SECS {
+            self.set_alarm(
+                &code,
+                AlarmLevel::Critical,
+                format!(
+                    "transaction {txid} is known to only {seen} source(s) after {} minutes",
+                    age / 60
+                ),
+            );
+        }
+    }
+
+    async fn check_broadcast_source(
+        &self,
+        i: usize,
+        txid: Txid,
+        generation: u64,
+        hex: &str,
+        ready: bool,
+    ) -> Option<bool> {
+        match self
+            .call(i, move |s| async move { s.tx_status(txid).await })
+            .await
+        {
+            Ok(st) => {
+                if ready
+                    && st.confirmed
+                    && let Some(block) = st.block_hash
+                    && self.read_chain().is_best(&block)
+                    && let Ok(raw) = Vec::<u8>::from_hex(hex)
+                    && verify_tx(&raw, txid).is_ok()
+                    && let Some(tx) = self.transaction_in_block(i, txid, block).await
+                {
+                    self.record_confirmation(txid, generation, block, tx);
+                }
+                Some(true)
+            }
+            Err(SourceError::NotFound) => {
+                if !lock(&self.pending)
+                    .get(&txid)
+                    .is_some_and(|p| p.generation == generation && p.confirmation.is_none())
+                {
+                    return None;
+                }
+                let accepted = self.send_broadcast(txid, hex, &[i]).await.accepted;
+                if accepted > 0 {
+                    info!(%txid, source = %self.name(i), "re-sent broadcast to a source that didn't have it");
+                }
+                Some(accepted > 0)
+            }
+            Err(
+                SourceError::Cooling | SourceError::RateLimited { .. } | SourceError::Transport(_),
+            ) => None,
+            Err(_) => Some(false),
         }
     }
 
     /// Which of our own unconfirmed broadcasts spends this output, if any.
     pub fn our_spender_of(&self, txid: Txid, vout: u32) -> Option<Txid> {
         let outpoint = OutPoint { txid, vout };
-        lock(&self.pending).iter().find_map(|(t, p)| {
-            let bytes = Vec::<u8>::from_hex(&p.hex).ok()?;
-            let tx: Transaction = deserialize(&bytes).ok()?;
-            tx.input
-                .iter()
-                .any(|i| i.previous_output == outpoint)
-                .then_some(*t)
-        })
+        lock(&self.pending)
+            .iter()
+            .filter(|(_, p)| p.confirmation.is_none())
+            .find_map(|(t, p)| {
+                let bytes = Vec::<u8>::from_hex(&p.hex).ok()?;
+                let tx: Transaction = deserialize(&bytes).ok()?;
+                tx.input
+                    .iter()
+                    .any(|i| i.previous_output == outpoint)
+                    .then_some(*t)
+            })
     }
 
     /// Our own unconfirmed broadcasts: the only "mempool" we show.
     pub fn our_mempool(&self) -> Vec<(Txid, usize)> {
         lock(&self.pending)
             .iter()
+            .filter(|(_, p)| p.confirmation.is_none())
             .map(|(t, p)| (*t, p.hex.len() / 2))
             .collect()
     }
@@ -3377,7 +3743,7 @@ impl Node {
             "sources": sources,
             "alarms": alarms,
             "unsupported_rpc_methods": lock(&self.unsupported_rpc).iter().cloned().collect::<Vec<_>>(),
-            "pending_broadcasts": lock(&self.pending).keys().map(|t| t.to_string()).collect::<Vec<_>>(),
+            "pending_broadcasts": self.our_mempool().iter().map(|(t, _)| t.to_string()).collect::<Vec<_>>(),
             "fee_estimates_sat_vb": {
                 "2": self.estimate_fee(2),
                 "6": self.estimate_fee(6),

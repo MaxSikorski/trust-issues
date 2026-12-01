@@ -505,11 +505,15 @@ async fn main() -> Result<()> {
     let poller = node.clone();
     let interval = Duration::from_secs(cfg.poll_interval_secs);
     tokio::spawn(async move {
-        loop {
-            poller.tick().await;
-            systemd::status(&status_line(&poller));
-            tokio::time::sleep(interval).await;
-        }
+        poller
+            .follow_broadcasts_during(async {
+                loop {
+                    poller.poll_round().await;
+                    systemd::status(&status_line(&poller));
+                    tokio::time::sleep(interval).await;
+                }
+            })
+            .await;
     });
 
     // One saver, apart from the polling round: a broadcast is on disk within

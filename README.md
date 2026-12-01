@@ -74,7 +74,7 @@ All of this was on signet, with my own test wallets and no real money. Don't tak
 - **A restart in the middle of a send (2026-11-30).** Trust Issues picked up its saved chain in seconds and kept following a transaction it had broadcast before the restart.
 - **BlueWallet (2026-11-30).** BlueWallet on my Mac imported an account from my own node through LNDHub and received 1,000 sats over Lightning.
 - **Zeus, the first step (2026-11-30).** LND's REST interface answered over its own onion, which is what Zeus connects to. A phone scanning the QR is still to do.
-- **Sparrow (2026-12-01).** Sparrow connected to Trust Issues as its Electrum server ("Connected to Trust Issues 0.1.0") and received 50,000 sats from my Core Lightning node ([`9b6dfff3…950d`](https://mempool.space/signet/tx/9b6dfff31bb4faad5c4d1b922267942f0a2588081229457c921df025de13950d), block 333305).
+- **Sparrow (2026-12-01).** Sparrow connected to Trust Issues as its Electrum server ("Connected to Trust Issues 0.1.0") and received 50,000 sats from my Core Lightning node ([`9b6dfff3…950d`](https://mempool.space/signet/tx/9b6dfff31bb4faad5c4d1b922267942f0a2588081229457c921df025de13950d), block 333305). Showing it as confirmed in Sparrow needs the one-time header walk described in [Use it as your wallet's Electrum server](#use-it-as-your-wallets-electrum-server).
 - **The quickstart (2026-12-01).** `scripts/quickstart.sh` brought up a checked node from scratch in a clean Ubuntu virtual machine.
 
 ## Run it on signet

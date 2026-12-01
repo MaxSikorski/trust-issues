@@ -654,6 +654,7 @@ async fn main() -> Result<()> {
         Arc::new(SystemClock),
     ));
 
+    node.enable_broadcast_drains(tokio::runtime::Handle::current());
     let cookie_password = start_cookie(&cfg.data_dir, cookie_entropy)?;
 
     // Resume from the saved state if there is one; the node checks it.
@@ -741,7 +742,16 @@ async fn main() -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
-    finish_shutdown(&node, &cfg.data_dir, &mut *on_disk.lock().await).await
+    drain_and_save(&node, &cfg.data_dir, &on_disk).await
+}
+
+async fn drain_and_save(
+    node: &Node,
+    dir: &std::path::Path,
+    on_disk: &tokio::sync::Mutex<OnDisk>,
+) -> Result<()> {
+    node.wait_for_broadcast_drains().await;
+    finish_shutdown(node, dir, &mut *on_disk.lock().await).await
 }
 
 async fn finish_shutdown(node: &Node, dir: &std::path::Path, on_disk: &mut OnDisk) -> Result<()> {
@@ -778,6 +788,55 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn hybrid_shutdown_leaves_the_saver_free_and_waits_at_most_30_seconds() {
+        use trust_issues::demo::fakes::{spend, tx_hex};
+        for (delay, wait) in [(75, 20), (100, 30)] {
+            let blocks = build_chain(2, 1);
+            let a = FakeSource::honest("alice", &blocks);
+            let b = FakeSource::honest("bob", &blocks);
+            let (node, _) = started_node(&[a.clone(), b.clone()], &blocks).await;
+            node.enable_broadcast_drains(tokio::runtime::Handle::current());
+            a.with(|s| s.request_delay = Some(Duration::from_secs(1)));
+            b.with(|s| s.request_delay = Some(Duration::from_secs(delay)));
+            let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+            let start = tokio::time::Instant::now();
+            node.broadcast(&tx_hex(&tx)).await.unwrap();
+            assert_eq!(start.elapsed(), Duration::from_secs(55));
+
+            let dir = scratch("drain");
+            let disk = tokio::sync::Mutex::new(OnDisk::default());
+            let mut stop = std::pin::pin!(drain_and_save(&node, &dir, &disk));
+            assert!(futures::poll!(&mut stop).is_pending());
+            {
+                let mut st = disk
+                    .try_lock()
+                    .expect("periodic saver can run during shutdown");
+                save_if_due(&node, &dir, &mut st, false).await.unwrap();
+            }
+            let path = dir.join(STATE_FILE);
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(
+                trust_issues::state::decode(&bytes).unwrap().pending[0].raw,
+                bitcoin::consensus::serialize(&tx)
+            );
+            std::fs::remove_file(&path).unwrap(); // Only the final save can recreate it.
+            tokio::time::advance(Duration::from_millis(wait * 1000 - 1)).await;
+            assert!(futures::poll!(&mut stop).is_pending());
+            assert!(!path.exists());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::time::timeout(Duration::from_millis(1), stop)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(start.elapsed(), Duration::from_secs(55 + wait));
+            assert_eq!(b.with(|s| s.received.len()), usize::from(delay == 75));
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[cfg(unix)]

@@ -2559,3 +2559,223 @@ async fn repeated_login_failures_warn_privately_until_a_quiet_minute() {
     assert!(next.to_string().contains(code));
     assert_eq!(sink.text().matches(hint).count(), 2);
 }
+
+impl RelayPair {
+    fn delay_posts(&self, accept: u64, refuse: u64) {
+        self.a
+            .with(|s| s.request_delay = Some(Duration::from_secs(accept)));
+        self.b.with(|s| {
+            s.request_delay = Some(Duration::from_secs(refuse));
+            s.reject_body = Some("min relay fee not met".into());
+        });
+    }
+
+    async fn hybrid(accept: u64, refuse: u64) -> Self {
+        let pair = Self::new().await;
+        pair.node
+            .enable_broadcast_drains(tokio::runtime::Handle::current());
+        pair.delay_posts(accept, refuse);
+        pair
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hybrid_watches_at_55_seconds_and_logs_the_late_refusal() {
+    let pair = RelayPair::hybrid(1, 90).await;
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    let start = tokio::time::Instant::now();
+    let mut send = std::pin::pin!(pair.send());
+    assert!(futures::poll!(&mut send).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(&mut send).is_pending());
+    assert_eq!(pair.posts(), [1, 0]);
+    tokio::time::advance(Duration::from_millis(53_999)).await;
+    assert!(futures::poll!(&mut send).is_pending());
+    assert!(pair.node.our_mempool().is_empty());
+    send.await;
+    assert_eq!(start.elapsed(), Duration::from_secs(55));
+    assert_eq!(pair.node.our_mempool()[0].0, pair.tx.compute_txid());
+    assert_eq!(pair.posts(), [1, 0]);
+    // A late answer must leave the newer witness and its first-send time alone.
+    let mut correction = pair.tx.clone();
+    correction.input[0].witness.push([42]);
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.request_delay = None);
+    }
+    pair.clock.advance(10);
+    pair.node.broadcast(&tx_hex(&correction)).await.unwrap();
+    pair.clock.advance(10);
+    tokio::time::sleep_until(start + Duration::from_secs(90)).await;
+    pair.node.wait_for_broadcast_drains().await;
+    assert_eq!(pair.posts(), [2, 2]);
+    let saved = trust_issues::state::decode(&pair.node.save_state().unwrap()).unwrap();
+    assert_eq!(saved.pending[0].first_sent, pair.node.now() - 10);
+    assert_eq!(
+        saved.pending[0].raw,
+        bitcoin::consensus::serialize(&correction)
+    );
+    let log = sink.text();
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains("explorer refused broadcast") && l.contains("source=bob"))
+            .count(),
+        2
+    );
+    assert!(!log.contains(&tx_hex(&pair.tx)) && !log.contains(&tx_hex(&correction)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hybrid_waits_for_fast_sources() {
+    let pair = RelayPair::hybrid(1, 4).await;
+    let start = tokio::time::Instant::now();
+    pair.send().await;
+    assert_eq!(start.elapsed(), Duration::from_secs(4));
+    assert_eq!(pair.posts(), [1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hybrid_a_first_acceptance_at_56_waits_for_every_answer() {
+    let pair = RelayPair::hybrid(56, 90).await;
+    let start = tokio::time::Instant::now();
+    let mut send = std::pin::pin!(pair.send());
+    assert!(futures::poll!(&mut send).is_pending());
+    tokio::time::advance(Duration::from_secs(56)).await;
+    assert!(futures::poll!(&mut send).is_pending());
+    assert_eq!(pair.posts(), [1, 0]);
+    assert!(pair.node.our_mempool().is_empty());
+    send.await;
+    assert_eq!(start.elapsed(), Duration::from_secs(90));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hybrid_acceptance_at_the_cutoff_qualifies() {
+    let pair = RelayPair::hybrid(55, 90).await;
+    let start = tokio::time::Instant::now();
+    pair.send().await;
+    assert_eq!(start.elapsed(), Duration::from_secs(55));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hybrid_a_late_waiter_uses_the_shared_completion_time() {
+    let pair = RelayPair::hybrid(54, 90).await;
+    let mut sender = std::pin::pin!(pair.send());
+    let mut waiter = std::pin::pin!(pair.send());
+    assert!(futures::poll!(&mut sender).is_pending());
+    assert!(futures::poll!(&mut waiter).is_pending());
+    tokio::time::advance(Duration::from_secs(54)).await;
+    assert!(futures::poll!(&mut sender).is_pending());
+    assert_eq!(pair.posts(), [1, 0]);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(futures::poll!(&mut waiter).is_ready());
+    sender.await;
+    tokio::time::advance(Duration::from_secs(34)).await;
+    pair.node.wait_for_broadcast_drains().await;
+    assert_eq!(pair.posts(), [1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hybrid_waiter_sees_the_recorded_acceptance_before_the_first_waiter_runs() {
+    let pair = RelayPair::hybrid(54, 90).await;
+    let mut sender = std::pin::pin!(pair.send());
+    let mut waiter_a = std::pin::pin!(pair.send());
+    let mut waiter_b = std::pin::pin!(pair.send());
+    assert!(futures::poll!(&mut sender).is_pending());
+    assert!(futures::poll!(&mut waiter_a).is_pending());
+    assert!(futures::poll!(&mut waiter_b).is_pending());
+    tokio::time::advance(Duration::from_secs(54)).await;
+    assert!(futures::poll!(&mut sender).is_pending());
+    assert_eq!(pair.posts(), [1, 0]);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(futures::poll!(&mut waiter_b).is_ready());
+    assert!(futures::poll!(&mut waiter_a).is_ready());
+    assert!(futures::poll!(&mut sender).is_ready());
+    assert_eq!(pair.posts(), [1, 0]);
+    tokio::time::advance(Duration::from_secs(34)).await;
+    pair.node.wait_for_broadcast_drains().await;
+    assert_eq!(pair.posts(), [1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hybrid_a_disqualified_acceptance_at_the_cutoff_cannot_start_a_watch() {
+    let pair = RelayPair::hybrid(1, 90).await;
+    let hex = tx_hex(&pair.tx);
+    let mut send = std::pin::pin!(pair.node.broadcast(&hex));
+    assert!(futures::poll!(&mut send).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(&mut send).is_pending());
+    pair.a.with(|s| {
+        s.request_delay = None;
+        s.tamper_blocks = true;
+    });
+    pair.b.with(|s| {
+        s.request_delay = None;
+        s.fail = Some(SourceError::NotFound);
+    });
+    let _ = pair
+        .node
+        .get_block(pair.node.with_chain(|c| c.tip_hash()))
+        .await;
+    assert!(has_alarm(&pair.node, "source-bad:alice"));
+    pair.b.with(|s| s.fail = None);
+    tokio::time::advance(Duration::from_secs(54)).await;
+    assert!(futures::poll!(&mut send).is_pending());
+    assert_eq!(send.await.unwrap_err().code, -26);
+    assert!(pair.node.our_mempool().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn hybrid_64_callers_share_posts_and_only_16_drain() {
+    let pair = RelayPair::hybrid(1, 90).await;
+    let start = tokio::time::Instant::now();
+    let times = futures::future::join_all((0..64).map(|_| async {
+        pair.send().await;
+        start.elapsed()
+    }))
+    .await;
+    assert_eq!(
+        times
+            .iter()
+            .filter(|&&t| t == Duration::from_secs(55))
+            .count(),
+        16
+    );
+    assert_eq!(
+        times
+            .iter()
+            .filter(|&&t| t == Duration::from_secs(90))
+            .count(),
+        48
+    );
+    assert_eq!(pair.posts(), [1, 1]);
+}
+
+#[test]
+fn hybrid_requires_permission_and_the_same_runtime() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    };
+    let server = runtime();
+    let other = runtime();
+    for enabled in [false, true] {
+        let pair = server.block_on(RelayPair::new());
+        if enabled {
+            pair.node.enable_broadcast_drains(server.handle().clone());
+        }
+        pair.delay_posts(1, 90);
+        (if enabled { &other } else { &server }).block_on(async {
+            let start = tokio::time::Instant::now();
+            pair.send().await;
+            assert_eq!(start.elapsed(), Duration::from_secs(90));
+        });
+        for source in [&pair.a, &pair.b] {
+            source.with(|s| s.request_delay = None);
+        }
+        futures::executor::block_on(pair.send());
+        assert_eq!(pair.posts(), [2, 2]);
+    }
+}

@@ -44,6 +44,7 @@ for storage, extra in storage_configs.items():
     paired = config([*files, overlay])
     base = stock["services"]
     phone = paired["services"]
+    assert base["trust-issues"].get("stop_grace_period") == "45s", "shutdown needs time to drain and save"
     assert base.keys() == phone.keys(), "service list changed"
     assert stock["networks"] == paired["networks"], "network definitions changed"
     assert paired["networks"]["backend"]["internal"], "backend must be internal"

@@ -253,9 +253,18 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (82)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (91)
 | Test | Checks |
 |---|---|
+| hybrid_watches_at_55_seconds_and_logs_the_late_refusal | Alice accepts at 1 s. The watch is absent at 54.999 s and present when the RPC succeeds at 55 s. Bob’s refusal at 90 s is logged without transaction hex, and a newer witness keeps its bytes and send time. |
+| hybrid_waits_for_fast_sources | Alice accepts at 1 s and Bob refuses at 4 s. Both have answered when the RPC succeeds at 4 s. |
+| hybrid_a_first_acceptance_at_56_waits_for_every_answer | The RPC first sees an acceptance at 56 s, stays pending, and succeeds at 90 s. |
+| hybrid_acceptance_at_the_cutoff_qualifies | An acceptance at exactly 55 s qualifies for the early reply. |
+| hybrid_a_late_waiter_uses_the_shared_completion_time | A sender completes Alice’s POST at 54 s. A shared waiter next polled at 56 s replies immediately. Each explorer receives one POST. |
+| hybrid_waiter_sees_the_recorded_acceptance_before_the_first_waiter_runs | A sender records Alice’s acceptance at 54 s. At 56 s a second shared waiter is polled before the first and replies at once from the recorded slot. Each explorer receives one POST. |
+| hybrid_a_disqualified_acceptance_at_the_cutoff_cannot_start_a_watch | Alice accepts and is then caught serving a bad block. Bob’s late refusal determines the RPC error, and the mempool stays empty. |
+| hybrid_64_callers_share_posts_and_only_16_drain | Of 64 identical calls, 16 succeed at 55 s and 48 at 90 s. Each explorer receives one POST. |
+| hybrid_requires_permission_and_the_same_runtime | A node without permission and a node running on a different runtime both wait for the 90 s POST. Both also send on a plain executor. |
 | explicit_retries_post_to_every_usable_explorer_and_renew_the_watch | After both explorers accept, a retry sends to both again and renews the saved lifetime. The original first check stays due. |
 | a_corrected_witness_goes_to_both_explorers | Both explorers receive the original and corrected bytes for the same txid. The pending entry holds the correction. |
 | a_status_sighting_never_suppresses_an_explicit_post | One explorer sees a transaction in its index after refusing the POST. Both explorers still receive every explicit retry. |
@@ -362,9 +371,10 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_restored_node_isnt_synced_until_two_tips_connect | Right after resuming it isn't "synced"; after one round, with both explorers' tips on its chain, it is |
 | the_saved_tip_is_proven_by_another_source_when_one_lies | The first explorer serves a tampered tip block; the second one's copy proves it and the saved chain is kept (427a364 dropped it) |
 
-## src/main.rs: the program itself (12)
+## src/main.rs: the program itself (13)
 | Test | Checks |
 |---|---|
+| hybrid_shutdown_leaves_the_saver_free_and_waits_at_most_30_seconds | The periodic save writes the accepted transaction while shutdown waits. The final save runs when the drain finishes after 20 s or when the 30 s limit expires. |
 | a_cached_login_survives_clean_shutdown_and_crash | The original Basic header still gets the block count after both restarts. The cookie keeps its bytes, owner and mode 0600. The log records one write and two reuses without the password or header. |
 | deleting_the_cookie_revokes_only_the_cached_cookie_login | After rotation the old header gets 401. The new cookie and the configured login both work. |
 | an_unsafe_cookie_is_refused_and_left_untouched | Public or special permission bits, a second hard link, symlinks (including dangling), a directory and a FIFO all refuse startup with recovery instructions and preserve the entry. |
@@ -385,10 +395,11 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | only_successful_body_bytes_mark_a_block_started_and_cancelled_bytes_count | A loopback 404 leaves the progress flag clear. The first body chunk of a 200 sets it, and cancelling the download retains its byte count. |
 | a_chunked_answer_is_cut_off_at_the_limit_while_streaming | A loopback HTTP server streams 64 MiB chunked with no length: refused as too large, and reading stops within one 64 KiB chunk past 8 MiB (counted on our side) |
 
-## src/node.rs: unit tests (1, plus 1 in the browser build)
+## src/node.rs: unit tests (2, plus 1 in the browser build)
 | Test | Checks |
 |---|---|
+| hybrid_checks_eligibility_in_configured_order | Bob reports an already-confirmed transaction before Alice accepts. Disqualifying Alice between the two eligibility checks gives the same success with and without the server opt-in. |
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 322 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 333 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

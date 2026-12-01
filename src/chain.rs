@@ -112,6 +112,12 @@ pub struct Connected {
     pub reorg_depth: u32,
 }
 
+/// Locally rechecked headers from the previous checkpoint, lowest first.
+struct SavedAncestors {
+    lowest: u32,
+    headers: Vec<Header>,
+}
+
 pub struct HeaderChain {
     params: Params,
     network: Network,
@@ -126,6 +132,8 @@ pub struct HeaderChain {
     /// checkpoint's parent, each next one the parent of the one before
     /// (see [`HeaderChain::walk_back_next_deep`]).
     walked: Vec<Header>,
+    walked_index: HashMap<BlockHash, usize>,
+    saved_ancestors: Option<SavedAncestors>,
     /// The lowest height the consensus rules need.
     walk_stop: u32,
     /// The lowest height to keep walking to for wallet requests.
@@ -178,6 +186,8 @@ impl HeaderChain {
             best: vec![base_hash],
             old_best: Vec::new(),
             walked: Vec::new(),
+            walked_index: HashMap::new(),
+            saved_ancestors: None,
             walk_stop,
             deep_stop: walk_stop,
         }
@@ -353,25 +363,78 @@ impl HeaderChain {
         let Some((height, hash)) = self.walk_back_next_deep() else {
             return Err("the walk back from the checkpoint is already done".into());
         };
+        self.push_walked(height, hash, header)?;
+        self.splice_saved_ancestors();
+        Ok(())
+    }
+
+    fn push_walked(&mut self, height: u32, hash: BlockHash, header: Header) -> Result<(), String> {
         if header.block_hash() != hash {
             return Err(format!(
                 "the header given for height {height} doesn't hash to {hash}"
             ));
         }
+        if !derive_target(header.bits, &self.params).is_some_and(|t| t.is_met_by(hash)) {
+            return Err(format!(
+                "the header at height {height} fails its proof of work"
+            ));
+        }
+        self.walked_index.insert(hash, self.walked.len());
         self.walked.push(header);
+        self.deep_stop = self.deep_stop.min(height);
         Ok(())
+    }
+
+    /// Keep the previous chain available only to the backward walk. Wallets and
+    /// consensus see each header only after a child on this chain authenticates it.
+    pub(crate) fn reuse_ancestors(&mut self, mut saved: HeaderChain) {
+        let lowest = saved.headers_proven_from();
+        saved.walked.reverse();
+        // best starts with the previous checkpoint and ends at its saved tip.
+        saved
+            .walked
+            .extend(saved.best.iter().map(|hash| saved.entries[hash].header));
+        self.saved_ancestors = Some(SavedAncestors {
+            lowest,
+            headers: saved.walked,
+        });
+        self.splice_saved_ancestors();
+    }
+
+    fn splice_saved_ancestors(&mut self) {
+        let Some(mut saved) = self.saved_ancestors.take() else {
+            return;
+        };
+        let count = self.headers_proven_from().saturating_sub(saved.lowest) as usize;
+        if count > saved.headers.len() {
+            // The network walk still has a gap to cover.
+            self.saved_ancestors = Some(saved);
+            return;
+        }
+        saved.headers.truncate(count);
+        while let Some(header) = saved.headers.pop() {
+            let height = self.headers_proven_from() - 1;
+            let child = self
+                .walked
+                .last()
+                .unwrap_or(&self.entries[&self.base_hash].header);
+            if self
+                .push_walked(height, child.prev_blockhash, header)
+                .is_err()
+            {
+                // The new chain may join the saved branch at an older height.
+                if !saved.headers.is_empty() {
+                    self.saved_ancestors = Some(saved);
+                }
+                break;
+            }
+        }
     }
 
     /// A header the walk back proved, by hash, with its height.
     pub fn walked_header(&self, hash: &BlockHash) -> Option<(u32, Header)> {
-        let mut want = self.entries[&self.base_hash].header.prev_blockhash;
-        for (i, h) in self.walked.iter().enumerate() {
-            if want == *hash {
-                return Some((self.base_height - 1 - i as u32, *h));
-            }
-            want = h.prev_blockhash;
-        }
-        None
+        let &i = self.walked_index.get(hash)?;
+        Some((self.base_height - 1 - i as u32, self.walked[i]))
     }
 
     /// The hash of the walked header at `height`, if the walk got there.

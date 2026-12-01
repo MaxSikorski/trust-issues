@@ -769,6 +769,16 @@ async fn single_header(node: &Node, height: u32) -> Result<Value, RpcError> {
         if height > chain.tip_height() {
             return Err(RpcError::new(1, "block height out of range"));
         }
+        let lowest = chain.headers_proven_from();
+        if height < lowest
+            && node
+                .electrum_headers_from()
+                .is_some_and(|floor| height >= floor)
+        {
+            return Err(headers_still_being_checked(lowest, height));
+        }
+        // Below the configured floor (or with no floor), an unavailable
+        // single header still goes through the existing old-header lookup.
         Ok(chain.header_at(height))
     })?;
     let header = match local {
@@ -776,6 +786,16 @@ async fn single_header(node: &Node, height: u32) -> Result<Value, RpcError> {
         None => node.old_header_for_electrum(height).await?,
     };
     Ok(json!(header_hex(&header)))
+}
+
+fn headers_still_being_checked(lowest: u32, height: u32) -> RpcError {
+    let remaining = lowest - height;
+    RpcError::new(
+        1,
+        format!(
+            "headers below height {lowest} are still being checked ({remaining} to go); try again later"
+        ),
+    )
 }
 
 fn header_range(node: &Node, start: u32, count: u32) -> Result<Value, RpcError> {
@@ -790,13 +810,7 @@ fn header_range(node: &Node, start: u32, count: u32) -> Result<Value, RpcError> 
                     ),
                 ));
             }
-            let remaining = lowest - start;
-            return Err(RpcError::new(
-                1,
-                format!(
-                    "headers below height {lowest} are still being checked ({remaining} to go); try again later"
-                ),
-            ));
+            return Err(headers_still_being_checked(lowest, start));
         }
         (start..=chain.tip_height())
             .take(count as usize)

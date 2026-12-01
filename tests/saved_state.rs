@@ -512,7 +512,7 @@ async fn without_a_pin_the_saved_checkpoint_is_proven_again() {
 }
 
 #[tokio::test]
-async fn a_saved_chain_days_old_gives_no_head_start() {
+async fn a_stale_saved_tip_is_replaced_at_startup() {
     let blocks = slow_chain(30);
     let (a, b) = (source("a", &blocks), source("b", &blocks));
     let saved = ran_once(&blocks, &a, &b).await;
@@ -538,11 +538,11 @@ async fn a_saved_chain_days_old_gives_no_head_start() {
     clock.advance(trust_issues::node::SAVED_STALE_SECS + 1);
     m.load_state(&saved).unwrap();
     m.start().await.expect("start");
-    assert!(
-        m.alarms().contains_key("saved-state-discarded"),
-        "{:?}",
-        m.alarms()
-    );
+    m.with_chain(|c| {
+        assert_eq!(c.base_height(), 24);
+        assert_eq!(c.tip_height(), 24);
+        assert_eq!(c.headers_proven_from(), 10);
+    });
 }
 
 #[tokio::test(start_paused = true)]
@@ -698,4 +698,139 @@ async fn fresh_follow_work_warms_six_bodies_across_the_checkpoint() {
     assert_eq!(history.balance()["confirmed"], 30_000_000_000u64);
     assert_eq!(calls(), 6);
     worker.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn walked_hash_lookups_match_the_vector_after_push_restore_and_reset() {
+    let blocks = slow_chain(30);
+    let sources = [source("a", &blocks), source("b", &blocks)];
+    let (first, _) = node_over(&sources, &blocks, 20);
+    first.tick().await;
+    let check = |node: &Node, count| {
+        node.with_chain(|c| {
+            assert_eq!(c.walked_len(), count);
+            for (height, block) in blocks.iter().enumerate() {
+                let expected = c
+                    .base_height()
+                    .checked_sub(height as u32 + 1)
+                    .and_then(|i| c.walked_headers().get(i as usize))
+                    .map(|header| (height as u32, *header));
+                assert_eq!(c.walked_header(&block.block_hash()), expected);
+            }
+        })
+    };
+    check(&first, 10);
+    let (second, _) = node_over(&sources, &blocks, 20);
+    second.load_state(&first.save_state().unwrap()).unwrap();
+    second.start().await.unwrap();
+    check(&second, 10);
+    second.start().await.unwrap();
+    check(&second, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresh_checkpoint_reuses_only_linked_saved_ancestors() {
+    let old = build_chain(150, 1);
+    for (fork_at, corrupt) in [(150, false), (100, false), (0, false), (150, true)] {
+        let a = source("a", &old);
+        let b = source("b", &old);
+        let clock = Arc::new(ManualClock::new(old[150].header.time.into()));
+        let make_node = || {
+            let mut cfg = settings(None);
+            cfg.electrum_headers_from = Some(1);
+            Node::new(cfg, vec![a.clone(), b.clone()], clock.clone())
+        };
+        let first = make_node();
+        first.tick().await;
+        first.tick().await;
+        let mut saved = state::decode(&first.save_state().unwrap()).unwrap();
+        let bottom = saved.base_height as usize - saved.walked.len();
+        assert_eq!((bottom, saved.base_height, saved.best.len()), (16, 144, 6));
+        if corrupt {
+            saved.walked[0].nonce ^= 1;
+        }
+        let fresh = fork(&old, fork_at, 450 - fork_at, 2);
+        clock.set(fresh[450].header.time.into());
+        for s in [&a, &b] {
+            s.set_chain(&fresh);
+            s.with(|st| st.header_hashes = Some(Vec::new()));
+        }
+        let restarted = make_node();
+        restarted.load_state(&state::encode(&saved)).unwrap();
+        restarted.start().await.unwrap();
+        assert_eq!(restarted.with_chain(|c| c.base_height()), 444);
+        for _ in 0..8 {
+            restarted.tick().await;
+        }
+        restarted.with_chain(|c| {
+            assert_eq!(c.walked_len(), 443);
+            for (height, block) in fresh.iter().enumerate().take(444).skip(1) {
+                assert_eq!(c.header_at(height as u32), Some(block.header));
+            }
+        });
+        let requested: Vec<_> = [&a, &b]
+            .into_iter()
+            .flat_map(|s| s.with(|st| st.header_hashes.take().unwrap()))
+            .collect();
+        for (h, block) in fresh.iter().enumerate().take(151).skip(1) {
+            let should_fetch = corrupt || h < bottom || h > fork_at as usize;
+            assert_eq!(
+                requested.contains(&block.block_hash()),
+                should_fetch,
+                "height {h}, fork at {fork_at}, corrupt {corrupt}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresh_checkpoints_retarget_waits_for_the_saved_walk_to_link() {
+    let blocks = slow_chain(149);
+    let old = &blocks[..=140];
+    let a = source("a", old);
+    let b = source("b", old);
+    let clock = Arc::new(ManualClock::new(old[140].header.time.into()));
+    let make_node = || {
+        let mut cfg = settings(None);
+        cfg.electrum_headers_from = Some(1);
+        Node::new(cfg, vec![a.clone(), b.clone()], clock.clone())
+            .with_chain_params(retargeting_regtest())
+    };
+    let first = make_node();
+    first.tick().await;
+    let saved = first.save_state().unwrap();
+    assert_eq!(first.with_chain(|c| c.tip_height()), 140);
+    clock.advance(trust_issues::node::SAVED_STALE_SECS + 1);
+    for s in [&a, &b] {
+        s.set_chain(&blocks);
+        s.with(|st| st.header_hashes = Some(Vec::new()));
+    }
+    let fresh = make_node();
+    fresh.load_state(&saved).unwrap();
+    fresh.start().await.unwrap();
+    fresh.with_chain(|c| {
+        assert_eq!(c.tip_height(), 143);
+        assert!(!c.walk_back_done());
+        assert!(c.header_at(140).is_none());
+    });
+    fresh.tick().await;
+    assert!(fresh.alarms().contains_key("retarget-held"));
+    fresh.with_chain(|c| {
+        assert_eq!(c.tip_height(), 143);
+        assert!(c.walk_back_done());
+        assert_eq!(
+            c.headers_proven_from(),
+            first.with_chain(|old| old.headers_proven_from())
+        );
+    });
+    fresh.tick().await;
+    assert_eq!(fresh.with_chain(|c| c.tip_hash()), blocks[149].block_hash());
+    for s in [&a, &b] {
+        assert!(!s.with(|st| {
+            st.header_hashes
+                .as_ref()
+                .unwrap()
+                .contains(&blocks[140].block_hash())
+        }));
+    }
 }

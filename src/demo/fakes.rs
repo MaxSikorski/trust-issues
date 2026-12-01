@@ -169,6 +169,10 @@ pub struct FakeState {
     pub forget_broadcasts: bool,
     pub received: Vec<String>,
     pub mempool: HashMap<Txid, Transaction>,
+    /// Serve these transaction bytes independently of the block and its proof.
+    pub raw_tx_override: Option<Transaction>,
+    /// Only the Merkle endpoint fails.
+    pub merkle_error: Option<SourceError>,
     pub calls: usize,
     pub request_delay: Option<Duration>,
     pub status_calls: usize,
@@ -396,6 +400,9 @@ impl Source for FakeSource {
 
     async fn raw_tx(&self, txid: Txid) -> Result<Vec<u8>, SourceError> {
         let s = self.guard().await?;
+        if let Some(tx) = &s.raw_tx_override {
+            return Ok(serialize(tx));
+        }
         Self::find_tx(&s, txid)
             .map(|(t, _)| serialize(&t))
             .ok_or(SourceError::NotFound)
@@ -421,6 +428,9 @@ impl Source for FakeSource {
 
     async fn merkle_proof(&self, txid: Txid) -> Result<MerkleProof, SourceError> {
         let s = self.guard().await?;
+        if let Some(e) = &s.merkle_error {
+            return Err(e.clone());
+        }
         match Self::find_tx(&s, txid) {
             Some((_, Some((h, pos)))) => Ok(MerkleProof {
                 block_height: h,

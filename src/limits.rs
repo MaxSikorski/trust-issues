@@ -11,6 +11,8 @@ pub const HARD_MAX_REQUESTS_PER_SEC: f64 = 2.0;
 pub const MIN_REQUESTS_PER_SEC: f64 = 0.01;
 pub const DEFAULT_REQUESTS_PER_SEC: f64 = 1.0;
 pub const DEFAULT_BURST: f64 = 5.0;
+/// Below this per-source rate, Electrum lookups never use the source.
+pub const ELECTRUM_MIN_REQUESTS_PER_SEC: f64 = 0.25;
 
 /// A classic token bucket: `burst` requests at once, then `rate` per second.
 #[derive(Debug, Clone)]
@@ -43,15 +45,34 @@ impl TokenBucket {
     /// (zero if a token was available).
     pub fn take(&mut self, now: Instant) -> Duration {
         self.last_ticket += 1;
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        self.last = now;
-        self.tokens = (self.tokens + elapsed * self.rate).min(self.capacity);
+        self.refill(now);
         self.tokens -= 1.0;
         if self.tokens >= 0.0 {
             Duration::ZERO
         } else {
             Duration::from_secs_f64(-self.tokens / self.rate)
         }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.rate).min(self.capacity);
+    }
+
+    /// Spend one Electrum token only at capacity and at rates of at least
+    /// [`ELECTRUM_MIN_REQUESTS_PER_SEC`] (a wallet lookup needs about three
+    /// requests within its 10 s wait).
+    /// The caller checks for outstanding ordinary reservations under the same lock.
+    /// An ordinary burst of exactly `capacity` simultaneous calls arriving just
+    /// after an Electrum dispatch waits at most `1 / rate` seconds for its last call.
+    pub fn try_take_spare(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        if self.rate < ELECTRUM_MIN_REQUESTS_PER_SEC || self.tokens < self.capacity {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
     }
 
     /// Identifies the slot just taken, while the caller still holds the lock.

@@ -79,17 +79,11 @@ fn merkle_branch_checks_every_position_and_rejects_tampering() {
             verify_merkle_branch(txid, &branch, pos as u32, &b.header).is_ok(),
             "pos {pos}"
         );
-        // The last transaction of an odd level is paired with a copy of
-        // itself, so its left/right bit can't be told apart (Bitcoin's own
-        // merkle quirk; harmless here, it's the same txid). Every other
-        // position must fail when flipped.
-        if pos != b.txdata.len() - 1 {
-            let wrong_pos = (pos as u32) ^ 1;
-            assert!(
-                verify_merkle_branch(txid, &branch, wrong_pos, &b.header).is_err(),
-                "pos {pos}"
-            );
-        }
+        let wrong_pos = (pos as u32) ^ 1;
+        assert!(
+            verify_merkle_branch(txid, &branch, wrong_pos, &b.header).is_err(),
+            "pos {pos}"
+        );
         let mut bad = branch.clone();
         bad[0] = TxMerkleNode::all_zeros();
         assert!(verify_merkle_branch(txid, &bad, pos as u32, &b.header).is_err());
@@ -289,4 +283,45 @@ fn the_coinbase_height_matches_cores_bip34_encoding() {
             "height {height}, scriptSig {script:02x?}"
         );
     }
+}
+
+#[test]
+fn duplicated_merkle_nodes_only_prove_the_left_position() {
+    for (n, pos, false_pos) in [(2, 2, 3), (4, 4, 6)] {
+        let block = block_with_txs(n);
+        let txid = block.txdata[pos].compute_txid();
+        let branch = merkle_branch(&block, pos);
+        verify_merkle_branch(txid, &branch, pos as u32, &block.header).unwrap();
+        for wrong in [false_pos, 1 << branch.len()] {
+            assert_eq!(
+                verify_merkle_branch(txid, &branch, wrong, &block.header),
+                Err(ProofError::BadMerkleProof)
+            );
+        }
+    }
+}
+
+#[test]
+fn spare_tokens_preserve_the_reserve_and_never_book_future_slots() {
+    let now = tokio::time::Instant::now();
+    let mut one = TokenBucket::new(0.25, 1.0, now);
+    assert!(one.try_take_spare(now));
+    assert!(!one.try_take_spare(now + Duration::from_secs(3)));
+    assert!(one.try_take_spare(now + Duration::from_secs(4)));
+    let mut slow = TokenBucket::new(0.249, 5.0, now);
+    assert!(!slow.try_take_spare(now));
+    let mut b = TokenBucket::new(0.5, 2.0, now);
+    assert!(b.try_take_spare(now));
+    for _ in 0..100 {
+        assert!(!b.try_take_spare(now));
+    }
+    assert_eq!(b.take(now), Duration::ZERO);
+    assert_eq!(b.take(now), Duration::from_secs(2));
+    let ticket = b.last_ticket();
+    assert!(!b.try_take_spare(now + Duration::from_secs(1)));
+    assert_eq!(b.last_ticket(), ticket);
+    b.refund(ticket);
+    assert!(!b.try_take_spare(now + Duration::from_secs(3)));
+    assert!(b.try_take_spare(now + Duration::from_secs(4)));
+    assert_eq!(b.take(now + Duration::from_secs(4)), Duration::ZERO);
 }

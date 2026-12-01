@@ -163,7 +163,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | two_stalled_downloads_dont_hold_up_a_third_ready_source | Paused time, three explorers, two stalled on the download: the ready one has the block followed within the 10 s wait plus a second, at most 3 downloads (c8b7481 waited behind both) |
 | many_callers_across_many_explorers_make_at_most_three_downloads_of_a_block | Paused time: 20 `getblock` calls for one block across 5 slow explorers (whose own limits would allow 10) make at most 3 downloads |
 
-## proofs_fees_limits.rs: proofs, fees, politeness (12)
+## proofs_fees_limits.rs: proofs, fees, politeness (14)
 | Test | Checks |
 |---|---|
 | verified_block_must_match_hash_and_merkle_root | Wrong hash, edited transaction, garbage: all refused |
@@ -178,6 +178,8 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | cancelling_all_queued_slots_restores_the_budget_in_any_order | Three slots are returned in different orders. At two requests per second, the next two callers still get the half-second and one-second slots. |
 | backoff_doubles_from_five_seconds_to_a_ten_minute_cap | 5, 10, 20 … 600 s, plus jitter |
 | the_coinbase_height_matches_cores_bip34_encoding | BIP34 as Core writes `CScript() << height`: 0 as OP_0, 1 to 16 as OP_1..OP_16 (a one-byte push of them refused), 128 and 255 with a 0x00 sign byte, 32768 and 8388608, the real 331314; trailing bytes allowed, non-minimal or wrong pushes refused |
+| duplicated_merkle_nodes_only_prove_the_left_position | The last leaf in a three-transaction block proves position 2. Fabricated right children at leaf and interior levels and positions outside the tree fail |
+| spare_tokens_preserve_the_reserve_and_never_book_future_slots | An idle one-token bucket at 0.25 req/s serves Electrum again after four seconds, and a bucket below 0.25 req/s never serves Electrum. In a two-token bucket, spare admissions preserve one ordinary token and leave tickets and refunds intact |
 
 ## config_rules.rs: safety rails (15)
 | Test | Checks |
@@ -198,11 +200,12 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | config_debug_omits_credentials | Both Debug formats omit the configured username and password. |
 | rpc_user_cannot_contain_a_colon | Loading a username with a colon reports the field and delimiter without echoing the login. A colon in the password is accepted. |
 
-## config_env.rs: settings from flags and environment variables (20)
+## config_env.rs: settings from flags and environment variables (21)
 | Test | Checks |
 |---|---|
 | environment_variables_alone_are_enough | No file needed: network, Tor, bind and data dir from the environment, default onion sources |
 | flags_beat_environment_variables_which_beat_the_file | Precedence: flag, then environment variable, then file |
+| electrum_is_opt_in_and_uses_flag_env_file_precedence | The real binary shows Electrum off by default, accepts file, environment and flag overrides in order, and rejects an invalid address |
 | neither_a_flag_nor_an_environment_variable_can_pick_mainnet | Mainnet and testnets are refused from both routes |
 | sources_from_the_environment_follow_the_same_rules | Clearnet, a single source and malformed entries (each next to two good ones) are refused; onion plus a home machine is routed correctly |
 | the_network_must_be_set_somewhere | No network anywhere is an error ("network must be set") |
@@ -402,4 +405,65 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-**Total: 333 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+## electrum.rs: the Electrum TCP protocol (51)
+| Test | Checks |
+|---|---|
+| wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
+| batches_preserve_request_styles_ids_and_notifications | Mixed 1.0 and 2.0 responses retain their IDs, a notification gets no reply, 100 requests succeed and 101 get an error |
+| line_limit_accepts_512_kib_and_closes_on_the_next_byte | A full 512 KiB frame succeeds, and an overlong frame closes the stream before a newline arrives |
+| features_banner_and_static_methods_describe_this_node | Regtest genesis, protocol and server versions, source count, sync status, relay fee, fee histogram and peers |
+| header_subscriber_receives_the_new_proven_tip_on_an_idle_socket | The initial tip and the notification both match generated headers, and a partially received ping survives the tip change |
+| single_headers_cross_check_old_heights_and_refuse_checkpoint_proofs | Local and cross-checked old headers, a missing vote, an old range, and both checkpoint proof refusals |
+| header_ranges_stop_at_the_tip_and_at_2016 | Compares all returned bytes in a 2016-header range, the last two headers, and an empty range above the tip |
+| fees_use_btc_per_kb_and_signal_missing_estimates | No quotes give -1, and 10 sat/vB gives 0.0001 BTC/kB |
+| raw_transactions_and_bluewallet_verbose_fallback | Verified bytes, BlueWallet's exact verbose refusal and an unknown transaction |
+| merkle_branches_verify_in_display_order_and_bad_sources_are_excluded | Verifies the returned sibling and position against the header, refuses a wrong height, and quarantines the source of a bad branch |
+| a_merkle_proof_requires_a_verified_transaction_leaf | The same 64-byte leaf excluded by the transaction verifier also fails an Electrum proof request |
+| broadcast_reaches_both_explorers_and_cleans_refusals | Both explorers receive the transaction, the wallet receives its txid, and a rejection returns the local reason |
+| address_methods_report_a2_and_unknown_methods_have_a_fixed_error | All six address methods return the next-version message, and an unknown method gets -32601 |
+| only_loopback_and_private_network_peers_are_allowed | IPv4 and IPv6 loopback, private, link-local and IPv4-mapped addresses, including the edges of the allowed ranges |
+| abbreviated_versions_default_to_protocol_1_4 | Empty parameters and a client name alone negotiate 1.4 |
+| a_malformed_version_leaves_the_handshake_available | Invalid name and version parameters leave a later valid handshake available |
+| legacy_header_subscribers_receive_a_null_id | A 1.0 subscription receives the next tip with a null id |
+| oversized_batch_is_rejected_before_decoding_nested_values | A 101-element batch gets the size error even when a nested element exceeds the Value recursion limit |
+| batches_allow_at_most_4032_requested_headers | Two 2016-header requests exhaust the batch budget. The next frame gets a fresh budget |
+| broadcast_notifications_never_reach_explorers | Both a missing id and a legacy null id suppress a broadcast in a batch |
+| peer_and_global_connection_limits_release_on_disconnect | Four connections per canonical IP and sixteen in total. Disconnecting releases a slot |
+| refused_peers_and_full_connections_log_once_per_minute | Repeated public peers and capacity refusals each log once per minute without addresses |
+| partial_frames_expire_30_seconds_after_the_first_byte | Extra bytes at 29 seconds leave the original frame deadline intact |
+| idle_timeout_resets_only_on_a_complete_request | A ping extends the 15-minute idle deadline. A partial frame does not |
+| a_blocked_writer_releases_its_connection_after_30_seconds | A duplex client that stops reading cannot keep its connection slot past the write deadline |
+| confirmed_witness_bytes_come_from_the_verified_block | Raw transaction bytes with the correct txid and a different witness lose to the mined serialization |
+| electrum_relays_preserve_lnd_pending_witness_and_saved_state | Relaying another witness for an LND-pending txid leaves the saved state byte-for-byte intact. Junk fails decoding |
+| concurrent_and_recent_relays_post_once_per_source | Simultaneous and recent identical requests share one POST per explorer. After expiry both receive a fresh POST and the pending list stays empty |
+| lookup_errors_never_record_echoed_txids_in_status | Raw-transaction and Merkle errors retain their HTTP status and redact the echoed txid |
+| an_electrum_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve wallet lookups compete for four-token buckets. An LND lookup for a transaction held only by explorers fetches raw bytes and status immediately. Excess wallet requests receive busy |
+| only_two_electrum_explorer_operations_run_at_once | Four duplex clients start lookups against delayed sources. Only two reach the explorers in the first interval |
+| spare_token_waits_end_at_ten_or_thirty_seconds | At 0.099 req/s even a full bucket returns busy at ten seconds for reads and thirty for relay. Explorer call counts stay fixed |
+| old_header_votes_use_only_spare_tokens | A below-checkpoint header lookup times out at ten seconds without dispatching a vote at a configured rate of 0.01 req/s |
+| cancelling_a_relay_waiter_keeps_the_same_posts_in_flight | After the fast explorer accepts, cancelling the caller and retrying leaves both explorers with one POST |
+| a_relay_reports_the_refusal_when_other_sources_are_unreachable | A cleaned rejection is returned when two other explorers have transport failures |
+| malformed_lines_do_not_extend_the_idle_deadline | An invalid request and a blank frame at 899 seconds leave the original idle timeout intact |
+| merkle_proofs_use_headers_already_walked_below_the_checkpoint | A proof checks against a locally walked header at height 3 below checkpoint 8 |
+| old_header_disagreement_checks_the_remaining_voters | A two-against-two vote below the checkpoint fails after all four answers |
+| stalled_electrum_old_headers_keep_the_wallet_deadline | A stalled old-header vote releases the request at the original 45-second wallet deadline |
+| an_invalid_reply_cannot_hold_a_writer_past_idle_expiry | A blocked error response at 899 seconds still closes at the existing idle deadline |
+| an_ordinary_burst_after_electrum_waits_at_most_one_refill | After an Electrum relay, five simultaneous fee queries reach both five-token sources within one ten-second refill interval while a second relay competes |
+| electrum_never_dispatches_while_an_ordinary_caller_is_waiting | An overdue reservation blocks Electrum in a full bucket even after a later ordinary ticket dispatches. Releasing the waiter permits the relay |
+| a_stale_status_cannot_hide_a_proven_witness | In both explorer orders, a stale mempool answer and altered witness yield to the transaction in the proven block |
+| the_remaining_status_search_uses_the_original_spare_deadline | An unconfirmed transaction returns its verified raw bytes within the original ten seconds when the remaining status request is slow |
+| electrum_and_lnd_share_one_block_download | A concurrent LND block request and Electrum transaction lookup return the expected bytes from a single body download |
+| electrum_waits_for_a_per_source_block_download_turn | Four ordinary downloads fill both turns at each explorer. A wallet lookup receives busy and the block download counters stay fixed |
+| electrum_block_downloads_leave_every_source_a_free_turn_for_lnd | Two wallet lookups needing two slow blocks never hold more than one of a source's two download turns, and only on an idle source, so a following LND getblock waits for one download, not behind Electrum's |
+| a_batch_stops_explorer_work_at_120_seconds | Two old-header requests finish, the third is cut short at 120 seconds, and the remaining requests receive busy with their own IDs. Exactly three explorer calls start |
+| a_batch_relay_cannot_start_another_post_after_its_deadline | One source receives the relay before the batch ends. A second source exits cooldown after the deadline and receives no POST |
+| idle_time_starts_when_the_last_lookup_finishes | Slow single and batched requests start just before idle expiry and get a full 900 seconds of idle time after completion |
+| a_header_change_during_a_batch_precedes_the_next_queued_reply | A subscribed client receives the finished batch, the new proven tip, then its already queued ping reply |
+
+## src/electrum.rs: unit tests (1)
+
+| Test | Checks |
+|---|---|
+| large_frame_storage_is_released_before_the_next_read | Recycling a maximum-size frame leaves at most 64 KiB of buffer capacity |
+
+**Total: 387 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

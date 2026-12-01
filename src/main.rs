@@ -51,6 +51,14 @@ struct Cli {
         hide_env_values = true
     )]
     rpc_bind: Option<String>,
+    /// Enable the Electrum TCP listener at this address, e.g. 127.0.0.1:50001
+    #[arg(
+        long,
+        global = true,
+        env = "TRUST_ISSUES_ELECTRUM_BIND",
+        hide_env_values = true
+    )]
+    electrum_bind: Option<String>,
     /// Where the cookie file goes
     #[arg(
         long,
@@ -169,6 +177,7 @@ fn load(cli: &Cli, matches: &ArgMatches) -> Result<Config> {
         network: cli.network.clone(),
         tor_socks: cli.tor_socks.clone(),
         rpc_bind: cli.rpc_bind.clone(),
+        electrum_bind: cli.electrum_bind.clone(),
         data_dir: cli.data_dir.clone(),
         poll_interval_secs: cli.poll_interval_secs.clone(),
         checkpoint: cli.checkpoint.clone(),
@@ -183,6 +192,10 @@ fn load(cli: &Cli, matches: &ArgMatches) -> Result<Config> {
 fn print_config(cfg: &Config) {
     println!("network: {}", cfg.network);
     println!("rpc_bind: {}", cfg.rpc_bind);
+    match cfg.electrum_bind {
+        Some(addr) => println!("electrum_bind: {addr}"),
+        None => println!("electrum_bind: off"),
+    }
     println!("data_dir: {}", cfg.data_dir.display());
     println!("poll_interval_secs: {}", cfg.poll_interval_secs);
     match &cfg.checkpoint {
@@ -734,13 +747,36 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {}", cfg.rpc_bind))?;
     info!(bind = %cfg.rpc_bind, network = %cfg.network, "bitcoind-compatible RPC listening");
+    let electrum = if let Some(addr) = cfg.electrum_bind {
+        let socket = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding Electrum to {addr}"))?;
+        if !addr.ip().to_canonical().is_loopback() {
+            warn!(
+                "Electrum is listening beyond this machine. Electrum has no password: anyone on your private network can read chain data through it and ask it about addresses. Only use this on your home network."
+            );
+        }
+        info!(bind = %socket.local_addr()?, "Electrum server listening");
+        Some(tokio::spawn(trust_issues::electrum::run(
+            socket,
+            node.clone(),
+        )))
+    } else {
+        None
+    };
     systemd::ready(&format!(
         "listening on {}, {}",
         cfg.rpc_bind,
         status_line(&node)
     ));
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            if let Some(task) = electrum {
+                task.abort();
+                let _ = task.await;
+            }
+        })
         .await?;
     drain_and_save(&node, &cfg.data_dir, &on_disk).await
 }

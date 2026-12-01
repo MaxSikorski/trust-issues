@@ -26,7 +26,12 @@ use crate::chain::{ChainError, HeaderChain, derive_target};
 use crate::fees;
 use crate::limits::{BACKOFF_CAP, TokenBucket, backoff};
 use crate::proof::{coinbase_height_is, verify_block_for, verify_merkle_branch, verify_tx};
-use crate::source::{FeeMap, Source, SourceError, TxStatus};
+use crate::source::{FeeMap, MerkleProof, Source, SourceError, TxStatus};
+
+#[cfg(feature = "server")]
+mod electrum;
+#[cfg(feature = "server")]
+pub(crate) use electrum::busy as explorers_busy;
 
 /// How deep below the agreed tip a bootstrap checkpoint is taken.
 pub const BOOTSTRAP_DEPTH: u32 = 6;
@@ -243,6 +248,8 @@ pub struct Settings {
 
 struct SourceState {
     bucket: TokenBucket,
+    /// Ordinary reservations still waiting to dispatch, including overdue tickets.
+    booked: usize,
     cooling_until: Option<Instant>,
     failures: u32,
     /// Consecutive old-block requests cut off after at least 20 s in flight.
@@ -637,6 +644,12 @@ enum SpendCheck {
 }
 
 pub struct Node {
+    #[cfg(feature = "server")]
+    pub(crate) electrum_connections: Mutex<crate::electrum::Connections>,
+    #[cfg(feature = "server")]
+    electrum_slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "server")]
+    electrum_relays: Mutex<HashMap<Txid, electrum::Relay>>,
     settings: Settings,
     clock: Arc<dyn Clock>,
     sources: Vec<Handle>,
@@ -777,6 +790,13 @@ enum Restore {
 enum Reprove {
     TooFew(String),
     Refused(String),
+}
+
+enum BlockDispatch<'a> {
+    Ordinary,
+    Old(&'a OldBlockDeadline),
+    #[cfg(feature = "server")]
+    Electrum,
 }
 
 enum Fetched {
@@ -934,6 +954,7 @@ impl ReservedToken<'_> {
             return Err(SourceError::Cooling);
         }
         st.bucket.dispatch(self.ticket);
+        st.booked -= 1;
         self.sent = true;
         Ok(true)
     }
@@ -942,7 +963,9 @@ impl ReservedToken<'_> {
 impl Drop for ReservedToken<'_> {
     fn drop(&mut self) {
         if !self.sent {
-            lock(self.state).bucket.refund(self.ticket);
+            let mut st = lock(self.state);
+            st.bucket.refund(self.ticket);
+            st.booked -= 1;
         }
     }
 }
@@ -965,6 +988,7 @@ impl Node {
                 downloads: Default::default(),
                 state: Mutex::new(SourceState {
                     bucket: TokenBucket::new(settings.requests_per_sec, settings.burst, now_i),
+                    booked: 0,
                     cooling_until: None,
                     failures: 0,
                     old_block_misses: 0,
@@ -992,6 +1016,12 @@ impl Node {
             .collect();
         let started_at = clock.now();
         Self {
+            #[cfg(feature = "server")]
+            electrum_connections: Default::default(),
+            #[cfg(feature = "server")]
+            electrum_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(feature = "server")]
+            electrum_relays: Default::default(),
             chain: RwLock::new(HeaderChain::new(settings.network, 0, genesis)),
             settings,
             clock,
@@ -1600,6 +1630,7 @@ impl Node {
                 st.bucket.refund(ticket);
                 None
             } else {
+                st.booked += 1;
                 Some((
                     wait,
                     ReservedToken {
@@ -1619,6 +1650,16 @@ impl Node {
         if !token.dispatch(deadline)? {
             return futures::future::pending().await;
         }
+        self.dispatched(i, f).await
+    }
+
+    // Both admission paths record the same health, cooldown and backoff outcomes.
+    async fn dispatched<T, Fut: Future<Output = Result<T, SourceError>>>(
+        &self,
+        i: usize,
+        f: impl FnOnce(Arc<dyn Source>) -> Fut,
+    ) -> Result<T, SourceError> {
+        let h = &self.sources[i];
         let res = f(h.source.clone()).await;
         self.mark_progress();
         let now = self.clock.now();
@@ -1707,6 +1748,10 @@ impl Node {
             && st
                 .last_ok
                 .is_some_and(|t| now.saturating_sub(t) <= HEALTHY_WITHIN_SECS)
+    }
+
+    pub fn source_count(&self) -> usize {
+        self.sources.len()
     }
 
     pub fn healthy_count(&self) -> usize {
@@ -3034,12 +3079,32 @@ impl Node {
         self.fetch_block_once(i, hash, None, &attempt.started).await
     }
 
+    /// Electrum's download turn: only on a source with no download running,
+    /// and only the last of its turns, so an ordinary `getblock` always finds
+    /// the first turn free on that source.
+    #[cfg(feature = "server")]
+    pub(crate) fn try_idle_download_turn(
+        &self,
+        i: usize,
+    ) -> Option<futures::lock::MutexGuard<'_, ()>> {
+        let [first, last] = &self.sources[i].downloads;
+        let _idle = first.try_lock()?;
+        last.try_lock()
+    }
+
+    fn try_download_turn(&self, i: usize) -> Option<futures::lock::MutexGuard<'_, ()>> {
+        self.sources[i]
+            .downloads
+            .iter()
+            .find_map(|slot| slot.try_lock())
+    }
+
     /// One of source `i`'s [`DOWNLOADS_PER_SOURCE`] download turns, waiting
     /// for one to come free.
     async fn download_turn(&self, i: usize) -> futures::lock::MutexGuard<'_, ()> {
         use futures::future::{Either, select};
         let [a, b] = &self.sources[i].downloads;
-        if let Some(guard) = a.try_lock().or_else(|| b.try_lock()) {
+        if let Some(guard) = self.try_download_turn(i) {
             return guard;
         }
         match select(std::pin::pin!(a.lock()), std::pin::pin!(b.lock())).await {
@@ -3061,27 +3126,50 @@ impl Node {
         deadline: Option<&OldBlockDeadline>,
         started: &AtomicBool,
     ) -> Fetched {
-        // Whoever held the slot before us may have settled it.
-        if let Some(raw) = lock(&self.blocks).get(&hash) {
-            return Fetched::Verified(raw);
-        }
-        if let Some(why) = lock(&self.unjudged).get(&hash) {
-            return Fetched::Unjudged(why.clone());
+        if let Some(fetched) = self.cached_block(hash) {
+            return fetched;
         }
         let _download = self.download_turn(i).await;
-        // The other download of this block may have settled it meanwhile.
-        if let Some(raw) = lock(&self.blocks).get(&hash) {
-            return Fetched::Verified(raw);
+        if let Some(fetched) = self.cached_block(hash) {
+            return fetched;
         }
+        let dispatch = deadline.map_or(BlockDispatch::Ordinary, BlockDispatch::Old);
+        self.download_block(i, hash, dispatch, started).await
+    }
+
+    fn cached_block(&self, hash: BlockHash) -> Option<Fetched> {
+        if let Some(raw) = lock(&self.blocks).get(&hash) {
+            return Some(Fetched::Verified(raw));
+        }
+        lock(&self.unjudged)
+            .get(&hash)
+            .cloned()
+            .map(Fetched::Unjudged)
+    }
+
+    /// Download while holding both the hash turn and a per-source download turn.
+    async fn download_block(
+        &self,
+        i: usize,
+        hash: BlockHash,
+        dispatch: BlockDispatch<'_>,
+        started: &AtomicBool,
+    ) -> Fetched {
         let download =
             |s: Arc<dyn Source>| async move { s.raw_block_with_progress(hash, started).await };
-        let reply = match deadline {
-            Some(deadline) => deadline.call(self, i, download).await,
-            None => self.call(i, download).await,
+        let reply = match dispatch {
+            BlockDispatch::Old(deadline) => deadline.call(self, i, download).await,
+            BlockDispatch::Ordinary => self.call(i, download).await,
+            #[cfg(feature = "server")]
+            BlockDispatch::Electrum => self.dispatched(i, download).await,
         };
         let Ok(raw) = reply else {
             return Fetched::Missing;
         };
+        self.check_downloaded_block(i, hash, raw)
+    }
+
+    fn check_downloaded_block(&self, i: usize, hash: BlockHash, raw: Vec<u8>) -> Fetched {
         match verify_block_for(self.settings.network, &raw, hash) {
             Ok(_) => {
                 let raw = Arc::new(raw);
@@ -3473,22 +3561,7 @@ impl Node {
     }
 
     async fn tx_status(&self, i: usize, txid: Txid) -> Result<TxStatus, SourceError> {
-        self.call(i, move |s| async move {
-            s.tx_status(txid).await.map_err(|e| match e {
-                SourceError::Http { status, .. } => SourceError::Http {
-                    status,
-                    body: "transaction status request failed".into(),
-                },
-                SourceError::Invalid(_) => {
-                    SourceError::Invalid("invalid transaction status".into())
-                }
-                SourceError::Transport(_) => {
-                    SourceError::Transport("transaction status request failed".into())
-                }
-                other => other,
-            })
-        })
-        .await
+        self.call(i, |s| source_tx_status(s, txid)).await
     }
 
     /// Ask source `i` where `txid` confirmed, and check its merkle proof against our headers.
@@ -3502,7 +3575,7 @@ impl Node {
             return Ok(None);
         }
         let proof = self
-            .call(i, move |s| async move { s.merkle_proof(txid).await })
+            .call(i, |s| source_merkle(s, txid))
             .await
             .map_err(|_| ())?;
         let (hash, header) = {
@@ -3518,11 +3591,30 @@ impl Node {
             // The source is on another branch than our best chain (or a reorg is under way).
             return Err(());
         }
-        match verify_merkle_branch(txid, &proof.merkle, proof.pos, &header) {
-            Ok(()) => Ok(Some((hash, proof.block_height))),
+        self.check_branch(i, txid, &proof, &header)
+            .then_some(Some((hash, proof.block_height)))
+            .ok_or(())
+    }
+
+    fn check_branch(&self, i: usize, txid: Txid, proof: &MerkleProof, header: &Header) -> bool {
+        if let Err(e) = verify_merkle_branch(txid, &proof.merkle, proof.pos, header) {
+            self.mark_bad(i, format!("merkle proof doesn't check out: {e}"));
+            return false;
+        }
+        true
+    }
+
+    async fn verified_source_tx(&self, i: usize, txid: Txid) -> Option<Transaction> {
+        let raw = self.call(i, |s| source_raw_tx(s, txid)).await.ok()?;
+        self.check_source_tx(i, txid, &raw)
+    }
+
+    fn check_source_tx(&self, i: usize, txid: Txid, raw: &[u8]) -> Option<Transaction> {
+        match verify_tx(raw, txid) {
+            Ok(tx) => Some(tx),
             Err(e) => {
-                self.mark_bad(i, format!("merkle proof for {txid} doesn't check out: {e}"));
-                Err(())
+                self.mark_bad(i, format!("served transaction that fails checks: {e}"));
+                None
             }
         }
     }
@@ -3558,21 +3650,9 @@ impl Node {
         for i in self.rotated() {
             let tx = match &tx_found {
                 Some(tx) => tx.clone(),
-                None => match self
-                    .call(i, move |s| async move { s.raw_tx(txid).await })
-                    .await
-                {
-                    Ok(raw) => match verify_tx(&raw, txid) {
-                        Ok(tx) => tx,
-                        Err(e) => {
-                            self.mark_bad(
-                                i,
-                                format!("served transaction {txid} that fails checks: {e}"),
-                            );
-                            continue;
-                        }
-                    },
-                    Err(_) => continue,
+                None => match self.verified_source_tx(i, txid).await {
+                    Some(tx) => tx,
+                    None => continue,
                 },
             };
             tx_found = Some(tx.clone());
@@ -3596,10 +3676,7 @@ impl Node {
     }
 
     async fn check_spend(&self, i: usize, spender: Txid, outpoint: OutPoint) -> SpendCheck {
-        match self
-            .call(i, move |s| async move { s.raw_tx(spender).await })
-            .await
-        {
+        match self.call(i, |s| source_raw_tx(s, spender)).await {
             Ok(raw) => match verify_tx(&raw, spender) {
                 Ok(tx) if tx.input.iter().any(|inp| inp.previous_output == outpoint) => {
                     SpendCheck::Proven
@@ -3761,13 +3838,8 @@ impl Node {
         #[cfg(feature = "server")]
         let cutoff = Instant::now() + Duration::from_secs(BROADCAST_EARLY_ANSWER_SECS);
         let submission = self.next_submission.fetch_add(1, Ordering::Relaxed);
-        let hex = hex.trim().to_ascii_lowercase();
-        let bytes = Vec::<u8>::from_hex(&hex)
-            .map_err(|_| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
-        let tx: Transaction = deserialize(&bytes)
-            .map_err(|_| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
+        let (tx, hex) = decode_broadcast(hex)?;
         let txid = tx.compute_txid();
-        let hex: Arc<str> = hex.into();
         let (posts, watched) = {
             let chain = self.read_chain();
             let pending = lock(&self.pending);
@@ -3991,25 +4063,8 @@ impl Node {
     async fn post_once(&self, i: usize, txid: Txid, hex: &str) -> PostAnswer {
         let result = self
             .call(i, |s| async move {
-                // Source implementations may return a raw HTTP rejection. Reduce
-                // it to local text before call() records the source's last_error.
-                let answer = s.broadcast(hex).await.map_err(|e| match e {
-                    SourceError::Http { status, body } => broadcast_rejection(status, &body),
-                    SourceError::NotFound => broadcast_rejection(404, ""),
-                    SourceError::Invalid(_) => SourceError::Invalid("bad broadcast answer".into()),
-                    SourceError::Transport(_) => {
-                        SourceError::Transport("broadcast request failed".into())
-                    }
-                    other => other,
-                });
-                if matches!(
-                    answer,
-                    Err(SourceError::BroadcastRejected {
-                        status: 400,
-                        reason: "already in mempool" | "already known",
-                        ..
-                    })
-                ) {
+                let answer = post_raw(s, hex).await;
+                if already_known(&answer) {
                     info!(%txid, source = %self.name(i), "explorer already had it");
                     Ok(txid)
                 } else {
@@ -4428,6 +4483,72 @@ impl Node {
                 "144": self.estimate_fee(144),
             },
         })
+    }
+}
+
+fn decode_broadcast(hex: &str) -> Result<(Transaction, Arc<str>), RpcError> {
+    let hex = hex.trim().to_ascii_lowercase();
+    let bytes = Vec::<u8>::from_hex(&hex)
+        .map_err(|_| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
+    let tx: Transaction = deserialize(&bytes)
+        .map_err(|_| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
+    Ok((tx, hex.into()))
+}
+
+async fn post_raw(source: Arc<dyn Source>, hex: &str) -> Result<Txid, SourceError> {
+    source.broadcast(hex).await.map_err(|e| match e {
+        SourceError::Http { status, body } => broadcast_rejection(status, &body),
+        SourceError::NotFound => broadcast_rejection(404, ""),
+        SourceError::Invalid(_) => SourceError::Invalid("bad broadcast answer".into()),
+        SourceError::Transport(_) => SourceError::Transport("broadcast request failed".into()),
+        other => other,
+    })
+}
+
+fn already_known(answer: &Result<Txid, SourceError>) -> bool {
+    matches!(
+        answer,
+        Err(SourceError::BroadcastRejected {
+            status: 400,
+            reason: "already in mempool" | "already known",
+            ..
+        })
+    )
+}
+
+async fn source_tx_status(s: Arc<dyn Source>, txid: Txid) -> Result<TxStatus, SourceError> {
+    s.tx_status(txid).await.map_err(|e| {
+        clean_lookup_error(
+            e,
+            "transaction status request failed",
+            "invalid transaction status",
+        )
+    })
+}
+
+async fn source_raw_tx(s: Arc<dyn Source>, txid: Txid) -> Result<Vec<u8>, SourceError> {
+    s.raw_tx(txid)
+        .await
+        .map_err(|e| clean_lookup_error(e, "transaction request failed", "invalid transaction"))
+}
+
+async fn source_merkle(s: Arc<dyn Source>, txid: Txid) -> Result<MerkleProof, SourceError> {
+    s.merkle_proof(txid)
+        .await
+        .map_err(|e| clean_lookup_error(e, "merkle proof request failed", "invalid merkle proof"))
+}
+
+fn clean_lookup_error(e: SourceError, message: &'static str, invalid: &'static str) -> SourceError {
+    match e {
+        SourceError::Http { status, .. } | SourceError::BroadcastRejected { status, .. } => {
+            SourceError::Http {
+                status,
+                body: message.into(),
+            }
+        }
+        SourceError::Transport(_) => SourceError::Transport(message.into()),
+        SourceError::Invalid(_) => SourceError::Invalid(invalid.into()),
+        other => other,
     }
 }
 

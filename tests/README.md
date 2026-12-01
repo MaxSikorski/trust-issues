@@ -186,16 +186,17 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | duplicated_merkle_nodes_only_prove_the_left_position | The last leaf in a three-transaction block proves position 2. Fabricated right children at leaf and interior levels and positions outside the tree fail |
 | spare_tokens_preserve_the_reserve_and_never_book_future_slots | An idle one-token bucket at 0.25 req/s serves Electrum again after four seconds, and a bucket below 0.25 req/s never serves Electrum. In a two-token bucket, spare admissions preserve one ordinary token and leave tickets and refunds intact |
 
-## fee_coverage.rs (6)
+## fee_coverage.rs (7)
 
 | Test | Checks |
 |---|---|
-| proposed_rule_handles_splits_and_preserves_other_source_counts | Two-source splits in either order, exactly 2× and just over, P75 raising the limit, and the ceiling across urgent and ordinary targets. Invalid, absent, single and larger sets retain the existing estimate. |
-| claimed_fee_observations_use_the_subsidy_and_full_weight | Both halving intervals, late shifts, multiple outputs including a witness commitment, money-range and overflow checks, fractional rates and an underclaim. |
+| proposed_rule_handles_splits_and_preserves_other_source_counts | Two-source splits in either order, exactly 2× and just over, P75 raising the limit, never below the lower quote (60 vs 121 proposes 60), and the ceiling across urgent and ordinary targets. Invalid, absent, single and larger sets retain the existing estimate. |
+| claimed_fee_observations_use_the_subsidy_and_full_weight | Both halving intervals (and mainnet/testnet without a panic), late shifts, multiple outputs including a witness commitment, money-range and overflow checks, fractional rates and an underclaim. |
 | fee_band_requires_recent_positive_observations | Empty, missing, zero and positive samples, nearest-rank quartiles with an outlier, six-observation minimum, future timestamps and both age boundaries. |
-| two_source_status_shows_the_proposal_while_rpc_serves_the_existing_fee | Authenticated status and fee RPC with a hand-set clock. At exactly 15 minutes the third quote counts. One second later two quotes serve 1,000 with a proposal of 50. Recovery clears the coverage warning. |
+| two_source_status_shows_the_proposal_while_rpc_serves_the_existing_fee | Authenticated status and fee RPC with a hand-set clock. At exactly 15 minutes the third quote counts. One second later two quotes serve 1,000 with a proposal of 50. Recovery clears the coverage warning. The two-source note stays out of getblockchaininfo `warnings`; the disagreement stays in. |
 | fee_sampling_has_the_same_request_budget_with_and_without_a_band | Positive and zero-claim chains match the original per-explorer call counts through poll, historical and repeated getblock, fee RPCs, status reads, a 429 and restore. Only twelve heights count. |
 | only_verified_bodies_on_the_current_best_branch_contribute | A verified losing branch leaves the band intact. Tip expiry or a winning fork drops the proposal from 80 to 50, and the new branch contributes its previously cached bodies. |
+| a_split_only_at_long_targets_raises_no_disagreement_alarm | Explorers agree for the next block and differ 9x at 144 blocks: no fee-disagreement alarm (urgent targets only, as before). |
 
 ## config_rules.rs: safety rails (15)
 | Test | Checks |
@@ -581,4 +582,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-**Total: 489 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 490 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

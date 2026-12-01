@@ -88,8 +88,11 @@ pub fn decision(values: &[f64], target: u16, ceiling: f64, p75: Option<f64>) -> 
     let proposed = match v.as_slice() {
         [low, high] if high / low > DISAGREEMENT_RATIO => {
             let limit = p75.map_or(50., |p| (2. * p).clamp(50., 100.));
+            // Never below the lower quote: a liar quoting high mustn't drag an
+            // honest quote down.
             Some(
                 high.min(limit)
+                    .max(*low)
                     .clamp(FLOOR_SAT_VB, ceiling.max(FLOOR_SAT_VB)),
             )
         }
@@ -154,8 +157,9 @@ impl BlockSummary {
 pub fn subsidy(network: bitcoin::Network, height: u32) -> u64 {
     let interval = match network {
         bitcoin::Network::Regtest => 150,
-        bitcoin::Network::Signet => 210_000,
-        _ => unreachable!("fee bands support signet and regtest"),
+        // Mainnet, testnets and signet all halve every 210,000 blocks (Core's
+        // chainparams). Never panic here: a status read must not crash.
+        _ => 210_000,
     };
     5_000_000_000u64.checked_shr(height / interval).unwrap_or(0)
 }

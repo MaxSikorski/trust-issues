@@ -24,6 +24,9 @@ fn proposed_rule_handles_splits_and_preserves_other_source_counts() {
             ([40., 80.], None, 80.),
             ([40., 80.0001], None, 50.),
             ([1., 3899.], Some(200.), 100.),
+            // Never below the lower quote: a high liar can't drag an honest 60 down.
+            ([60., 121.], None, 60.),
+            ([70., 3899.], Some(2.), 70.),
         ] {
             assert_eq!(
                 fees::decision(&quotes, target, 1000., p75).proposed,
@@ -51,10 +54,19 @@ fn proposed_rule_handles_splits_and_preserves_other_source_counts() {
 
 #[test]
 fn claimed_fee_observations_use_the_subsidy_and_full_weight() {
-    for (network, interval) in [(Network::Signet, 210000), (Network::Regtest, 150)] {
+    for (network, interval) in [
+        (Network::Signet, 210000),
+        (Network::Regtest, 150),
+        // Never reached through the config (it refuses these), but a status
+        // read must not panic if a library caller builds such a node.
+        (Network::Bitcoin, 210000),
+        (Network::Testnet, 210000),
+    ] {
         assert_eq!(fees::subsidy(network, interval - 1), 5_000_000_000);
         assert_eq!(fees::subsidy(network, interval), 2_500_000_000);
         assert_eq!(fees::subsidy(network, 64 * interval), 0);
+        assert_eq!(fees::subsidy(network, 63 * interval), 0);
+        assert_eq!(fees::subsidy(network, u32::MAX), 0);
     }
     let mut block = mine(
         &genesis().header,
@@ -182,7 +194,7 @@ async fn two_source_status_shows_the_proposal_while_rpc_serves_the_existing_fee(
     assert!(warning("fee-two-sources").contains("1, 2, 3, 4, 5, 6"));
     assert!(
         warning("fee-disagreement")
-            .contains("serving 1000 (two-source rule would serve 50, no fee band)")
+            .contains("serving 1000 (two-source rule would serve 50, no fee band yet, so the 50 sat/vB policy floor)")
     );
     assert_eq!(status["fee_targets"].as_object().unwrap().len(), 5);
     for t in ["1", "2", "3", "6", "12"] {
@@ -190,6 +202,14 @@ async fn two_source_status_shows_the_proposal_while_rpc_serves_the_existing_fee(
     }
     assert!(status["fee_band"].is_null());
     assert!(status["fee_band_reason"].is_string());
+    // The two-source note is for /status only: LND and CLN read RPC warnings,
+    // and a warning that is on most of the time teaches people to ignore them.
+    let info = dispatch(&node, "getblockchaininfo", &json!([]))
+        .await
+        .unwrap();
+    let rpc_warnings = info["warnings"].as_str().unwrap();
+    assert!(!rpc_warnings.contains("two fee quotes"), "{rpc_warnings}");
+    assert!(rpc_warnings.contains("differ by more than 2x"));
     sources[2].with(|s| s.fees.insert(1, 2.));
     node.refresh_fees().await;
     assert!(!node.alarms().contains_key("fee-two-sources"));
@@ -328,4 +348,19 @@ async fn only_verified_bodies_on_the_current_best_branch_contribute() {
     );
     assert!(s["fee_band"].is_null());
     assert_eq!(s["fee_targets"]["1"]["proposed"], 50.0);
+}
+
+#[tokio::test]
+async fn a_split_only_at_long_targets_raises_no_disagreement_alarm() {
+    let blocks = build_chain(2, 1);
+    let sources = ["a", "b", "c"].map(|s| FakeSource::honest(s, &blocks));
+    for (s, slow) in sources.iter().zip([1., 3., 9.]) {
+        s.with(|st| {
+            st.fees.insert(1, 10.);
+            st.fees.insert(144, slow);
+        });
+    }
+    let (node, _) = started_node(&sources, &blocks).await;
+    node.refresh_fees().await;
+    assert!(!node.alarms().contains_key("fee-disagreement"));
 }

@@ -197,6 +197,10 @@ pub const RPC_IN_WARMUP: i32 = -28;
 
 const ALREADY_CONFIRMED_MESSAGE: &str = "Transaction outputs already in utxo set";
 
+/// Alarms shown on /status but kept out of the RPC `warnings` field that LND and
+/// Core Lightning read: notes that are on much of the time on a healthy node.
+pub const STATUS_ONLY_ALARMS: &[&str] = &["fee-two-sources"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AlarmLevel {
     Warning,
@@ -626,9 +630,15 @@ impl FeeSummaries {
     fn insert(&mut self, hash: BlockHash, summary: Option<fees::BlockSummary>) {
         // Keep a catch-up batch and competing branches independently of raw-body eviction.
         const CAPACITY: usize = 4096;
-        if self.order.len() == CAPACITY {
-            self.map
-                .remove(&self.order.pop_front().expect("full cache"));
+        // Two downloads of the same block can both arrive: keep the first.
+        if self.map.contains_key(&hash) {
+            return;
+        }
+        while self.order.len() >= CAPACITY {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&old);
         }
         self.map.insert(hash, summary);
         self.order.push_back(hash);
@@ -3690,31 +3700,30 @@ impl Node {
         });
         let message = |t: u16, d: &fees::Decision| {
             let band_detail = band.p75.map_or_else(
-                || "no fee band".into(),
-                |p| format!("fee band P75 {p} sat/vB"),
+                || "no fee band yet, so the 50 sat/vB policy floor".into(),
+                |p| format!("fee band P75 {p:.1} sat/vB"),
             );
+            let rule = if d.quotes == 2 {
+                format!(
+                    " (two-source rule would serve {}, {band_detail})",
+                    d.proposed.unwrap()
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "sources' fee estimates differ by more than 2x for {t} blocks: [{:?}, {:?}] sat/vB; serving {} (two-source rule would serve {}, {band_detail})",
+                "sources' fee estimates differ by more than 2x for {t} blocks: lowest {:?}, highest {:?} sat/vB from {} sources; serving {}{rule}",
                 d.low.unwrap(),
                 d.high.unwrap(),
+                d.quotes,
                 d.served.unwrap(),
-                d.proposed.unwrap()
             )
         };
-        let mut split = urgent()
+        // Only the time-critical targets, as before: slow targets often differ
+        // by 2x between explorers and that isn't worth a warning.
+        let split = urgent()
             .find(|(_, d)| d.disagreement())
             .map(|(&t, d)| message(t, d));
-        // Beyond the urgent targets the quotes can change only at a map entry.
-        if split.is_none() && maps.len() >= 2 {
-            let changes: BTreeSet<_> = maps
-                .iter()
-                .flat_map(|m| m.range(fees::URGENT_TARGET + 1..).map(|(&t, _)| t))
-                .collect();
-            split = changes.into_iter().find_map(|t| {
-                let d = decision(t);
-                d.disagreement().then(|| message(t, &d))
-            });
-        }
         FeeDiagnostics {
             targets,
             warnings: [

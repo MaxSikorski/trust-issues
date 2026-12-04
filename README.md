@@ -1,6 +1,23 @@
-# Trust Issues
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/favicon-dark.svg">
+    <img src="docs/favicon-light.svg" alt="Trust Issues logo: three hexagons whose notches form a block in the middle" width="96" height="96">
+  </picture>
+</p>
 
-**Not a node. Just a chorus of block explorers it doesn't believe.**
+<h1 align="center">Trust Issues</h1>
+
+<p align="center"><strong>Not a node. Just a chorus of block explorers it doesn't believe.</strong></p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/status-signet%20only-orange?style=flat-square" alt="Status: signet only">
+  <a href="https://github.com/MaxSikorski/trust-issues/stargazers"><img src="https://img.shields.io/github/stars/MaxSikorski/trust-issues?style=flat-square&logo=github&label=stars" alt="GitHub stars"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/MaxSikorski/trust-issues?style=flat-square" alt="License: Apache-2.0"></a>
+  <a href="https://github.com/sponsors/MaxSikorski"><img src="https://img.shields.io/github/sponsors/MaxSikorski?style=flat-square&logo=githubsponsors&label=sponsors&color=EA4AAA" alt="GitHub Sponsors"></a>
+  <a href="https://njump.me/npub18rxdd7k5ayly50965a9rv8r7qrqmxn3tjsdp348xg205msrwyc9sacjx70"><img src="https://img.shields.io/badge/nostr-follow-8E44AD?style=flat-square&logo=nostr&logoColor=white" alt="Follow on Nostr"></a>
+  <a href="https://github.com/MaxSikorski"><img src="https://img.shields.io/github/followers/MaxSikorski?style=flat-square&logo=github&label=follow" alt="Follow on GitHub"></a>
+  <a href="https://maxsikorski.github.io/trust-issues/"><img src="https://img.shields.io/badge/website-trust--issues-000000?style=flat-square" alt="Website"></a>
+</p>
 
 Trust Issues stands in for `bitcoind` under a home Lightning node. Instead of downloading the whole blockchain, it reads the chain from several block explorers over Tor, and it doesn't take any of them at their word:
 - it **checks everything it can prove**: proof of work on every header, block hashes, merkle roots;

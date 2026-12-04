@@ -26,7 +26,7 @@ async fn two_honest_sources_mean_synced_at_their_tip() {
     let (node, _) = started_node(&[a, b], &blocks).await;
     assert!(node.is_synced());
     assert_eq!(node.with_chain(|c| c.tip_hash()), blocks[12].block_hash());
-    assert!(alarm_codes(&node).is_empty(), "{:?}", alarm_codes(&node));
+    assert_eq!(alarm_codes(&node), ["fee-two-sources"]);
 }
 
 #[tokio::test]
@@ -463,6 +463,16 @@ async fn a_quarantined_source_doesnt_bring_back_stale_quotes() {
         node.estimate_fee(2),
         None,
         "a's and b's quotes stay expired"
+    );
+    assert_eq!(
+        node.status()["fee_targets"]["2"],
+        serde_json::json!({"quotes":0, "low":null, "high":null, "served":null, "proposed":null})
+    );
+    assert_eq!(
+        trust_issues::rpc::dispatch(&node, "estimatesmartfee", &serde_json::json!([2]))
+            .await
+            .unwrap(),
+        serde_json::json!({"errors":["Insufficient data or no feerate found"],"blocks":2})
     );
 }
 

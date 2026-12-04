@@ -2,21 +2,24 @@
 //! `bcli` and the platforms' sync screens call.
 //! No wallet calls exist at all.
 
+use std::convert::Infallible;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::task::Poll;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
+use bitcoin::address::AddressType;
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::{deserialize, serialize};
 use bitcoin::hashes::{Hash, cmp::fixed_time_eq, sha256};
 use bitcoin::hex::DisplayHex;
-use bitcoin::{Block, BlockHash, Network, Transaction, Txid};
+use bitcoin::{Address, Block, BlockHash, Network, Transaction, Txid};
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
@@ -130,6 +133,19 @@ async fn handle_status(State(s): State<AppState>, headers: HeaderMap) -> Respons
     axum::Json(s.node.status()).into_response()
 }
 
+struct StopAfterReply {
+    node: Arc<Node>,
+    requested: bool,
+}
+
+impl Drop for StopAfterReply {
+    fn drop(&mut self) {
+        if self.requested {
+            self.node.request_shutdown();
+        }
+    }
+}
+
 async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(pair) = basic_credentials(&headers) else {
         return unauthorized();
@@ -138,13 +154,36 @@ async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
         s.node.record_rpc_login_failure();
         return unauthorized();
     }
-    let (status, value) = process_body(&s.node, &body).await;
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/json")],
-        to_core_json(&value),
-    )
-        .into_response()
+    let mut stop = StopAfterReply {
+        node: s.node,
+        requested: false,
+    };
+    let (status, value) = process_request_body(&stop.node, &body, Some(&mut stop.requested)).await;
+    let reply = to_core_json(&value);
+    // The streamed stop reply still says its length, like every other reply.
+    let length = stop.requested.then_some(reply.len());
+    let body = if stop.requested {
+        // Yield the full reply before signalling. Dropping the body on a
+        // disconnect also honours the stop. Axum drains the active connection.
+        let mut reply = Some(reply);
+        let mut stop = Some(stop);
+        Body::from_stream(futures::stream::poll_fn(move |_| {
+            if let Some(reply) = reply.take() {
+                return Poll::Ready(Some(Ok::<_, Infallible>(reply)));
+            }
+            drop(stop.take());
+            Poll::Ready(None)
+        }))
+    } else {
+        Body::from(reply)
+    };
+    let mut response = (status, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+    if let Some(length) = length {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, header::HeaderValue::from(length));
+    }
+    response
 }
 
 /// Fields Bitcoin Core prints as BTC amounts.
@@ -209,6 +248,14 @@ pub const MAX_BATCH: usize = 256;
 /// Handle one HTTP body: a single request or a batch. Public so tests can
 /// drive it without a socket.
 pub async fn process_body(node: &Node, body: &[u8]) -> (StatusCode, Value) {
+    process_request_body(node, body, None).await
+}
+
+async fn process_request_body(
+    node: &Node,
+    body: &[u8],
+    mut defer_stop: Option<&mut bool>,
+) -> (StatusCode, Value) {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => {
@@ -235,15 +282,19 @@ pub async fn process_body(node: &Node, body: &[u8]) -> (StatusCode, Value) {
         Value::Array(reqs) => {
             let mut out = Vec::with_capacity(reqs.len());
             for r in reqs {
-                out.push(process_one(node, r).await.1);
+                out.push(process_one(node, r, defer_stop.as_deref_mut()).await.1);
             }
             (StatusCode::OK, Value::Array(out))
         }
-        single => process_one(node, single).await,
+        single => process_one(node, single, defer_stop).await,
     }
 }
 
-async fn process_one(node: &Node, req: Value) -> (StatusCode, Value) {
+async fn process_one(
+    node: &Node,
+    req: Value,
+    defer_stop: Option<&mut bool>,
+) -> (StatusCode, Value) {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         return (
@@ -263,7 +314,7 @@ async fn process_one(node: &Node, req: Value) -> (StatusCode, Value) {
     // "Unsupported" is decided from our own list, before dispatch, so neither
     // an upstream error code nor warm-up can change it.
     let unsupported = !SUPPORTED.contains(&method);
-    let result = dispatch(node, method, &params).await;
+    let result = dispatch_request(node, method, &params, defer_stop).await;
     if unsupported && node.note_unsupported_rpc(clean_method) {
         warn!(
             method = %clean_method,
@@ -345,13 +396,25 @@ fn chain_name(n: Network) -> &'static str {
 /// Calls that work before the node has a checkpoint.
 const WARMUP_OK: &[&str] = &[
     "help",
+    "stop",
     "uptime",
+    "validateaddress",
     "getnetworkinfo",
+    "getnettotals",
     "getconnectioncount",
     "getpeerinfo",
 ];
 
 pub async fn dispatch(node: &Node, method: &str, params: &Value) -> Result<Value, RpcError> {
+    dispatch_request(node, method, params, None).await
+}
+
+async fn dispatch_request(
+    node: &Node,
+    method: &str,
+    params: &Value,
+    defer_stop: Option<&mut bool>,
+) -> Result<Value, RpcError> {
     if !node.is_ready() && !WARMUP_OK.contains(&method) {
         return Err(RpcError::new(
             RPC_IN_WARMUP,
@@ -363,7 +426,38 @@ pub async fn dispatch(node: &Node, method: &str, params: &Value) -> Result<Value
             "trust-issues: a bitcoind stand-in. Supported: {}",
             SUPPORTED.join(", ")
         ))),
+        "stop" => {
+            // Only the authenticated HTTP server can stop us, after its reply.
+            // Library callers of dispatch/process_body get an error, so a future
+            // caller can't turn this into an unauthenticated stop.
+            let Some(requested) = defer_stop else {
+                return Err(RpcError::new(
+                    RPC_MISC_ERROR,
+                    "stop is only available through the RPC server",
+                ));
+            };
+            *requested = true;
+            Ok(json!("Bitcoin Core stopping"))
+        }
         "uptime" => Ok(json!(node.uptime())),
+        "validateaddress" => Ok(validate_address(
+            node.network(),
+            req_str(params, 0, "address")?,
+        )),
+        "getnettotals" => Ok(json!({
+            // No P2P traffic or aggregate explorer upload/download accounting.
+            "totalbytesrecv": 0,
+            "totalbytessent": 0,
+            "timemillis": node.now_millis(),
+            "uploadtarget": {
+                "timeframe": 86400,
+                "target": 0,
+                "target_reached": false,
+                "serve_historical_blocks": true,
+                "bytes_left_in_cycle": 0,
+                "time_left_in_cycle": 0,
+            },
+        })),
         "getnetworkinfo" => Ok(json!({
             "version": VERSION,
             "subversion": SUBVERSION,
@@ -562,7 +656,10 @@ pub async fn dispatch(node: &Node, method: &str, params: &Value) -> Result<Value
             Ok(Value::Array(res))
         }
         "getindexinfo" => Ok(json!({})),
-        "getzmqnotifications" => Ok(json!([])),
+        "getzmqnotifications" => Ok(node
+            .zmq
+            .get()
+            .map_or_else(|| json!([]), |p| p.notifications())),
         "getnodeaddresses" => Ok(json!([])),
         "getmininginfo" => Ok(json!({
             "blocks": node.with_chain(|c| c.tip_height()),
@@ -577,8 +674,11 @@ pub async fn dispatch(node: &Node, method: &str, params: &Value) -> Result<Value
 
 pub const SUPPORTED: &[&str] = &[
     "help",
+    "stop",
     "uptime",
+    "validateaddress",
     "getnetworkinfo",
+    "getnettotals",
     "getconnectioncount",
     "getpeerinfo",
     "getblockchaininfo",
@@ -603,10 +703,47 @@ pub const SUPPORTED: &[&str] = &[
     "getdeploymentinfo",
 ];
 
+fn validate_address(network: Network, input: &str) -> Value {
+    // No address is longer than 90 characters (BIP173); don't decode more.
+    if input.len() > 128 {
+        return json!({"isvalid": false, "error": "Invalid address format", "error_locations": []});
+    }
+    let address = match input
+        .parse::<Address<_>>()
+        .and_then(|address| address.require_network(network))
+    {
+        Ok(address) => address,
+        Err(error) => {
+            return json!({"isvalid": false, "error": error.to_string(), "error_locations": []});
+        }
+    };
+    let witness = address.witness_program();
+    let mut result = json!({
+        "isvalid": true,
+        "address": address.to_string(),
+        "scriptPubKey": address.script_pubkey().as_bytes().to_lower_hex_string(),
+        "iswitness": witness.is_some(),
+    });
+    // Like Core (DescribeAddressVisitor): P2SH, P2WSH, P2TR and P2A are
+    // "scripts"; an unknown witness version gets no isscript field at all.
+    if let Some(kind) = address.address_type() {
+        result["isscript"] = json!(matches!(
+            kind,
+            AddressType::P2sh | AddressType::P2wsh | AddressType::P2tr | AddressType::P2a
+        ));
+    }
+    if let Some(witness) = witness {
+        result["witness_version"] = json!(witness.version().to_num());
+        result["witness_program"] = json!(witness.program().as_bytes().to_lower_hex_string());
+    }
+    result
+}
+
 fn warnings(node: &Node) -> String {
     node.alarms()
-        .values()
-        .map(|a| a.message.clone())
+        .iter()
+        .filter(|(code, _)| !crate::node::STATUS_ONLY_ALARMS.contains(&code.as_str()))
+        .map(|(_, a)| a.message.clone())
         .collect::<Vec<_>>()
         .join("; ")
 }

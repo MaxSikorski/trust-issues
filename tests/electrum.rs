@@ -349,11 +349,15 @@ async fn fees_use_btc_per_kb_and_signal_missing_estimates() {
     let mut client = Client::connect(node.clone());
     let fee = "blockchain.estimatefee";
     assert_eq!(client.call(fee, json!([6])).await["result"], -1);
-    for source in sources {
+    for source in &sources {
         source.with(|s| s.fees.insert(6, 10.0));
     }
     node.refresh_fees().await;
     assert_eq!(client.call(fee, json!([6])).await["result"], 0.0001);
+    sources[0].with(|s| s.fees.insert(6, 1.0));
+    sources[1].with(|s| s.fees.insert(6, 3899.0));
+    node.refresh_fees().await;
+    assert_eq!(client.call(fee, json!([6])).await["result"], 0.01);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3827,4 +3831,98 @@ async fn wallet_transaction_followups_use_history_evidence_or_fresh_sessions() {
             assert_eq!(new.0 - old.0, new.2 - old.2);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_headers_wait_for_the_walk_down_to_the_configured_floor() {
+    let blocks = build_chain(72, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let mut cfg = settings(Some((70, blocks[70].block_hash())));
+    cfg.electrum_headers_from = Some(3);
+    let node = Arc::new(Node::new(
+        cfg,
+        vec![a.clone(), b.clone()],
+        Arc::new(ManualClock::new(blocks[72].header.time.into())),
+    ));
+    node.tick().await;
+    // Refill both sources so an unguarded old-header vote would succeed.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let mut client = Client::connect(node);
+    let calls = || a.with(|s| s.calls) + b.with(|s| s.calls);
+    let before = calls();
+    for height in [6, 3] {
+        let one = client
+            .call("blockchain.block.header", json!([height]))
+            .await;
+        let range = client
+            .call("blockchain.block.headers", json!([height, 1]))
+            .await;
+        if height == 6 {
+            assert_eq!(one["result"], header_hex(&blocks[6].header));
+            assert_eq!(one["result"], range["result"]["hex"]);
+        } else {
+            assert_eq!(one["error"], range["error"]);
+            assert_eq!(
+                one["error"]["message"],
+                "headers below height 6 are still being checked (3 to go); try again later"
+            );
+        }
+    }
+    assert_eq!(calls(), before);
+    let votes_before = [a.with(|s| s.hash_at_calls), b.with(|s| s.hash_at_calls)];
+    a.with(|s| {
+        s.at_height.insert(2, blocks[1].block_hash());
+    });
+    assert_eq!(
+        client.call("blockchain.block.header", json!([2])).await["error"]["message"],
+        "old header unavailable"
+    );
+    assert_eq!(a.with(|s| s.hash_at_calls), votes_before[0] + 1);
+    assert_eq!(b.with(|s| s.hash_at_calls), votes_before[1] + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_headers_and_ranges_agree_during_the_consensus_walk() {
+    // No wallet floor, but consensus still walks back to the period start (0):
+    // a single header mid-walk must wait like a range, not go to a vote.
+    let blocks = build_chain(72, 1);
+    let sources = ["a", "b"].map(|n| FakeSource::honest(n, &blocks));
+    let mut params = bitcoin::params::Params::new(bitcoin::Network::Regtest);
+    params.no_pow_retargeting = false;
+    let node = Arc::new(
+        Node::new(
+            settings(Some((70, blocks[70].block_hash()))),
+            vec![sources[0].clone(), sources[1].clone()],
+            Arc::new(ManualClock::new(blocks[72].header.time.into())),
+        )
+        .with_chain_params(params),
+    );
+    node.start().await.unwrap();
+    let lowest = node.with_chain(|c| c.headers_proven_from());
+    assert!(lowest > 10, "the walk hasn't finished yet ({lowest})");
+    let votes = || {
+        sources
+            .iter()
+            .map(|s| s.with(|st| st.hash_at_calls))
+            .sum::<usize>()
+    };
+    let before = votes();
+    let mut client = Client::connect(node);
+    let one = client.call("blockchain.block.header", json!([10])).await;
+    let range = client
+        .call("blockchain.block.headers", json!([10, 1]))
+        .await;
+    assert_eq!(one["error"], range["error"], "{one} vs {range}");
+    assert!(
+        one["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("still being checked")
+    );
+    assert_eq!(
+        votes(),
+        before,
+        "no two-explorer vote for a height the walk will prove"
+    );
 }

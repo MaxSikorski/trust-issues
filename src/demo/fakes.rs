@@ -150,13 +150,17 @@ pub struct FakeState {
     pub mempool: HashMap<Txid, Transaction>,
     /// Serve these transaction bytes independently of the block and its proof.
     pub raw_tx_override: Option<Transaction>,
+    /// Lie: answer every status as confirmed in this block, known or not.
+    pub claim_confirmed_in: Option<BlockHash>,
+    /// Only the raw-transaction read fails, with this error.
+    pub raw_tx_fail: Option<SourceError>,
     /// Only the Merkle endpoint fails.
     pub merkle_error: Option<SourceError>,
     pub calls: usize,
     pub request_delay: Option<Duration>,
     pub status_calls: usize,
     pub missing_status: Option<Txid>,
-    /// Model an index that explicitly returns HTTP 404 for a missing transaction.
+    /// Return HTTP 404 for unknown txids. By default, return unconfirmed like Blockstream electrs.
     pub unknown_status_404: bool,
     pub raw_tx_calls: usize,
     pub last_raw_tx: Option<Txid>,
@@ -175,6 +179,7 @@ pub struct FakeState {
     pub raw_block_body_delay: Option<Duration>,
     /// How many times `header` was asked.
     pub header_calls: usize,
+    pub header_hashes: Option<Vec<BlockHash>>,
     /// `header` waits this long before answering (a slow explorer).
     pub header_delay: Option<Duration>,
     /// How many times `block_hash_at` was asked.
@@ -374,6 +379,9 @@ impl Source for FakeSource {
         let delay = {
             let mut s = self.state.lock().unwrap();
             s.header_calls += 1;
+            if let Some(hashes) = &mut s.header_hashes {
+                hashes.push(hash);
+            }
             s.header_delay
         };
         if let Some(d) = delay {
@@ -438,6 +446,9 @@ impl Source for FakeSource {
         let mut s = self.guard().await?;
         s.raw_tx_calls += 1;
         s.last_raw_tx = Some(txid);
+        if let Some(e) = &s.raw_tx_fail {
+            return Err(e.clone());
+        }
         if let Some(tx) = &s.raw_tx_override {
             return Ok(serialize(tx));
         }
@@ -449,6 +460,13 @@ impl Source for FakeSource {
     async fn tx_status(&self, txid: Txid) -> Result<TxStatus, SourceError> {
         self.with(|s| s.status_calls += 1);
         let s = self.guard().await?;
+        if let Some(hash) = s.claim_confirmed_in {
+            return Ok(TxStatus {
+                confirmed: true,
+                block_height: Some(1),
+                block_hash: Some(hash),
+            });
+        }
         if s.missing_status == Some(txid) {
             return Err(SourceError::NotFound);
         }

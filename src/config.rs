@@ -90,6 +90,8 @@ pub struct SourceSpec {
 pub struct Config {
     pub network: Network,
     pub rpc_bind: SocketAddr,
+    pub zmq_pub_raw_block: Option<SocketAddr>,
+    pub zmq_pub_raw_tx: Option<SocketAddr>,
     pub electrum_bind: Option<SocketAddr>,
     pub electrum_headers_from: Option<u32>,
     pub rpc_user: Option<String>,
@@ -107,6 +109,8 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("network", &self.network)
             .field("rpc_bind", &self.rpc_bind)
+            .field("zmq_pub_raw_block", &self.zmq_pub_raw_block)
+            .field("zmq_pub_raw_tx", &self.zmq_pub_raw_tx)
             .field("electrum_bind", &self.electrum_bind)
             .field("electrum_headers_from", &self.electrum_headers_from)
             .field("data_dir", &self.data_dir)
@@ -124,6 +128,8 @@ impl std::fmt::Debug for Config {
 struct FileConfig {
     network: Option<String>,
     rpc_bind: Option<String>,
+    zmq_pub_raw_block: Option<String>,
+    zmq_pub_raw_tx: Option<String>,
     electrum_bind: Option<String>,
     electrum_headers_from: Option<u32>,
     rpc_user: Option<String>,
@@ -182,10 +188,36 @@ pub fn route_for(url: &str, tor_socks: Option<&str>) -> Result<Route, ConfigErro
         return Ok(Route::Direct);
     }
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) if ip.is_loopback() || ip.is_private() => Ok(Route::Direct),
-        Ok(IpAddr::V6(ip)) if ip.is_loopback() || ip.is_unique_local() => Ok(Route::Direct),
+        Ok(ip) if local_ip(ip) => Ok(Route::Direct),
         _ => Err(ConfigError::NotOnionOrLocal(shown)),
     }
+}
+
+fn local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+    }
+}
+
+fn zmq_endpoint(
+    key: &str,
+    over: Option<&str>,
+    file: Option<&str>,
+) -> Result<Option<SocketAddr>, ConfigError> {
+    let Some(endpoint) = text_setting(key, over, file)? else {
+        return Ok(None);
+    };
+    let addr = endpoint
+        .strip_prefix("tcp://")
+        .and_then(|addr| addr.parse::<SocketAddr>().ok())
+        .filter(|addr| local_ip(addr.ip()))
+        .ok_or_else(|| {
+            ConfigError::BadValue(format!(
+                "{key} requires a loopback or private TCP endpoint like tcp://127.0.0.1:23332"
+            ))
+        })?;
+    Ok(Some(addr))
 }
 
 /// The URL as text for an error message, or a placeholder. A URL is echoed
@@ -260,6 +292,8 @@ pub struct Overrides {
     pub network: Option<String>,
     pub tor_socks: Option<String>,
     pub rpc_bind: Option<String>,
+    pub zmq_pub_raw_block: Option<String>,
+    pub zmq_pub_raw_tx: Option<String>,
     pub electrum_bind: Option<String>,
     pub electrum_headers_from: Option<String>,
     pub data_dir: Option<PathBuf>,
@@ -367,9 +401,11 @@ fn parse_note(e: &toml::de::Error, text: &str) -> String {
     let line = before.matches('\n').count() + 1;
     let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
     let mut note = format!("line {line}, column {col}: wrong type or syntax");
-    const KEYS: [&str; 14] = [
+    const KEYS: [&str; 16] = [
         "network",
         "rpc_bind",
+        "zmq_pub_raw_block",
+        "zmq_pub_raw_tx",
         "electrum_bind",
         "electrum_headers_from",
         "rpc_user",
@@ -573,6 +609,16 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
     Ok(Config {
         network,
         rpc_bind,
+        zmq_pub_raw_block: zmq_endpoint(
+            "zmq_pub_raw_block",
+            o.zmq_pub_raw_block.as_deref(),
+            file.zmq_pub_raw_block.as_deref(),
+        )?,
+        zmq_pub_raw_tx: zmq_endpoint(
+            "zmq_pub_raw_tx",
+            o.zmq_pub_raw_tx.as_deref(),
+            file.zmq_pub_raw_tx.as_deref(),
+        )?,
         electrum_bind,
         electrum_headers_from,
         rpc_user: file.rpc_user,

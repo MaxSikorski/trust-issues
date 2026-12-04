@@ -2807,3 +2807,18 @@ fn the_median_time_at_a_real_checkpoint_counts_the_walked_headers() {
     // give this for 330623 (c8b7481 gave 330623's own time).
     assert_eq!(chain.median_time_past(&h623.block_hash()), 1_794_546_305);
 }
+
+#[test]
+fn a_linked_walk_header_still_needs_valid_pow() {
+    let blocks = build_chain(2, 1);
+    let mut invalid = blocks[1].header;
+    while invalid.validate_pow(invalid.target()).is_ok() {
+        invalid.nonce += 1;
+    }
+    let child = mine(&invalid, 2, vec![], 1, REGTEST_BITS);
+    let mut chain = HeaderChain::new(Network::Regtest, 2, child.header);
+    chain.set_walk_floor(1);
+    assert!(chain.add_walked(invalid).is_err());
+    assert_eq!(chain.walked_header(&invalid.block_hash()), None);
+    assert_eq!(chain.headers_proven_from(), 2);
+}

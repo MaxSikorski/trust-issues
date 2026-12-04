@@ -489,6 +489,15 @@ async fn a_valid_pow_header_without_a_valid_signature_marks_its_source_bad() {
     // The block was fetched once to check its signature and is served from
     // the cache afterwards: checking costs no extra requests overall.
     let before = honest.with(|s| s.calls) + liar.with(|s| s.calls);
+    let counts = node.status()["fee_band_counts"].clone();
+    // Only the pinned checkpoint lacks a body. The signed tip has already been sampled.
+    assert_eq!(counts["missing"], 1);
+    assert_eq!(
+        counts["positive"].as_u64().unwrap()
+            + counts["empty"].as_u64().unwrap()
+            + counts["zero"].as_u64().unwrap(),
+        1
+    );
     let raw = node.get_block(real.block_hash()).await.expect("block");
     assert_eq!(*raw, serialize(&real));
     assert_eq!(honest.with(|s| s.calls) + liar.with(|s| s.calls), before);
@@ -516,7 +525,7 @@ async fn regtest_blocks_need_no_signature() {
     let b = FakeSource::honest("b", &blocks);
     let (node, _) = started_node(&[a.clone(), b], &blocks).await;
     assert_eq!(node.with_chain(|c| c.tip_height()), 3);
-    assert!(alarm_codes(&node).is_empty(), "{:?}", alarm_codes(&node));
+    assert_eq!(alarm_codes(&node), ["fee-two-sources"]);
     assert!(node.get_block(blocks[3].block_hash()).await.is_ok());
 }
 
@@ -715,6 +724,7 @@ async fn a_solution_we_dont_model_is_refused_without_blaming_anyone() {
     );
     node.start().await.expect("start");
     node.tick().await;
+    assert_eq!(node.status()["fee_band_counts"]["positive"], 0);
     // Not followed (fail closed)...
     assert_eq!(node.with_chain(|c| c.tip_height()), 331_313);
     // ...but nobody is called a liar: Core may well accept this block.

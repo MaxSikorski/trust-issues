@@ -65,6 +65,18 @@ The browser version is the same five scenes, run by the real Rust code compiled 
   You can read them at `GET /status`, which needs the same login as the RPC.
 - **No wallet calls, no keys, no funds.** The supported RPC list is in `src/rpc.rs` (`SUPPORTED`).
 
+## What has run on it so far
+
+All of this was on signet, with my own test wallets and no real money. Don't take my word for any of it: the transactions are on [mempool.space/signet](https://mempool.space/signet).
+
+- **A channel and a payment (2026-11-17).** LND and Core Lightning opened a channel to each other, paid across it and closed it, with Trust Issues as their only "bitcoind".
+- **A cheating close, caught (2026-11-30).** I made my LND cheat on purpose: I restored an old backup and force-closed with a balance it no longer owned ([`6a29d6f1…067a`](https://mempool.space/signet/tx/6a29d6f1818d4708eaad953ae1fe1d9c0c0539dc016c524e22acff0ca426067a), block 333211). Trust Issues proved the block, my Core Lightning node published its penalty 25 seconds later, and it was mined one block after that ([`5a5417b2…451e`](https://mempool.space/signet/tx/5a5417b2d969a1e635a75b9d31dca3c38e33f89bf60c81de8f803b21fd28451e), block 333212), taking the cheater's whole 36,530 sats. One honest lesson: the penalty paid about 167 sat/vB, because one explorer was quoting crazy fees. Better fee handling is what I'm working on next.
+- **A restart in the middle of a send (2026-11-30).** Trust Issues picked up its saved chain in seconds and kept following a transaction it had broadcast before the restart.
+- **BlueWallet (2026-11-30).** BlueWallet on my Mac imported an account from my own node through LNDHub and received 1,000 sats over Lightning.
+- **Zeus, the first step (2026-11-30).** LND's REST interface answered over its own onion, which is what Zeus connects to. A phone scanning the QR is still to do.
+- **Sparrow (2026-12-01).** Sparrow connected to Trust Issues as its Electrum server ("Connected to Trust Issues 0.1.0") and received 50,000 sats from my Core Lightning node ([`9b6dfff3…950d`](https://mempool.space/signet/tx/9b6dfff31bb4faad5c4d1b922267942f0a2588081229457c921df025de13950d), block 333305). Showing it as confirmed in Sparrow needs the one-time header walk described in [Use it as your wallet's Electrum server](#use-it-as-your-wallets-electrum-server).
+- **The quickstart (2026-12-01).** `scripts/quickstart.sh` brought up a checked node from scratch in a clean Ubuntu virtual machine.
+
 ## Run it on signet
 You'll need Tor running locally (its SOCKS port), and Rust from `rust-toolchain.toml`. The server supports only Unix systems, and native macOS installs need a private data folder (`chmod 700`) with no inherited ACLs.
 

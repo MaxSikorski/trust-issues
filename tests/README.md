@@ -141,7 +141,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | the_solution_is_judged_like_bitcoin_cores_interpreter | Equivalent scriptSigs pass, and fail with a signature bit flipped; a non-empty dummy, missing dummy, loose DER (including a padded signature the lenient parser reads as the real one), empty signature, other sighash byte or a witness fail; non-push opcodes are refused by name |
 | only_the_standard_signet_challenge_is_accepted | Any other challenge (OP_TRUE, swapped keys) is refused, saying why |
 | the_forged_fixture_is_the_real_block_with_one_bit_flipped | The forged fixture differs by one bit, inside the signature's DER body, commits to it honestly and meets the real target |
-| a_valid_pow_header_without_a_valid_signature_marks_its_source_bad | Fake explorers on signet: the forger is marked bad, the real block is followed, `getblock` is served from the cache with no extra requests |
+| a_valid_pow_header_without_a_valid_signature_marks_its_source_bad | Fake explorers on signet: the forger is marked bad, the real block is followed and sampled, and status and `getblock` cost no extra requests |
 | regtest_blocks_need_no_signature | Regtest skips the check and its chains run as before |
 | malleated_copies_of_a_real_block_are_refused | 331314 with its witnesses stripped or its last transaction repeated keeps its header and signature but is refused; so are a missing or short reserved value, a changed witness, and witness data with no commitment; the real block and a witness-free block without a commitment pass |
 | a_malleated_body_never_reaches_the_cache_and_the_honest_copy_is_served | Fake explorers: the malleator is marked bad, the real body is followed and served, and an honest explorer answering later isn't blamed |
@@ -185,6 +185,18 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | the_coinbase_height_matches_cores_bip34_encoding | BIP34 as Core writes `CScript() << height`: 0 as OP_0, 1 to 16 as OP_1..OP_16 (a one-byte push of them refused), 128 and 255 with a 0x00 sign byte, 32768 and 8388608, the real 331314; trailing bytes allowed, non-minimal or wrong pushes refused |
 | duplicated_merkle_nodes_only_prove_the_left_position | The last leaf in a three-transaction block proves position 2. Fabricated right children at leaf and interior levels and positions outside the tree fail |
 | spare_tokens_preserve_the_reserve_and_never_book_future_slots | An idle one-token bucket at 0.25 req/s serves Electrum again after four seconds, and a bucket below 0.25 req/s never serves Electrum. In a two-token bucket, spare admissions preserve one ordinary token and leave tickets and refunds intact |
+
+## fee_coverage.rs (7)
+
+| Test | Checks |
+|---|---|
+| proposed_rule_handles_splits_and_preserves_other_source_counts | Two-source splits in either order, exactly 2× and just over, P75 raising the limit, never below the lower quote (60 vs 121 proposes 60), and the ceiling across urgent and ordinary targets. Invalid, absent, single and larger sets retain the existing estimate. |
+| claimed_fee_observations_use_the_subsidy_and_full_weight | Both halving intervals (and mainnet/testnet without a panic), late shifts, multiple outputs including a witness commitment, money-range and overflow checks, fractional rates and an underclaim. |
+| fee_band_requires_recent_positive_observations | Empty, missing, zero and positive samples, nearest-rank quartiles with an outlier, six-observation minimum, future timestamps and both age boundaries. |
+| two_source_status_shows_the_proposal_while_rpc_serves_the_existing_fee | Authenticated status and fee RPC with a hand-set clock. At exactly 15 minutes the third quote counts. One second later two quotes serve 1,000 with a proposal of 50. Recovery clears the coverage warning. The two-source note stays out of getblockchaininfo `warnings`; the disagreement stays in. |
+| fee_sampling_has_the_same_request_budget_with_and_without_a_band | Positive and zero-claim chains match the original per-explorer call counts through poll, historical and repeated getblock, fee RPCs, status reads, a 429 and restore. Only twelve heights count. |
+| only_verified_bodies_on_the_current_best_branch_contribute | A verified losing branch leaves the band intact. Tip expiry or a winning fork drops the proposal from 80 to 50, and the new branch contributes its previously cached bodies. |
+| a_split_only_at_long_targets_raises_no_disagreement_alarm | Explorers agree for the next block and differ 9x at 144 blocks: no fee-disagreement alarm (urgent targets only, as before). |
 
 ## config_rules.rs: safety rails (15)
 | Test | Checks |
@@ -235,7 +247,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 ## adversarial.rs: lying, hiding and failing sources (27)
 | Test | Checks |
 |---|---|
-| two_honest_sources_mean_synced_at_their_tip | The happy path, no alarms |
+| two_honest_sources_mean_synced_at_their_tip | Synced at the shared tip, with only the two-source fee coverage warning |
 | one_reachable_source_is_never_enough_to_be_synced | One source: follows the chain, but not "synced", with an alarm |
 | one_honest_source_beats_a_withholding_one_and_the_withholder_is_flagged | Most work beats a vote; a lagging source is flagged after 30 min and stops counting |
 | when_every_source_hides_blocks_the_tip_alarm_fires_and_sync_is_dropped | Warning at 90 min, critical and not synced at 3 h |
@@ -253,7 +265,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | two_sources_agreeing_on_a_high_urgent_fee_are_believed | Two of three saying 200 sat/vB give 200 |
 | stale_fee_quotes_stop_counting | A fee quote more than 15 minutes older than the newest no longer caps a fresh one; one quote left raises `fee-single-source` |
 | fee_quotes_dont_expire_when_nobody_refreshed | With no refresh at all (slow polling), quotes age together and still answer; no single-source alarm |
-| a_quarantined_source_doesnt_bring_back_stale_quotes | Setting aside the only fresh source doesn't make older quotes count again |
+| a_quarantined_source_doesnt_bring_back_stale_quotes | Setting aside the only fresh source leaves zero contributors in status and the existing errors response from estimatesmartfee |
 | fee_quotes_that_stop_coming_raise_an_alarm | No source answering with fees for 15 minutes raises `fee-stale` (the last figures are still served); it clears when they come back |
 | a_zero_fee_quote_isnt_a_second_opinion | A source answering 0 doesn't count, so `fee-single-source` fires |
 | a_fee_disagreement_at_the_justice_target_raises_the_alarm | Agreement at 6 blocks but a split at 1–2 blocks (LND's justice target) still raises `fee-disagreement` |
@@ -434,7 +446,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (115)
+## electrum.rs: the Electrum TCP protocol (116)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -443,9 +455,10 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | features_banner_and_static_methods_describe_this_node | Regtest genesis, protocol and server versions, source count, sync status, relay fee, fee histogram and peers |
 | header_subscriber_receives_the_new_proven_tip_on_an_idle_socket | The initial tip and the notification both match generated headers, and a partially received ping survives the tip change |
 | single_headers_cross_check_old_heights_and_refuse_checkpoint_proofs | Local and cross-checked old headers, a missing vote, an old range, and both checkpoint proof refusals |
+| the_deep_walk_waits_until_the_node_is_synced | A stale tip holds the wallet header walk at the checkpoint. Once synced, the node walks back 64 headers. |
 | header_ranges_stop_at_the_tip_and_at_2016 | Compares all returned bytes in a 2016-header range, the last two headers, and an empty range above the tip |
 | wallets_read_walked_headers_across_the_checkpoint_without_source_requests | A partially completed walk serves the exact bytes for old and crossing ranges locally, and reports how many headers an earlier range still needs. The next round makes genesis available. |
-| fees_use_btc_per_kb_and_signal_missing_estimates | No quotes give -1, and 10 sat/vB gives 0.0001 BTC/kB |
+| fees_use_btc_per_kb_and_signal_missing_estimates | No quotes give -1, 10 sat/vB gives 0.0001 BTC/kB, and the 1 versus 3,899 split serves 0.01 BTC/kB |
 | raw_transactions_and_bluewallet_verbose_fallback | Verified bytes, BlueWallet's exact verbose refusal and an unknown transaction |
 | merkle_branches_verify_in_display_order_and_bad_sources_are_excluded | Verifies the returned sibling and position against the header, refuses a wrong height, and quarantines the source of a bad branch |
 | a_merkle_proof_requires_a_verified_transaction_leaf | An authentic 64-byte leaf cannot supply a proof. Both suppliers remain usable. |
@@ -585,4 +598,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-**Total: 499 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 506 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

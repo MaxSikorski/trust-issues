@@ -197,6 +197,10 @@ pub const RPC_IN_WARMUP: i32 = -28;
 
 const ALREADY_CONFIRMED_MESSAGE: &str = "Transaction outputs already in utxo set";
 
+/// Alarms shown on /status but kept out of the RPC `warnings` field that LND and
+/// Core Lightning read: notes that are on much of the time on a healthy node.
+pub const STATUS_ONLY_ALARMS: &[&str] = &["fee-two-sources"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AlarmLevel {
     Warning,
@@ -293,7 +297,7 @@ struct SourceState {
     last_matched_step: Option<(u32, BlockHash)>,
     behind_since: Option<u64>,
     lagging: bool,
-    fees: Option<FeeMap>,
+    fees: Option<Arc<FeeMap>>,
     fees_at: u64,
     /// How long this source took over its last walk-back header, not
     /// counting waits for its own request budget (see [`Node::walk_back`]).
@@ -624,6 +628,36 @@ enum PostAnswer {
     WrongTxid,
 }
 
+struct FeeDiagnostics {
+    targets: BTreeMap<u16, fees::Decision>,
+    warnings: [(&'static str, Option<String>); 3],
+}
+
+#[derive(Default)]
+struct FeeSummaries {
+    map: HashMap<BlockHash, Option<fees::BlockSummary>>,
+    order: VecDeque<BlockHash>,
+}
+
+impl FeeSummaries {
+    fn insert(&mut self, hash: BlockHash, summary: Option<fees::BlockSummary>) {
+        // Keep a catch-up batch and competing branches independently of raw-body eviction.
+        const CAPACITY: usize = 4096;
+        // Two downloads of the same block can both arrive: keep the first.
+        if self.map.contains_key(&hash) {
+            return;
+        }
+        while self.order.len() >= CAPACITY {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&old);
+        }
+        self.map.insert(hash, summary);
+        self.order.push_back(hash);
+    }
+}
+
 #[derive(Default)]
 struct BlockCache {
     map: HashMap<BlockHash, Arc<Vec<u8>>>,
@@ -727,6 +761,7 @@ pub struct Node {
     chain: RwLock<HeaderChain>,
     ready: AtomicBool,
     blocks: Mutex<BlockCache>,
+    fee_summaries: Mutex<FeeSummaries>,
     #[cfg(feature = "server")]
     recent_changed: std::sync::OnceLock<tokio::sync::Notify>,
     pending: Mutex<BTreeMap<Txid, Pending>>,
@@ -1111,6 +1146,7 @@ impl Node {
             sources: handles,
             ready: AtomicBool::new(false),
             blocks: Mutex::new(BlockCache::default()),
+            fee_summaries: Mutex::default(),
             #[cfg(feature = "server")]
             recent_changed: Default::default(),
             pending: Mutex::new(BTreeMap::new()),
@@ -1894,7 +1930,35 @@ impl Node {
     }
 
     pub fn alarms(&self) -> BTreeMap<String, Alarm> {
-        let alarms = lock(&self.alarms).clone();
+        let now = self.clock.now();
+        let band = self.fee_band(&self.read_chain(), now);
+        let (_, maps) = self.fee_maps(now);
+        self.alarms_with_fees(&self.fee_diagnostics(&maps, &band))
+    }
+
+    fn apply_fee_warnings(&self, alarms: &mut BTreeMap<String, Alarm>, fees: &FeeDiagnostics) {
+        for &(code, ref message) in &fees.warnings {
+            if let Some(message) = message {
+                alarms
+                    .entry(code.to_owned())
+                    .and_modify(|a| a.message.clone_from(message))
+                    .or_insert_with(|| Alarm {
+                        level: AlarmLevel::Warning,
+                        since: self.clock.now(),
+                        message: message.clone(),
+                    });
+            } else {
+                alarms.remove(code);
+            }
+        }
+    }
+
+    fn alarms_with_fees(&self, fees: &FeeDiagnostics) -> BTreeMap<String, Alarm> {
+        let alarms = {
+            let mut alarms = lock(&self.alarms);
+            self.apply_fee_warnings(&mut alarms, fees);
+            alarms.clone()
+        };
         #[cfg(feature = "server")]
         let alarms = {
             let mut alarms = alarms;
@@ -3384,7 +3448,13 @@ impl Node {
         };
 
         match verify_block_for(self.settings.network, &raw, hash) {
-            Ok(_) => {
+            Ok(block) => {
+                // The download turn serializes inserts for this hash. Compute weight
+                // outside the cache lock so a large body does not hold up status.
+                if !lock(&self.fee_summaries).map.contains_key(&hash) {
+                    let summary = fees::BlockSummary::from_block(&block);
+                    lock(&self.fee_summaries).insert(hash, summary);
+                }
                 let raw = Arc::new(raw);
                 lock(&self.blocks).insert(hash, raw.clone());
                 Fetched::Verified(raw)
@@ -3556,7 +3626,7 @@ impl Node {
                 && !map.is_empty()
             {
                 let mut st = lock(&self.sources[i].state);
-                st.fees = Some(map);
+                st.fees = Some(Arc::new(map));
                 st.fees_at = at;
                 answered += 1;
             }
@@ -3564,7 +3634,7 @@ impl Node {
         // Nobody answered and what we have is old: keep serving it (better
         // than no fee at all), but say so.
         let now = self.clock.now();
-        let newest = self.newest_fee_quote();
+        let (newest, maps) = self.fee_maps(now);
         if answered == 0 && newest.is_none_or(|at| now.saturating_sub(at) > FEE_MAX_AGE_SECS) {
             self.set_alarm(
                 "fee-stale",
@@ -3575,72 +3645,127 @@ impl Node {
         } else if answered > 0 {
             self.clear_alarm("fee-stale");
         }
-        // Check every time-critical target: LND's justice transaction asks for
-        // 2 blocks, its sweeps for their deadline.
-        let split = (1..=fees::URGENT_TARGET)
-            .map(|t| (t, self.fee_values(t)))
-            .find(|(_, v)| fees::disagree(v));
-        if let Some((target, values)) = split {
-            self.set_alarm(
-                "fee-disagreement",
-                AlarmLevel::Warning,
-                format!("sources' fee estimates for {target} blocks differ by more than 2x: {values:?} sat/vB; urgent sends use the highest (with 3 or more sources, capped at 2x the next)"),
-            );
-        } else {
-            self.clear_alarm("fee-disagreement");
-        }
-        // One quote left can't be cross-checked; say so instead of going quiet.
-        let alone = (1..=fees::URGENT_TARGET).find(|&t| self.fee_values(t).len() == 1);
-        if let Some(target) = alone {
-            self.set_alarm(
-                "fee-single-source",
-                AlarmLevel::Warning,
-                format!("only one source has a recent fee estimate for {target} blocks; it can't be cross-checked"),
-            );
-        } else {
-            self.clear_alarm("fee-single-source");
-        }
+        let band = self.fee_band(&self.read_chain(), now);
+        let diagnostics = self.fee_diagnostics(&maps, &band);
+        self.apply_fee_warnings(&mut lock(&self.alarms), &diagnostics);
         answered
     }
 
-    /// When the newest fee quote from any source arrived, usable or not: a
-    /// source set aside doesn't make older quotes fresh again.
-    fn newest_fee_quote(&self) -> Option<u64> {
-        self.sources
-            .iter()
-            .filter_map(|h| {
-                let st = lock(&h.state);
-                st.fees.as_ref().map(|_| st.fees_at)
-            })
-            .max()
+    /// Keep the newest timestamp even when that source has since been quarantined.
+    fn fee_maps(&self, now: u64) -> (Option<u64>, Vec<Arc<FeeMap>>) {
+        let mut newest = None;
+        let mut maps = Vec::new();
+        for source in &self.sources {
+            let st = lock(&source.state);
+            if let Some(map) = &st.fees {
+                newest = Some(newest.unwrap_or(0).max(st.fees_at));
+                if st.genesis_ok == Some(true) && st.bad_until <= now {
+                    maps.push((st.fees_at, map.clone()));
+                }
+            }
+        }
+        let eligible = maps
+            .into_iter()
+            .filter(|(at, _)| newest.unwrap_or(0).saturating_sub(*at) <= FEE_MAX_AGE_SECS)
+            .map(|(_, map)| map)
+            .collect();
+        (newest, eligible)
     }
 
-    fn fee_values(&self, target: u16) -> Vec<f64> {
-        let now = self.clock.now();
-        let Some(newest) = self.newest_fee_quote() else {
-            return Vec::new();
+    fn fee_band(&self, chain: &HeaderChain, now: u64) -> fees::FeeBand {
+        let tip = chain.tip_height();
+        let first = tip
+            .saturating_sub(fees::BAND_HEIGHTS - 1)
+            .max(chain.base_height())
+            .max(1);
+        let cache = lock(&self.fee_summaries);
+        let rows = (first..=tip).map(|height| {
+            let hash = chain.hash_at(height).expect("best-chain height");
+            let time = chain.header(&hash).expect("best-chain header").time;
+            (
+                height,
+                u64::from(time),
+                cache.map.get(&hash).copied().flatten(),
+            )
+        });
+        fees::band(
+            self.settings.network,
+            now,
+            chain.tip_header().time.into(),
+            rows,
+        )
+    }
+
+    fn fee_decision(&self, maps: &[Arc<FeeMap>], target: u16, p75: Option<f64>) -> fees::Decision {
+        let values: Vec<_> = maps
+            .iter()
+            .filter_map(|map| fees::pick(map, target))
+            .collect();
+        fees::decision(&values, target, self.settings.fee_ceiling_sat_vb, p75)
+    }
+
+    fn fee_diagnostics(&self, maps: &[Arc<FeeMap>], band: &fees::FeeBand) -> FeeDiagnostics {
+        let decision = |t| self.fee_decision(maps, t, band.p75);
+        let targets: BTreeMap<_, _> = (1..=fees::URGENT_TARGET)
+            .chain([12, 144])
+            .map(|t| (t, decision(t)))
+            .collect();
+        let urgent = || targets.range(..=fees::URGENT_TARGET);
+        let two: Vec<_> = urgent()
+            .filter(|(_, d)| d.quotes == 2)
+            .map(|(t, _)| t.to_string())
+            .collect();
+        let alone = urgent().find(|(_, d)| d.quotes == 1).map(|(t, _)| {
+            format!("only one source has a recent fee estimate for {t} blocks; it can't be cross-checked")
+        });
+        let message = |t: u16, d: &fees::Decision| {
+            let band_detail = band.p75.map_or_else(
+                || "no fee band yet, so the 50 sat/vB policy floor".into(),
+                |p| format!("fee band P75 {p:.1} sat/vB"),
+            );
+            let rule = if d.quotes == 2 {
+                format!(
+                    " (two-source rule would serve {}, {band_detail})",
+                    d.proposed.unwrap()
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "sources' fee estimates differ by more than 2x for {t} blocks: lowest {:?}, highest {:?} sat/vB from {} sources; serving {}{rule}",
+                d.low.unwrap(),
+                d.high.unwrap(),
+                d.quotes,
+                d.served.unwrap(),
+            )
         };
-        (0..self.sources.len())
-            .filter(|&i| self.usable(i, now))
-            .filter_map(|i| {
-                let st = lock(&self.sources[i].state);
-                if newest.saturating_sub(st.fees_at) > FEE_MAX_AGE_SECS {
-                    return None;
-                }
-                st.fees.as_ref().and_then(|m| fees::pick(m, target))
-            })
-            // A zero or broken figure isn't an opinion (and isn't a second one).
-            .filter(|f| f.is_finite() && *f > 0.0)
-            .collect()
+        // Only the time-critical targets, as before: slow targets often differ
+        // by 2x between explorers and that isn't worth a warning.
+        let split = urgent()
+            .find(|(_, d)| d.disagreement())
+            .map(|(&t, d)| message(t, d));
+        FeeDiagnostics {
+            targets,
+            warnings: [
+                (
+                    "fee-two-sources",
+                    (!two.is_empty()).then(|| {
+                        format!(
+                            "exactly two fee quotes contribute for targets {}",
+                            two.join(", ")
+                        )
+                    }),
+                ),
+                ("fee-single-source", alone),
+                ("fee-disagreement", split),
+            ],
+        }
     }
 
     /// Our fee estimate in sat/vB for `target` blocks, if any source gave one.
     pub fn estimate_fee(&self, target: u16) -> Option<f64> {
-        fees::aggregate(
-            &self.fee_values(target),
-            target,
-            self.settings.fee_ceiling_sat_vb,
-        )
+        let (_, maps) = self.fee_maps(self.clock.now());
+        self.fee_decision(&maps, target, None).served
     }
 
     // ---------- chain questions ----------
@@ -4786,10 +4911,10 @@ impl Node {
 
     /// Login failures belong only on authenticated status, outside the chain
     /// warnings returned by bitcoind-compatible RPC methods.
-    fn status_alarms(&self) -> BTreeMap<String, Alarm> {
+    fn status_alarms(&self, fees: &FeeDiagnostics) -> BTreeMap<String, Alarm> {
         #[cfg(feature = "server")]
         {
-            let mut alarms = self.alarms();
+            let mut alarms = self.alarms_with_fees(fees);
             if let Some(since) = lock(&self.rpc_login_failures).active_since(Instant::now()) {
                 alarms.insert(
                     "rpc-login-failures".into(),
@@ -4803,19 +4928,21 @@ impl Node {
             alarms
         }
         #[cfg(not(feature = "server"))]
-        self.alarms()
+        self.alarms_with_fees(fees)
     }
 
     pub fn status(&self) -> Value {
         let now = self.clock.now();
-        let (tip_height, tip_hash, base, proven_from, wanted_from) = {
+        let (tip_height, tip_hash, tip_age, base, proven_from, wanted_from, band) = {
             let c = self.read_chain();
             (
                 c.tip_height(),
                 c.tip_hash(),
+                now.saturating_sub(c.tip_header().time.into()),
                 c.base_height(),
                 c.headers_proven_from(),
                 self.settings.electrum_headers_from.map(|_| c.walk_floor()),
+                self.fee_band(&c, now),
             )
         };
         let sources: Vec<Value> = (0..self.sources.len())
@@ -4836,8 +4963,15 @@ impl Node {
                 })
             })
             .collect();
+        let (_, maps) = self.fee_maps(now);
+        let diagnostics = self.fee_diagnostics(&maps, &band);
+        let targets: BTreeMap<_, _> = [1, 2, 3, 6, 12]
+            .into_iter()
+            .map(|t| (t, &diagnostics.targets[&t]))
+            .collect();
+        let counts = json!({"positive":band.positive,"zero":band.zero,"empty":band.empty,"missing":band.missing});
         let alarms: Vec<Value> = self
-            .status_alarms()
+            .status_alarms(&diagnostics)
             .into_iter()
             .map(|(code, a)| json!({"code": code, "level": format!("{:?}", a.level).to_lowercase(), "message": a.message, "since": a.since}))
             .collect();
@@ -4848,17 +4982,21 @@ impl Node {
             "checkpoint_height": base,
             "headers_proven_from": proven_from,
             "headers_wanted_from": wanted_from,
-            "tip": { "height": tip_height, "hash": tip_hash.to_string(), "age_secs": self.tip_age() },
+            "tip": { "height": tip_height, "hash": tip_hash.to_string(), "age_secs": tip_age },
             "healthy_sources": self.healthy_count(),
             "sources": sources,
             "alarms": alarms,
             "unsupported_rpc_methods": lock(&self.unsupported_rpc).iter().cloned().collect::<Vec<_>>(),
             "pending_broadcasts": self.our_mempool().iter().map(|(t, _)| t.to_string()).collect::<Vec<_>>(),
+            "fee_band": band.p75.map(|p75| json!({"p25":band.p25,"p75":p75,"counts":counts})),
+            "fee_band_reason":band.reason,
+            "fee_band_counts":counts,
+            "fee_targets":targets,
             "fee_estimates_sat_vb": {
-                "2": self.estimate_fee(2),
-                "6": self.estimate_fee(6),
-                "12": self.estimate_fee(12),
-                "144": self.estimate_fee(144),
+                "2": diagnostics.targets[&2].served,
+                "6": diagnostics.targets[&6].served,
+                "12": diagnostics.targets[&12].served,
+                "144": diagnostics.targets[&144].served,
             },
         })
     }

@@ -31,7 +31,7 @@ Run the wallet setup checks separately from Cargo.
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
 
-## chain_rules.rs: the header chain (95)
+## chain_rules.rs: the header chain (96)
 | Test | Checks |
 |---|---|
 | valid_chain_extends_from_checkpoint | A valid run of headers extends the chain; heights, confirmations, next block |
@@ -55,6 +55,7 @@ Run the wallet setup checks separately from Cargo.
 | a_retarget_proceeds_while_the_deep_walk_is_still_in_progress | The tip crosses the held retarget at 160 while the walk for wallets continues at 64 headers per round. |
 | catching_up_more_than_2016_blocks_after_explorers_come_back | Paused time, same rules: both explorers down for a round, then back 2085 blocks ahead: the walk finishes and the chain is followed in steps of 2016 to 2100, nobody blamed (d2097ae never got past 15) |
 | the_walk_back_is_bounded_by_what_the_rules_need | Real headers: from the last block of a period 2015 are walked by default, from inside one back to its first, from a period's first only the 10 the median-time rule needs; regtest walks nothing |
+| a_linked_walk_header_still_needs_valid_pow | A child names a parent with invalid proof of work. The walk rejects it and the hash index stays empty. |
 | a_deeper_floor_keeps_proven_headers_and_the_required_stop | Consensus is ready at 16. The walk reaches 5, rejects a wrong parent and retains all proven headers after the floor is raised. |
 | catching_up_more_than_one_walk_works_across_a_fork_below_our_tip | Our tip on a branch forked 0, 1 or 10 blocks below it, explorers back 2017 blocks ahead on the other: the catch-up step starts 144 short of a full walk, so it connects and the tip reaches theirs, nobody blamed (c8b7481 stalled for good at a fork one block deep) |
 | catching_up_across_a_fork_deeper_than_the_first_probe | Forks 145, 300 and 1000 blocks deep reach the honest tip within three rounds, including a tip below the old step height |
@@ -386,7 +387,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | basic_auth_matches_only_complete_credential_pairs | Either complete login works, including a colon in the password. Mixed pairs, partial matches and incomplete fixed-login settings fail. |
 | repeated_login_failures_warn_privately_until_a_quiet_minute | Only failed RPC POSTs with Basic credentials count. A paused monotonic clock controls the rolling window, quiet expiry and log throttle across wall-clock jumps. Status and logs exclude credentials and request bodies. |
 
-## saved_state.rs: restarts (20)
+## saved_state.rs: restarts (24)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
 
 | Test | Checks |
@@ -405,7 +406,11 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | saved_state_for_another_checkpoint_or_network_is_ignored | Saved from checkpoint 20 but now pinned at 22: ignored; saved for signet but running regtest: refused |
 | a_forged_saved_chain_whose_tip_cant_be_proven_is_dropped | Four headers with valid links and proof of work but no block anywhere, added to a saved chain: only the checkpoint and walk are kept, then the explorers' chain is followed (b4a0aa0 kept the forged tip) |
 | without_a_pin_the_saved_checkpoint_is_proven_again | With no pinned checkpoint the saved one is proven like a fresh bootstrap: as saved it's used; a real block saved at the wrong height is dropped and the node bootstraps afresh (b4a0aa0 trusted it) |
-| a_saved_chain_days_old_gives_no_head_start | A saved tip more than two days old: pinned, the checkpoint and walk are kept and the chain is followed again; not pinned, a fresh bootstrap |
+| walked_hash_lookups_match_the_vector_after_push_restore_and_reset | Compares every hash lookup against the walked vector after walking, restoring the state, and replacing the chain. |
+| a_fresh_checkpoints_retarget_waits_for_the_saved_walk_to_link | The retarget at 144 stays held until the walk from the new checkpoint reaches the saved branch. It then proceeds with zero header requests for the saved tip. |
+| a_fresh_checkpoint_reuses_only_linked_saved_ancestors | After 300 blocks of downtime, a new checkpoint reuses saved walked and best headers with zero requests for their hashes. Covers a partial fork, a disjoint saved range, a damaged link, and walking on below the saved range. |
+| saved_ancestors_the_walk_will_never_reach_are_released | With no wallet floor and no walk needed, saved headers from before the break can never link, so they are dropped instead of staying in memory. |
+| a_stale_saved_tip_is_replaced_at_startup | A saved tip more than two days old: pinned, the checkpoint and walk are kept and the chain is followed again; not pinned, a fresh checkpoint immediately reuses its saved ancestors |
 | too_few_answers_keep_the_saved_state_for_the_next_round | With no pinned checkpoint and one explorer down, the failed start skips the tip walk. The expired pending broadcast is visible and resent during warm-up, and the next round proves and resumes the saved chain once both explorers answer (427a364 threw it away). |
 | a_restored_node_isnt_synced_until_two_tips_connect | Right after resuming it isn't "synced"; after one round, with both explorers' tips on its chain, it is |
 | the_saved_tip_is_proven_by_another_source_when_one_lies | The first explorer serves a tampered tip block; the second one's copy proves it and the saved chain is kept (427a364 dropped it) |
@@ -446,7 +451,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (116)
+## electrum.rs: the Electrum TCP protocol (118)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -457,6 +462,8 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | single_headers_cross_check_old_heights_and_refuse_checkpoint_proofs | Local and cross-checked old headers, a missing vote, an old range, and both checkpoint proof refusals |
 | the_deep_walk_waits_until_the_node_is_synced | A stale tip holds the wallet header walk at the checkpoint. Once synced, the node walks back 64 headers. |
 | header_ranges_stop_at_the_tip_and_at_2016 | Compares all returned bytes in a 2016-header range, the last two headers, and an empty range above the tip |
+| single_headers_wait_for_the_walk_down_to_the_configured_floor | Single and range calls return identical proven bytes or the same three-header wait with zero requests. Below the floor two conflicting votes still refuse the single header. |
+| single_headers_and_ranges_agree_during_the_consensus_walk | With no wallet floor but a consensus walk still running, a single header at a height the walk will prove gets the same "still being checked" error as a range, with no two-explorer vote. |
 | wallets_read_walked_headers_across_the_checkpoint_without_source_requests | A partially completed walk serves the exact bytes for old and crossing ranges locally, and reports how many headers an earlier range still needs. The next round makes genesis available. |
 | fees_use_btc_per_kb_and_signal_missing_estimates | No quotes give -1, 10 sat/vB gives 0.0001 BTC/kB, and the 1 versus 3,899 split serves 0.01 BTC/kB |
 | raw_transactions_and_bluewallet_verbose_fallback | Verified bytes, BlueWallet's exact verbose refusal and an unknown transaction |
@@ -598,4 +605,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-**Total: 506 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 513 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

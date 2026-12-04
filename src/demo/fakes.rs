@@ -179,6 +179,7 @@ pub struct FakeState {
     pub raw_block_body_delay: Option<Duration>,
     /// How many times `header` was asked.
     pub header_calls: usize,
+    pub header_hashes: Option<Vec<BlockHash>>,
     /// `header` waits this long before answering (a slow explorer).
     pub header_delay: Option<Duration>,
     /// How many times `block_hash_at` was asked.
@@ -378,6 +379,9 @@ impl Source for FakeSource {
         let delay = {
             let mut s = self.state.lock().unwrap();
             s.header_calls += 1;
+            if let Some(hashes) = &mut s.header_hashes {
+                hashes.push(hash);
+            }
             s.header_delay
         };
         if let Some(d) = delay {

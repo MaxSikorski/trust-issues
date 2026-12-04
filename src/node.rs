@@ -2129,9 +2129,9 @@ impl Node {
     ///   saved checkpoint is proven again exactly like a fresh bootstrap
     ///   (two sources name it at its height, its proof of work, and on
     ///   signet its block, signature and BIP34 height);
-    /// - a saved chain more than [`SAVED_STALE_SECS`] old isn't kept: with
-    ///   no pin that's a fresh bootstrap, with one only the checkpoint and
-    ///   the walk are kept;
+    /// - a tip more than [`SAVED_STALE_SECS`] old triggers a fresh bootstrap
+    ///   that can reuse its hash-linked ancestors. With a pin we keep the
+    ///   checkpoint and its walk;
     /// - every header is checked again (see [`Node::restore_chain`]), and
     ///   the best chain is kept only if its tip's block is proven against
     ///   its header (and on signet signed): the signer never builds on a
@@ -2140,24 +2140,36 @@ impl Node {
     /// - until two sources' tips are seen on our chain we don't report
     ///   "synced", so a saved branch they've left can't pass for current.
     async fn restore(&self, s: crate::state::SavedState) -> Result<(), Restore> {
-        let discard = |why: String| Err(Restore::Discard(why));
+        let mut s = s;
+        let tip_time = s.best.last().unwrap_or(&s.base).time;
+        let stale = self.clock.now().saturating_sub(u64::from(tip_time)) > SAVED_STALE_SECS;
         if self.settings.checkpoint.is_none() {
+            if stale {
+                let (height, header) = match self.bootstrap_checkpoint().await {
+                    Ok(checkpoint) => checkpoint,
+                    Err(why) => return Err(Restore::TryLater(Box::new(s), why)),
+                };
+                let mut chain = self.chain_at_checkpoint(height, header);
+                // The wallet floor first: with it the walk isn't "done" yet,
+                // so the saved headers are kept until the walk reaches them.
+                if let Some(floor) = self.settings.electrum_headers_from {
+                    chain.set_walk_floor(floor);
+                }
+                match self.restore_chain(&s) {
+                    Ok(saved) => chain.reuse_ancestors(saved),
+                    Err(why) => self.discard_saved_state(&why),
+                }
+                self.install_starting_chain(chain);
+                self.clear_alarm("starting");
+                info!(height, "fresh checkpoint after a stale saved tip");
+                return Ok(());
+            }
             match self.reprove_saved_base(&s).await {
                 Ok(()) => {}
                 Err(Reprove::TooFew(why)) => return Err(Restore::TryLater(Box::new(s), why)),
-                Err(Reprove::Refused(why)) => return discard(why),
+                Err(Reprove::Refused(why)) => return Err(Restore::Discard(why)),
             }
-        }
-        let mut s = s;
-        let now = self.clock.now();
-        let tip_time = s.best.last().unwrap_or(&s.base).time;
-        if now.saturating_sub(u64::from(tip_time)) > SAVED_STALE_SECS {
-            if self.settings.checkpoint.is_none() {
-                return discard(format!(
-                    "the saved tip is {} days old; bootstrapping afresh",
-                    now.saturating_sub(u64::from(tip_time)) / 86_400
-                ));
-            }
+        } else if stale {
             s.best.clear();
         }
         let mut chain = self.restore_chain(&s).map_err(Restore::Discard)?;
@@ -2262,10 +2274,7 @@ impl Node {
         if !derive_target(s.base.bits, &params).is_some_and(|t| s.base.validate_pow(t).is_ok()) {
             return Err("the saved checkpoint fails its proof of work".into());
         }
-        let mut chain = match &self.chain_params {
-            Some(p) => HeaderChain::with_params(p.clone(), s.base_height, s.base),
-            None => HeaderChain::new(self.settings.network, s.base_height, s.base),
-        };
+        let mut chain = self.chain_at_checkpoint(s.base_height, s.base);
         let expected = u32::try_from(s.best.len())
             .ok()
             .and_then(|n| s.base_height.checked_add(n))
@@ -2325,6 +2334,13 @@ impl Node {
                 last_check: b.last_check,
                 checks: b.checks,
             });
+        }
+    }
+
+    fn chain_at_checkpoint(&self, height: u32, header: Header) -> HeaderChain {
+        match &self.chain_params {
+            Some(p) => HeaderChain::with_params(p.clone(), height, header),
+            None => HeaderChain::new(self.settings.network, height, header),
         }
     }
 
@@ -2436,10 +2452,7 @@ impl Node {
             Some((h, hash)) => (h, self.fetch_checkpoint_header(h, hash).await?),
             None => self.bootstrap_checkpoint().await?,
         };
-        let chain = match &self.chain_params {
-            Some(p) => HeaderChain::with_params(p.clone(), height, header),
-            None => HeaderChain::new(self.settings.network, height, header),
-        };
+        let chain = self.chain_at_checkpoint(height, header);
         self.install_starting_chain(chain);
         self.clear_alarm("starting");
         info!(height, hash = %header.block_hash(), "checkpoint set; following the chain from here");

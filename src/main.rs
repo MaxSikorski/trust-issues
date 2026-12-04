@@ -51,6 +51,22 @@ struct Cli {
         hide_env_values = true
     )]
     rpc_bind: Option<String>,
+    /// Publish raw blocks on this private TCP endpoint
+    #[arg(
+        long,
+        global = true,
+        env = "TRUST_ISSUES_ZMQ_PUB_RAW_BLOCK",
+        hide_env_values = true
+    )]
+    zmq_pub_raw_block: Option<String>,
+    /// Publish raw transactions on this private TCP endpoint
+    #[arg(
+        long,
+        global = true,
+        env = "TRUST_ISSUES_ZMQ_PUB_RAW_TX",
+        hide_env_values = true
+    )]
+    zmq_pub_raw_tx: Option<String>,
     /// Enable the Electrum TCP listener at this address, e.g. 127.0.0.1:50001
     #[arg(
         long,
@@ -185,6 +201,8 @@ fn load(cli: &Cli, matches: &ArgMatches) -> Result<Config> {
         network: cli.network.clone(),
         tor_socks: cli.tor_socks.clone(),
         rpc_bind: cli.rpc_bind.clone(),
+        zmq_pub_raw_block: cli.zmq_pub_raw_block.clone(),
+        zmq_pub_raw_tx: cli.zmq_pub_raw_tx.clone(),
         electrum_bind: cli.electrum_bind.clone(),
         electrum_headers_from: cli.electrum_headers_from.clone(),
         data_dir: cli.data_dir.clone(),
@@ -201,6 +219,15 @@ fn load(cli: &Cli, matches: &ArgMatches) -> Result<Config> {
 fn print_config(cfg: &Config) {
     println!("network: {}", cfg.network);
     println!("rpc_bind: {}", cfg.rpc_bind);
+    for (key, addr) in [
+        ("zmq_pub_raw_block", cfg.zmq_pub_raw_block),
+        ("zmq_pub_raw_tx", cfg.zmq_pub_raw_tx),
+    ] {
+        match addr {
+            Some(addr) => println!("{key}: tcp://{addr}"),
+            None => println!("{key}: off"),
+        }
+    }
     match cfg.electrum_bind {
         Some(addr) => println!("electrum_bind: {addr}"),
         None => println!("electrum_bind: off"),
@@ -682,6 +709,7 @@ async fn main() -> Result<()> {
         Arc::new(SystemClock),
     ));
 
+    trust_issues::zmq::start(&node, &cfg).await?;
     node.enable_broadcast_drains(tokio::runtime::Handle::current());
     let cookie_password = start_cookie(&cfg.data_dir, cookie_entropy)?;
 

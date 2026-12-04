@@ -748,6 +748,8 @@ enum SpendCheck {
 
 pub struct Node {
     #[cfg(feature = "server")]
+    pub(crate) zmq: std::sync::OnceLock<crate::zmq::Publisher>,
+    #[cfg(feature = "server")]
     pub(crate) electrum_connections: Mutex<crate::electrum::Connections>,
     #[cfg(feature = "server")]
     pub(crate) subscription_slots: Arc<tokio::sync::Semaphore>,
@@ -1134,6 +1136,8 @@ impl Node {
             .collect();
         let started_at = clock.now();
         Self {
+            #[cfg(feature = "server")]
+            zmq: Default::default(),
             #[cfg(feature = "server")]
             electrum_connections: Default::default(),
             #[cfg(feature = "server")]
@@ -2791,10 +2795,26 @@ impl Node {
             let new_headers = headers
                 .last()
                 .is_some_and(|h| !chain.contains(&h.block_hash()));
+            #[cfg(feature = "server")]
+            let old_tip = chain.tip_height();
             let result = chain.connect(&headers, now);
-            if result.as_ref().is_ok_and(|c| c.new_best) {
+            if let Ok(change) = &result
+                && change.new_best
+            {
                 #[cfg(feature = "server")]
-                self.pin_recent_blocks(&chain);
+                {
+                    self.pin_recent_blocks(&chain);
+                    if let Some(publisher) = self.zmq.get() {
+                        // Enqueue in commit order. Only hashes cross the chain lock.
+                        let fork = old_tip - change.reorg_depth;
+                        let tip = chain.tip_height();
+                        let first =
+                            (fork + 1).max(tip.saturating_sub(crate::zmq::MAX_CATCH_UP_BLOCKS - 1));
+                        for height in first..=tip {
+                            publisher.connected(chain.hash_at(height).expect("best chain height"));
+                        }
+                    }
+                }
                 self.update_watches(&chain);
             }
             (result, new_headers)
@@ -4391,6 +4411,10 @@ impl Node {
                 return Ok(txid);
             }
             starting.remove(&txid);
+            #[cfg(feature = "server")]
+            if let Some(publisher) = self.zmq.get() {
+                publisher.accepted(&hex);
+            }
         }
         pending.insert(
             txid,

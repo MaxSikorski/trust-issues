@@ -8,6 +8,10 @@ tor_socks = "127.0.0.1:9050"
 rpc_bind = "127.0.0.1:38332"
 data_dir = ".data/signet"
 
+# Optional bitcoind ZMQ notifications. These are the RaspiBlitz signet ports.
+# zmq_pub_raw_block = "tcp://127.0.0.1:23332"
+# zmq_pub_raw_tx = "tcp://127.0.0.1:23333"
+
 # Optional Electrum TCP listener. For a trusted home LAN, use the node's private LAN IP.
 # electrum_bind = "127.0.0.1:50001"
 

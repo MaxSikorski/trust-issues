@@ -738,8 +738,9 @@ fn validate_address(network: Network, input: &str) -> Value {
 
 fn warnings(node: &Node) -> String {
     node.alarms()
-        .values()
-        .map(|a| a.message.clone())
+        .iter()
+        .filter(|(code, _)| !crate::node::STATUS_ONLY_ALARMS.contains(&code.as_str()))
+        .map(|(_, a)| a.message.clone())
         .collect::<Vec<_>>()
         .join("; ")
 }

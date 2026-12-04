@@ -205,6 +205,10 @@ pub const RPC_IN_WARMUP: i32 = -28;
 
 const ALREADY_CONFIRMED_MESSAGE: &str = "Transaction outputs already in utxo set";
 
+/// Alarms shown on /status but kept out of the RPC `warnings` field that LND and
+/// Core Lightning read: notes that are on much of the time on a healthy node.
+pub const STATUS_ONLY_ALARMS: &[&str] = &["fee-two-sources"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AlarmLevel {
     Warning,
@@ -301,7 +305,7 @@ struct SourceState {
     last_matched_step: Option<(u32, BlockHash)>,
     behind_since: Option<u64>,
     lagging: bool,
-    fees: Option<FeeMap>,
+    fees: Option<Arc<FeeMap>>,
     fees_at: u64,
     /// How long this source took over its last walk-back header, not
     /// counting waits for its own request budget (see [`Node::walk_back`]).
@@ -472,9 +476,13 @@ struct Pending {
     // A disconnect or expiry calls for a POST even if the index says confirmed.
     resend: Option<ResendRound>,
     last_seen: usize,
+    // Presence misses per source since it last served the transaction. The
+    // value counts accepted re-sends, so repeated refusals alone don't warn.
+    missed: BTreeMap<usize, u32>,
     hex: Arc<str>,
     posts: Arc<BroadcastPosts>,
     first_sent: u64,
+    unseen_since: u64,
     last_check: u64,
     checks: u32,
 }
@@ -484,6 +492,15 @@ struct ResendRound {
     final_send: bool,
     answered: BTreeSet<usize>,
     last_attempt: Option<u64>,
+}
+
+enum BroadcastSighting {
+    Held,
+    Unverified,
+    Missing {
+        accepted: bool,
+        already_confirmed: bool,
+    },
 }
 
 struct BroadcastSends {
@@ -619,6 +636,36 @@ enum PostAnswer {
     WrongTxid,
 }
 
+struct FeeDiagnostics {
+    targets: BTreeMap<u16, fees::Decision>,
+    warnings: [(&'static str, Option<String>); 3],
+}
+
+#[derive(Default)]
+struct FeeSummaries {
+    map: HashMap<BlockHash, Option<fees::BlockSummary>>,
+    order: VecDeque<BlockHash>,
+}
+
+impl FeeSummaries {
+    fn insert(&mut self, hash: BlockHash, summary: Option<fees::BlockSummary>) {
+        // Keep a catch-up batch and competing branches independently of raw-body eviction.
+        const CAPACITY: usize = 4096;
+        // Two downloads of the same block can both arrive: keep the first.
+        if self.map.contains_key(&hash) {
+            return;
+        }
+        while self.order.len() >= CAPACITY {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&old);
+        }
+        self.map.insert(hash, summary);
+        self.order.push_back(hash);
+    }
+}
+
 #[derive(Default)]
 struct BlockCache {
     map: HashMap<BlockHash, Arc<Vec<u8>>>,
@@ -724,6 +771,7 @@ pub struct Node {
     #[cfg(feature = "server")]
     shutdown_requested: tokio::sync::watch::Sender<bool>,
     blocks: Mutex<BlockCache>,
+    fee_summaries: Mutex<FeeSummaries>,
     #[cfg(feature = "server")]
     recent_changed: std::sync::OnceLock<tokio::sync::Notify>,
     pending: Mutex<BTreeMap<Txid, Pending>>,
@@ -1110,6 +1158,7 @@ impl Node {
             #[cfg(feature = "server")]
             shutdown_requested: tokio::sync::watch::Sender::new(false),
             blocks: Mutex::new(BlockCache::default()),
+            fee_summaries: Mutex::default(),
             #[cfg(feature = "server")]
             recent_changed: Default::default(),
             pending: Mutex::new(BTreeMap::new()),
@@ -1913,7 +1962,35 @@ impl Node {
     }
 
     pub fn alarms(&self) -> BTreeMap<String, Alarm> {
-        let alarms = lock(&self.alarms).clone();
+        let now = self.clock.now();
+        let band = self.fee_band(&self.read_chain(), now);
+        let (_, maps) = self.fee_maps(now);
+        self.alarms_with_fees(&self.fee_diagnostics(&maps, &band))
+    }
+
+    fn apply_fee_warnings(&self, alarms: &mut BTreeMap<String, Alarm>, fees: &FeeDiagnostics) {
+        for &(code, ref message) in &fees.warnings {
+            if let Some(message) = message {
+                alarms
+                    .entry(code.to_owned())
+                    .and_modify(|a| a.message.clone_from(message))
+                    .or_insert_with(|| Alarm {
+                        level: AlarmLevel::Warning,
+                        since: self.clock.now(),
+                        message: message.clone(),
+                    });
+            } else {
+                alarms.remove(code);
+            }
+        }
+    }
+
+    fn alarms_with_fees(&self, fees: &FeeDiagnostics) -> BTreeMap<String, Alarm> {
+        let alarms = {
+            let mut alarms = lock(&self.alarms);
+            self.apply_fee_warnings(&mut alarms, fees);
+            alarms.clone()
+        };
         #[cfg(feature = "server")]
         let alarms = {
             let mut alarms = alarms;
@@ -2084,9 +2161,9 @@ impl Node {
     ///   saved checkpoint is proven again exactly like a fresh bootstrap
     ///   (two sources name it at its height, its proof of work, and on
     ///   signet its block, signature and BIP34 height);
-    /// - a saved chain more than [`SAVED_STALE_SECS`] old isn't kept: with
-    ///   no pin that's a fresh bootstrap, with one only the checkpoint and
-    ///   the walk are kept;
+    /// - a tip more than [`SAVED_STALE_SECS`] old triggers a fresh bootstrap
+    ///   that can reuse its hash-linked ancestors. With a pin we keep the
+    ///   checkpoint and its walk;
     /// - every header is checked again (see [`Node::restore_chain`]), and
     ///   the best chain is kept only if its tip's block is proven against
     ///   its header (and on signet signed): the signer never builds on a
@@ -2095,24 +2172,36 @@ impl Node {
     /// - until two sources' tips are seen on our chain we don't report
     ///   "synced", so a saved branch they've left can't pass for current.
     async fn restore(&self, s: crate::state::SavedState) -> Result<(), Restore> {
-        let discard = |why: String| Err(Restore::Discard(why));
+        let mut s = s;
+        let tip_time = s.best.last().unwrap_or(&s.base).time;
+        let stale = self.clock.now().saturating_sub(u64::from(tip_time)) > SAVED_STALE_SECS;
         if self.settings.checkpoint.is_none() {
+            if stale {
+                let (height, header) = match self.bootstrap_checkpoint().await {
+                    Ok(checkpoint) => checkpoint,
+                    Err(why) => return Err(Restore::TryLater(Box::new(s), why)),
+                };
+                let mut chain = self.chain_at_checkpoint(height, header);
+                // The wallet floor first: with it the walk isn't "done" yet,
+                // so the saved headers are kept until the walk reaches them.
+                if let Some(floor) = self.settings.electrum_headers_from {
+                    chain.set_walk_floor(floor);
+                }
+                match self.restore_chain(&s) {
+                    Ok(saved) => chain.reuse_ancestors(saved),
+                    Err(why) => self.discard_saved_state(&why),
+                }
+                self.install_starting_chain(chain);
+                self.clear_alarm("starting");
+                info!(height, "fresh checkpoint after a stale saved tip");
+                return Ok(());
+            }
             match self.reprove_saved_base(&s).await {
                 Ok(()) => {}
                 Err(Reprove::TooFew(why)) => return Err(Restore::TryLater(Box::new(s), why)),
-                Err(Reprove::Refused(why)) => return discard(why),
+                Err(Reprove::Refused(why)) => return Err(Restore::Discard(why)),
             }
-        }
-        let mut s = s;
-        let now = self.clock.now();
-        let tip_time = s.best.last().unwrap_or(&s.base).time;
-        if now.saturating_sub(u64::from(tip_time)) > SAVED_STALE_SECS {
-            if self.settings.checkpoint.is_none() {
-                return discard(format!(
-                    "the saved tip is {} days old; bootstrapping afresh",
-                    now.saturating_sub(u64::from(tip_time)) / 86_400
-                ));
-            }
+        } else if stale {
             s.best.clear();
         }
         let mut chain = self.restore_chain(&s).map_err(Restore::Discard)?;
@@ -2217,10 +2306,7 @@ impl Node {
         if !derive_target(s.base.bits, &params).is_some_and(|t| s.base.validate_pow(t).is_ok()) {
             return Err("the saved checkpoint fails its proof of work".into());
         }
-        let mut chain = match &self.chain_params {
-            Some(p) => HeaderChain::with_params(p.clone(), s.base_height, s.base),
-            None => HeaderChain::new(self.settings.network, s.base_height, s.base),
-        };
+        let mut chain = self.chain_at_checkpoint(s.base_height, s.base);
         let expected = u32::try_from(s.best.len())
             .ok()
             .and_then(|n| s.base_height.checked_add(n))
@@ -2269,13 +2355,24 @@ impl Node {
                 needs_restore_check: true,
                 resend: None,
                 last_seen: 0,
+                missed: Default::default(),
                 confirmation: None,
                 hex: b.raw.to_lower_hex_string().into(),
                 posts: Default::default(),
                 first_sent: b.first_sent,
+                // Not saved: after a restart the not-seen clock starts again, and
+                // the restore check decides before any alarm.
+                unseen_since: self.now(),
                 last_check: b.last_check,
                 checks: b.checks,
             });
+        }
+    }
+
+    fn chain_at_checkpoint(&self, height: u32, header: Header) -> HeaderChain {
+        match &self.chain_params {
+            Some(p) => HeaderChain::with_params(p.clone(), height, header),
+            None => HeaderChain::new(self.settings.network, height, header),
         }
     }
 
@@ -2351,6 +2448,9 @@ impl Node {
         p.resend = Some(ResendRound::default());
         p.last_seen = 0;
         p.next_check = self.now();
+        // A reorg starts the not-seen clock again: the explorers had it mined.
+        p.unseen_since = self.now();
+        p.missed.clear();
     }
 
     /// Check every source's network, then settle on a checkpoint. Safe to
@@ -2384,10 +2484,7 @@ impl Node {
             Some((h, hash)) => (h, self.fetch_checkpoint_header(h, hash).await?),
             None => self.bootstrap_checkpoint().await?,
         };
-        let chain = match &self.chain_params {
-            Some(p) => HeaderChain::with_params(p.clone(), height, header),
-            None => HeaderChain::new(self.settings.network, height, header),
-        };
+        let chain = self.chain_at_checkpoint(height, header);
         self.install_starting_chain(chain);
         self.clear_alarm("starting");
         info!(height, hash = %header.block_hash(), "checkpoint set; following the chain from here");
@@ -3396,7 +3493,13 @@ impl Node {
         };
 
         match verify_block_for(self.settings.network, &raw, hash) {
-            Ok(_) => {
+            Ok(block) => {
+                // The download turn serializes inserts for this hash. Compute weight
+                // outside the cache lock so a large body does not hold up status.
+                if !lock(&self.fee_summaries).map.contains_key(&hash) {
+                    let summary = fees::BlockSummary::from_block(&block);
+                    lock(&self.fee_summaries).insert(hash, summary);
+                }
                 let raw = Arc::new(raw);
                 lock(&self.blocks).insert(hash, raw.clone());
                 Fetched::Verified(raw)
@@ -3568,7 +3671,7 @@ impl Node {
                 && !map.is_empty()
             {
                 let mut st = lock(&self.sources[i].state);
-                st.fees = Some(map);
+                st.fees = Some(Arc::new(map));
                 st.fees_at = at;
                 answered += 1;
             }
@@ -3576,7 +3679,7 @@ impl Node {
         // Nobody answered and what we have is old: keep serving it (better
         // than no fee at all), but say so.
         let now = self.clock.now();
-        let newest = self.newest_fee_quote();
+        let (newest, maps) = self.fee_maps(now);
         if answered == 0 && newest.is_none_or(|at| now.saturating_sub(at) > FEE_MAX_AGE_SECS) {
             self.set_alarm(
                 "fee-stale",
@@ -3587,72 +3690,127 @@ impl Node {
         } else if answered > 0 {
             self.clear_alarm("fee-stale");
         }
-        // Check every time-critical target: LND's justice transaction asks for
-        // 2 blocks, its sweeps for their deadline.
-        let split = (1..=fees::URGENT_TARGET)
-            .map(|t| (t, self.fee_values(t)))
-            .find(|(_, v)| fees::disagree(v));
-        if let Some((target, values)) = split {
-            self.set_alarm(
-                "fee-disagreement",
-                AlarmLevel::Warning,
-                format!("sources' fee estimates for {target} blocks differ by more than 2x: {values:?} sat/vB; urgent sends use the highest (with 3 or more sources, capped at 2x the next)"),
-            );
-        } else {
-            self.clear_alarm("fee-disagreement");
-        }
-        // One quote left can't be cross-checked; say so instead of going quiet.
-        let alone = (1..=fees::URGENT_TARGET).find(|&t| self.fee_values(t).len() == 1);
-        if let Some(target) = alone {
-            self.set_alarm(
-                "fee-single-source",
-                AlarmLevel::Warning,
-                format!("only one source has a recent fee estimate for {target} blocks; it can't be cross-checked"),
-            );
-        } else {
-            self.clear_alarm("fee-single-source");
-        }
+        let band = self.fee_band(&self.read_chain(), now);
+        let diagnostics = self.fee_diagnostics(&maps, &band);
+        self.apply_fee_warnings(&mut lock(&self.alarms), &diagnostics);
         answered
     }
 
-    /// When the newest fee quote from any source arrived, usable or not: a
-    /// source set aside doesn't make older quotes fresh again.
-    fn newest_fee_quote(&self) -> Option<u64> {
-        self.sources
-            .iter()
-            .filter_map(|h| {
-                let st = lock(&h.state);
-                st.fees.as_ref().map(|_| st.fees_at)
-            })
-            .max()
+    /// Keep the newest timestamp even when that source has since been quarantined.
+    fn fee_maps(&self, now: u64) -> (Option<u64>, Vec<Arc<FeeMap>>) {
+        let mut newest = None;
+        let mut maps = Vec::new();
+        for source in &self.sources {
+            let st = lock(&source.state);
+            if let Some(map) = &st.fees {
+                newest = Some(newest.unwrap_or(0).max(st.fees_at));
+                if st.genesis_ok == Some(true) && st.bad_until <= now {
+                    maps.push((st.fees_at, map.clone()));
+                }
+            }
+        }
+        let eligible = maps
+            .into_iter()
+            .filter(|(at, _)| newest.unwrap_or(0).saturating_sub(*at) <= FEE_MAX_AGE_SECS)
+            .map(|(_, map)| map)
+            .collect();
+        (newest, eligible)
     }
 
-    fn fee_values(&self, target: u16) -> Vec<f64> {
-        let now = self.clock.now();
-        let Some(newest) = self.newest_fee_quote() else {
-            return Vec::new();
+    fn fee_band(&self, chain: &HeaderChain, now: u64) -> fees::FeeBand {
+        let tip = chain.tip_height();
+        let first = tip
+            .saturating_sub(fees::BAND_HEIGHTS - 1)
+            .max(chain.base_height())
+            .max(1);
+        let cache = lock(&self.fee_summaries);
+        let rows = (first..=tip).map(|height| {
+            let hash = chain.hash_at(height).expect("best-chain height");
+            let time = chain.header(&hash).expect("best-chain header").time;
+            (
+                height,
+                u64::from(time),
+                cache.map.get(&hash).copied().flatten(),
+            )
+        });
+        fees::band(
+            self.settings.network,
+            now,
+            chain.tip_header().time.into(),
+            rows,
+        )
+    }
+
+    fn fee_decision(&self, maps: &[Arc<FeeMap>], target: u16, p75: Option<f64>) -> fees::Decision {
+        let values: Vec<_> = maps
+            .iter()
+            .filter_map(|map| fees::pick(map, target))
+            .collect();
+        fees::decision(&values, target, self.settings.fee_ceiling_sat_vb, p75)
+    }
+
+    fn fee_diagnostics(&self, maps: &[Arc<FeeMap>], band: &fees::FeeBand) -> FeeDiagnostics {
+        let decision = |t| self.fee_decision(maps, t, band.p75);
+        let targets: BTreeMap<_, _> = (1..=fees::URGENT_TARGET)
+            .chain([12, 144])
+            .map(|t| (t, decision(t)))
+            .collect();
+        let urgent = || targets.range(..=fees::URGENT_TARGET);
+        let two: Vec<_> = urgent()
+            .filter(|(_, d)| d.quotes == 2)
+            .map(|(t, _)| t.to_string())
+            .collect();
+        let alone = urgent().find(|(_, d)| d.quotes == 1).map(|(t, _)| {
+            format!("only one source has a recent fee estimate for {t} blocks; it can't be cross-checked")
+        });
+        let message = |t: u16, d: &fees::Decision| {
+            let band_detail = band.p75.map_or_else(
+                || "no fee band yet, so the 50 sat/vB policy floor".into(),
+                |p| format!("fee band P75 {p:.1} sat/vB"),
+            );
+            let rule = if d.quotes == 2 {
+                format!(
+                    " (two-source rule would serve {}, {band_detail})",
+                    d.proposed.unwrap()
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "sources' fee estimates differ by more than 2x for {t} blocks: lowest {:?}, highest {:?} sat/vB from {} sources; serving {}{rule}",
+                d.low.unwrap(),
+                d.high.unwrap(),
+                d.quotes,
+                d.served.unwrap(),
+            )
         };
-        (0..self.sources.len())
-            .filter(|&i| self.usable(i, now))
-            .filter_map(|i| {
-                let st = lock(&self.sources[i].state);
-                if newest.saturating_sub(st.fees_at) > FEE_MAX_AGE_SECS {
-                    return None;
-                }
-                st.fees.as_ref().and_then(|m| fees::pick(m, target))
-            })
-            // A zero or broken figure isn't an opinion (and isn't a second one).
-            .filter(|f| f.is_finite() && *f > 0.0)
-            .collect()
+        // Only the time-critical targets, as before: slow targets often differ
+        // by 2x between explorers and that isn't worth a warning.
+        let split = urgent()
+            .find(|(_, d)| d.disagreement())
+            .map(|(&t, d)| message(t, d));
+        FeeDiagnostics {
+            targets,
+            warnings: [
+                (
+                    "fee-two-sources",
+                    (!two.is_empty()).then(|| {
+                        format!(
+                            "exactly two fee quotes contribute for targets {}",
+                            two.join(", ")
+                        )
+                    }),
+                ),
+                ("fee-single-source", alone),
+                ("fee-disagreement", split),
+            ],
+        }
     }
 
     /// Our fee estimate in sat/vB for `target` blocks, if any source gave one.
     pub fn estimate_fee(&self, target: u16) -> Option<f64> {
-        fees::aggregate(
-            &self.fee_values(target),
-            target,
-            self.settings.fee_ceiling_sat_vb,
-        )
+        let (_, maps) = self.fee_maps(self.clock.now());
+        self.fee_decision(&maps, target, None).served
     }
 
     // ---------- chain questions ----------
@@ -4182,6 +4340,10 @@ impl Node {
         let now = self.now();
         let mut next_check = now.saturating_add(BROADCAST_FIRST_CHECK_SECS);
         let mut resend = None;
+        let mut unseen_since = now;
+        let mut last_seen = 0;
+        let mut missed = BTreeMap::new();
+        let mut renewed = false;
         if submission
             < posts
                 .last_submission
@@ -4200,15 +4362,20 @@ impl Node {
                 }
                 return Ok(txid);
             }
-            // A renewal cannot discharge the mandatory disconnect POSTs.
-            if p.hex == hex && p.resend.as_ref().is_some_and(|r| !r.final_send) {
-                p.first_sent = now;
-                self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
-                return Ok(txid);
-            }
-            // Keep the first check due even if a sweeper keeps renewing.
-            if p.checks == 0 && p.hex == hex && p.claim.try_lock().is_some() {
-                next_check = next_check.min(p.next_check);
+            renewed = p.hex == hex;
+            if renewed {
+                // A renewal cannot discharge the mandatory disconnect POSTs.
+                if p.resend.as_ref().is_some_and(|r| !r.final_send) {
+                    p.first_sent = now;
+                    return Ok(txid);
+                }
+                // Keep the first check due even if a sweeper keeps renewing.
+                if p.checks == 0 && p.claim.try_lock().is_some() {
+                    next_check = next_check.min(p.next_check);
+                }
+                unseen_since = p.unseen_since;
+                last_seen = p.last_seen;
+                missed = std::mem::take(&mut p.missed);
             }
             resend = p.resend.take().filter(|r| !r.final_send);
             // A replacement witness needs its own mandatory POSTs.
@@ -4233,16 +4400,21 @@ impl Node {
                 next_check,
                 needs_restore_check: false,
                 resend,
-                last_seen: 0,
+                last_seen,
+                missed,
                 confirmation: None,
                 hex,
                 posts,
                 first_sent: now,
+                unseen_since,
                 last_check: now,
                 checks: 0,
             },
         );
-        self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+        if !renewed {
+            self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+            self.clear_alarm(&format!("broadcast-forgotten:{txid}"));
+        }
         self.clear_alarm(&format!("broadcast-gave-up:{txid}"));
         Ok(txid)
     }
@@ -4338,6 +4510,11 @@ impl Node {
             .await;
         match result {
             Err(SourceError::BroadcastRejected {
+                status: 500..=599,
+                code,
+                reason,
+            }) => PostAnswer::Unavailable(rejection_rpc_error(code, reason)),
+            Err(SourceError::BroadcastRejected {
                 status,
                 code,
                 reason,
@@ -4383,13 +4560,13 @@ impl Node {
             if p.confirmation.is_some() {
                 continue;
             }
-            let age = now.saturating_sub(p.first_sent);
-            if p.last_seen < MIN_AGREEING && age >= BROADCAST_ALARM_SECS {
-                self.broadcast_alarm(txid, p.last_seen, age);
+            let unseen_age = now.saturating_sub(p.unseen_since);
+            if p.last_seen < MIN_AGREEING && unseen_age >= BROADCAST_ALARM_SECS {
+                self.broadcast_alarm(txid, p.last_seen, unseen_age);
             }
             if ready
                 && !p.needs_restore_check
-                && age >= BROADCAST_GIVE_UP_SECS
+                && now.saturating_sub(p.first_sent) >= BROADCAST_GIVE_UP_SECS
                 && p.resend.as_ref().is_none_or(|r| !r.final_send)
             {
                 p.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
@@ -4470,7 +4647,8 @@ impl Node {
         let ready = self.is_ready();
         let checks = join_all(
             status_sources
-                .into_iter()
+                .iter()
+                .copied()
                 .map(|i| self.check_broadcast_source(i, txid, generation, &hex, &posts, ready)),
         );
         let resends = self.send_broadcast(txid, &hex, &posts, &resend);
@@ -4482,6 +4660,34 @@ impl Node {
         else {
             return;
         };
+        let checked = sightings.iter().any(Option::is_some);
+        let mut seen = sends.accepted;
+        for (i, sighting) in status_sources.into_iter().zip(sightings) {
+            match sighting {
+                Some(BroadcastSighting::Held) => {
+                    p.missed.remove(&i);
+                    seen += 1;
+                }
+                Some(BroadcastSighting::Missing {
+                    accepted,
+                    already_confirmed,
+                }) => {
+                    // Only an earlier re-send it took (or answered "already in the
+                    // block chain") makes this a repeat. Either answer counts once:
+                    // said again without the explorer showing us the transaction,
+                    // it's only a claim, and two liars could hide a dropped penalty.
+                    let took = accepted || already_confirmed;
+                    let repeated = p.missed.get(&i).is_some_and(|c| *c > 0);
+                    let count = p.missed.entry(i).or_default();
+                    *count = count.saturating_add(u32::from(took));
+                    seen += usize::from(took && !repeated);
+                }
+                Some(BroadcastSighting::Unverified) | None => {}
+            }
+        }
+        if checked {
+            self.broadcast_forgotten_alarm(txid, &p.missed);
+        }
         if let Some(round) = &mut p.resend {
             round.last_attempt = Some(started);
             round.answered.extend(sends.answered);
@@ -4496,6 +4702,7 @@ impl Node {
                 lock(&self.starting_posts).insert(txid, Arc::downgrade(&p.posts));
                 pending.remove(&txid);
                 self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+                self.clear_alarm(&format!("broadcast-forgotten:{txid}"));
                 if sends.accepted == 0 {
                     self.set_alarm(&format!("broadcast-gave-up:{txid}"), AlarmLevel::Warning,
                         format!("gave up broadcasting transaction {txid} after 14 days; no source accepted the final send"));
@@ -4508,20 +4715,34 @@ impl Node {
                 return;
             }
         }
-        if sightings.iter().all(Option::is_none) {
+        if !checked {
             return;
         }
-        let seen = sends.accepted
-            + sightings
-                .iter()
-                .filter(|known| **known == Some(true))
-                .count();
         p.checks = p.checks.saturating_add(1);
         p.last_check = started;
         p.next_check = started.saturating_add(BROADCAST_RECHECK_SECS);
         p.needs_restore_check = !ready;
+        // The not-seen clock: while enough explorers hold it, it keeps
+        // moving; the first check that finds too few starts it there. Until
+        // five minutes have passed it looks again every minute, so a short
+        // outage clears before the alarm, and an explorer that really
+        // dropped it is caught within five minutes.
+        if seen >= MIN_AGREEING {
+            p.unseen_since = started;
+        } else {
+            if p.last_seen >= MIN_AGREEING {
+                p.unseen_since = started;
+            }
+            // With fewer explorers than that, looking again can't change
+            // the answer: keep the normal pace (be polite).
+            if self.sources.len() >= MIN_AGREEING
+                && started.saturating_sub(p.unseen_since) < BROADCAST_ALARM_SECS
+            {
+                p.next_check = started.saturating_add(BROADCAST_FIRST_CHECK_SECS);
+            }
+        }
         p.last_seen = seen;
-        self.broadcast_alarm(txid, seen, self.now().saturating_sub(p.first_sent));
+        self.broadcast_alarm(txid, seen, self.now().saturating_sub(p.unseen_since));
     }
 
     /// A txid proof alone cannot identify the mined witness. Take the bytes
@@ -4564,8 +4785,10 @@ impl Node {
         } else {
             p.confirmation = Some(block);
             p.needs_restore_check = false;
+            p.missed.clear();
         }
         self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
+        self.clear_alarm(&format!("broadcast-forgotten:{txid}"));
     }
 
     fn broadcast_alarm(&self, txid: Txid, seen: usize, age: u64) {
@@ -4584,6 +4807,25 @@ impl Node {
         }
     }
 
+    fn broadcast_forgotten_alarm(&self, txid: Txid, missed: &BTreeMap<usize, u32>) {
+        let code = format!("broadcast-forgotten:{txid}");
+        let messages: Vec<_> = missed
+            .iter()
+            .filter(|(_, count)| **count >= 2)
+            .map(|(&i, count)| {
+                format!(
+                    "{} keeps dropping transaction {txid}; re-sent {count} times",
+                    self.name(i)
+                )
+            })
+            .collect();
+        if messages.is_empty() {
+            self.clear_alarm(&code);
+        } else {
+            self.set_alarm(&code, AlarmLevel::Warning, messages.join("\n"));
+        }
+    }
+
     async fn check_broadcast_source(
         &self,
         i: usize,
@@ -4592,11 +4834,10 @@ impl Node {
         hex: &Arc<str>,
         posts: &BroadcastPosts,
         ready: bool,
-    ) -> Option<bool> {
-        match self.tx_status(i, txid).await {
-            Ok(st) => {
+    ) -> Option<BroadcastSighting> {
+        let presence = match self.tx_status(i, txid).await {
+            Ok(st) if st.confirmed => {
                 if ready
-                    && st.confirmed
                     && let Some(block) = st.block_hash
                     && self.read_chain().is_best(&block)
                     && let Ok(raw) = Vec::<u8>::from_hex(hex)
@@ -4604,8 +4845,36 @@ impl Node {
                     && let Some(tx) = self.transaction_in_block(i, txid, block).await
                 {
                     self.record_confirmation(txid, generation, block, tx);
+                    return Some(BroadcastSighting::Held);
                 }
-                Some(true)
+                // A "confirmed" we couldn't prove (not ready yet, a block off
+                // our best chain, no valid proof) is only a claim: two lying
+                // explorers could otherwise hide the not-seen alarm. Check
+                // that it really has our transaction instead.
+                self.call(i, |s| source_raw_tx(s, txid)).await
+            }
+            // Esplora can report an unknown transaction as unconfirmed.
+            Ok(_) => self.call(i, |s| source_raw_tx(s, txid)).await,
+            Err(SourceError::NotFound) => Err(SourceError::NotFound),
+            // Unreachable for now (including a 5xx): unknown, not a "no".
+            Err(
+                SourceError::Cooling
+                | SourceError::RateLimited { .. }
+                | SourceError::Transport(_)
+                | SourceError::Http {
+                    status: 500..=599, ..
+                },
+            ) => return None,
+            Err(_) => return Some(BroadcastSighting::Unverified),
+        };
+        match presence {
+            Ok(raw) => {
+                if verify_tx(&raw, txid).is_ok() {
+                    Some(BroadcastSighting::Held)
+                } else {
+                    warn!(%txid, source = %self.name(i), "broadcast follow-up received unverifiable transaction bytes");
+                    Some(BroadcastSighting::Unverified)
+                }
             }
             Err(SourceError::NotFound) => {
                 if !lock(&self.pending)
@@ -4614,16 +4883,23 @@ impl Node {
                 {
                     return None;
                 }
-                let accepted = self.send_broadcast(txid, hex, posts, &[i]).await.accepted;
-                if accepted > 0 {
+                let sends = self.send_broadcast(txid, hex, posts, &[i]).await;
+                if sends.accepted > 0 {
                     info!(%txid, source = %self.name(i), "re-sent broadcast to a source that didn't have it");
                 }
-                Some(accepted > 0)
+                // "Already in the block chain" means its node has it mined
+                // even if its index hasn't caught up.
+                Some(BroadcastSighting::Missing {
+                    accepted: sends.accepted > 0,
+                    already_confirmed: sends.already_confirmed > 0,
+                })
             }
-            Err(
-                SourceError::Cooling | SourceError::RateLimited { .. } | SourceError::Transport(_),
-            ) => None,
-            Err(_) => Some(false),
+            // A garbled body is an answer, and not our transaction: it doesn't
+            // count as holding it (and can't stall the follow-up forever).
+            Err(SourceError::Invalid(_)) => Some(BroadcastSighting::Unverified),
+            // The status read answered; a failed second read (a 5xx, a cut
+            // connection) says nothing either way.
+            Err(_) => None,
         }
     }
 
@@ -4680,10 +4956,10 @@ impl Node {
 
     /// Login failures belong only on authenticated status, outside the chain
     /// warnings returned by bitcoind-compatible RPC methods.
-    fn status_alarms(&self) -> BTreeMap<String, Alarm> {
+    fn status_alarms(&self, fees: &FeeDiagnostics) -> BTreeMap<String, Alarm> {
         #[cfg(feature = "server")]
         {
-            let mut alarms = self.alarms();
+            let mut alarms = self.alarms_with_fees(fees);
             if let Some(since) = lock(&self.rpc_login_failures).active_since(Instant::now()) {
                 alarms.insert(
                     "rpc-login-failures".into(),
@@ -4697,19 +4973,21 @@ impl Node {
             alarms
         }
         #[cfg(not(feature = "server"))]
-        self.alarms()
+        self.alarms_with_fees(fees)
     }
 
     pub fn status(&self) -> Value {
         let now = self.clock.now();
-        let (tip_height, tip_hash, base, proven_from, wanted_from) = {
+        let (tip_height, tip_hash, tip_age, base, proven_from, wanted_from, band) = {
             let c = self.read_chain();
             (
                 c.tip_height(),
                 c.tip_hash(),
+                now.saturating_sub(c.tip_header().time.into()),
                 c.base_height(),
                 c.headers_proven_from(),
                 self.settings.electrum_headers_from.map(|_| c.walk_floor()),
+                self.fee_band(&c, now),
             )
         };
         let sources: Vec<Value> = (0..self.sources.len())
@@ -4730,8 +5008,15 @@ impl Node {
                 })
             })
             .collect();
+        let (_, maps) = self.fee_maps(now);
+        let diagnostics = self.fee_diagnostics(&maps, &band);
+        let targets: BTreeMap<_, _> = [1, 2, 3, 6, 12]
+            .into_iter()
+            .map(|t| (t, &diagnostics.targets[&t]))
+            .collect();
+        let counts = json!({"positive":band.positive,"zero":band.zero,"empty":band.empty,"missing":band.missing});
         let alarms: Vec<Value> = self
-            .status_alarms()
+            .status_alarms(&diagnostics)
             .into_iter()
             .map(|(code, a)| json!({"code": code, "level": format!("{:?}", a.level).to_lowercase(), "message": a.message, "since": a.since}))
             .collect();
@@ -4742,17 +5027,21 @@ impl Node {
             "checkpoint_height": base,
             "headers_proven_from": proven_from,
             "headers_wanted_from": wanted_from,
-            "tip": { "height": tip_height, "hash": tip_hash.to_string(), "age_secs": self.tip_age() },
+            "tip": { "height": tip_height, "hash": tip_hash.to_string(), "age_secs": tip_age },
             "healthy_sources": self.healthy_count(),
             "sources": sources,
             "alarms": alarms,
             "unsupported_rpc_methods": lock(&self.unsupported_rpc).iter().cloned().collect::<Vec<_>>(),
             "pending_broadcasts": self.our_mempool().iter().map(|(t, _)| t.to_string()).collect::<Vec<_>>(),
+            "fee_band": band.p75.map(|p75| json!({"p25":band.p25,"p75":p75,"counts":counts})),
+            "fee_band_reason":band.reason,
+            "fee_band_counts":counts,
+            "fee_targets":targets,
             "fee_estimates_sat_vb": {
-                "2": self.estimate_fee(2),
-                "6": self.estimate_fee(6),
-                "12": self.estimate_fee(12),
-                "144": self.estimate_fee(144),
+                "2": diagnostics.targets[&2].served,
+                "6": diagnostics.targets[&6].served,
+                "12": diagnostics.targets[&12].served,
+                "144": diagnostics.targets[&144].served,
             },
         })
     }

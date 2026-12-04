@@ -2896,13 +2896,32 @@ impl Node {
                 st.last_matched_step,
             )
         };
-        let Some(mut anchor) = self.catch_up_anchor(i, our_tip, base, saved).await? else {
+        let tip_height = || self.call(i, |s| async move { s.tip_height().await });
+        let (anchor, reported_height) = match self.catch_up_anchor(i, our_tip, base, saved).await {
+            Ok(anchor) => (anchor, None),
+            Err(SourceError::NotFound) => {
+                // The first probe can land past a shorter branch's tip.
+                // Use its reported height to put the probes in range.
+                let height = tip_height().await?;
+                let first_probe = our_tip.saturating_sub(CATCH_UP_OVERLAP).max(base);
+                if height < base || height >= first_probe {
+                    return Ok(Some(CatchUpStart::Tip));
+                }
+                (
+                    self.catch_up_anchor(i, height, base, None).await?,
+                    Some(height),
+                )
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(mut anchor) = anchor else {
             // The checkpoint lookup may be stale. Finish walking by hash.
             return Ok(Some(CatchUpStart::UnmatchedCheckpoint(base)));
         };
-        let height = self
-            .call(i, |s| async move { s.tip_height().await })
-            .await?;
+        let height = match reported_height {
+            Some(height) => height,
+            None => tip_height().await?,
+        };
         for _ in 0..MAX_STORED_STEPS {
             // The height endpoint can lag the tip hash by a few blocks.
             if height <= anchor.saturating_add((MAX_WALK - SHORT_WALK) as u32) {
@@ -2935,8 +2954,10 @@ impl Node {
             Ok((self.read_chain().height_of(&hash) == Some(height)).then_some(hash))
         };
         if let Some((height, hash)) = saved {
-            if known_hash(height).await? == Some(hash) {
-                return Ok(Some(height));
+            match known_hash(height).await {
+                Ok(Some(known)) if known == hash => return Ok(Some(height)),
+                Ok(_) | Err(SourceError::NotFound) => {}
+                Err(e) => return Err(e),
             }
             lock(&self.sources[i].state).last_matched_step = None;
         }

@@ -606,6 +606,219 @@ async fn a_source_that_forgets_a_broadcast_gets_it_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_long_held_broadcast_survives_one_check_where_explorers_are_busy() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let code = format!("broadcast-not-seen:{}", pair.tx.compute_txid());
+    // Held by both for an hour of checks (and renewals).
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    for _ in 0..6 {
+        pair.clock.advance(BROADCAST_RECHECK_SECS);
+        pair.send().await;
+        pair.node.recheck_broadcasts().await;
+    }
+    assert!(!has_alarm(&pair.node, &code));
+    // One check where bob is cooling: alice alone holds it this round.
+    pair.b
+        .with(|s| s.fail = Some(SourceError::Transport("busy".into())));
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(
+        !has_alarm(&pair.node, &code),
+        "seen by two minutes ago: one busy round isn't five minutes unseen"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_already_in_the_chain_claims_dont_hide_a_dropped_broadcast() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    // Both drop it and then claim "already in the block chain" to every
+    // re-send, but neither ever shows it to us and it never confirms.
+    for s in [&pair.a, &pair.b] {
+        s.with(|st| {
+            st.mempool.clear();
+            st.reject_body = Some("Transaction outputs already in utxo set".into());
+        });
+    }
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(
+        !has_alarm(&pair.node, &format!("broadcast-not-seen:{txid}")),
+        "the first claim counts (an index can lag its own node)"
+    );
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    for _ in 0..BROADCAST_ALARM_SECS / BROADCAST_FIRST_CHECK_SECS {
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+    }
+    assert!(has_alarm(&pair.node, &format!("broadcast-not-seen:{txid}")));
+    assert!(has_alarm(
+        &pair.node,
+        &format!("broadcast-forgotten:{txid}")
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_resend_then_an_accepted_one_still_counts_as_seen() {
+    let pair = RelayPair::new().await;
+    pair.b.with(|s| s.reject_body = Some("refused".into()));
+    pair.send().await;
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    // Bob takes it on the next re-send: its first accepted one.
+    pair.b.with(|s| s.reject_body = None);
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    let txid = pair.tx.compute_txid();
+    assert!(!has_alarm(
+        &pair.node,
+        &format!("broadcast-forgotten:{txid}")
+    ));
+    assert!(!has_alarm(
+        &pair.node,
+        &format!("broadcast-not-seen:{txid}")
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn minute_by_minute_renewals_preserve_the_unseen_alarm() {
+    let mut pair = RelayPair::new().await;
+    pair.b.with(|s| s.reject_body = Some("refused".into()));
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    let code = format!("broadcast-not-seen:{txid}");
+    for elapsed in (60..=BROADCAST_ALARM_SECS).step_by(60) {
+        pair.clock.advance(60);
+        pair.node.recheck_broadcasts().await;
+        assert_eq!(
+            has_alarm(&pair.node, &code),
+            elapsed == BROADCAST_ALARM_SECS,
+            "unseen alarm at {elapsed} seconds of renewals"
+        );
+        pair.send().await;
+    }
+    assert!(
+        has_alarm(&pair.node, &code),
+        "the renewal cleared the alarm"
+    );
+    assert_eq!(
+        pair.b.with(|s| s.status_calls) as u64,
+        BROADCAST_ALARM_SECS / 60
+    );
+
+    let sources: Vec<Arc<dyn Source>> = vec![pair.a.clone(), pair.b.clone()];
+    let restored = Node::new(
+        settings(Some((0, genesis().block_hash()))),
+        sources,
+        pair.clock.clone(),
+    );
+    restored
+        .load_state(&pair.node.save_state().unwrap())
+        .unwrap();
+    restored.start().await.unwrap();
+    pair.clock.advance(60);
+    restored.recheck_broadcasts().await;
+    assert!(
+        !has_alarm(&restored, &code),
+        "the not-seen clock isn't saved: no alarm before the restore check"
+    );
+    pair.clock.advance(BROADCAST_ALARM_SECS);
+    restored.recheck_broadcasts().await;
+    assert!(
+        has_alarm(&restored, &code),
+        "the restore check still finds only one explorer holding it"
+    );
+
+    pair.clock.advance(60);
+    pair.node.recheck_broadcasts().await;
+    assert!(has_alarm(&pair.node, &code));
+    pair.tx.input[0].witness.push([1]);
+    assert_eq!(pair.tx.compute_txid(), txid);
+    pair.send().await;
+    assert!(!has_alarm(&pair.node, &code));
+    pair.clock.advance(BROADCAST_ALARM_SECS - 1);
+    pair.node.recheck_broadcasts().await;
+    assert!(
+        !has_alarm(&pair.node, &code),
+        "the new witness starts fresh"
+    );
+    pair.clock.advance(1);
+    pair.node.recheck_broadcasts().await;
+    assert!(has_alarm(&pair.node, &code));
+
+    pair.b.with(|s| s.reject_body = None);
+    pair.send().await;
+    assert!(has_alarm(&pair.node, &code), "a POST alone cannot clear it");
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(!has_alarm(&pair.node, &code), "both explorers held the tx");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explorer_that_keeps_dropping_a_broadcast_stops_counting_as_seen() {
+    let pair = RelayPair::new().await;
+    pair.b.with(|s| s.forget_broadcasts = true);
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    let forgotten = format!("broadcast-forgotten:{txid}");
+    let unseen = format!("broadcast-not-seen:{txid}");
+
+    pair.clock.advance(BROADCAST_ALARM_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts(), [1, 2]);
+    assert!(!has_alarm(&pair.node, &unseen), "the first re-send counts");
+    assert!(!has_alarm(&pair.node, &forgotten));
+
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts(), [1, 3]);
+    let alarms = pair.node.alarms();
+    let warning = &alarms[&forgotten];
+    assert_eq!(warning.level, trust_issues::node::AlarmLevel::Warning);
+    assert_eq!(
+        warning.message,
+        format!("bob keeps dropping transaction {txid}; re-sent 2 times")
+    );
+    // The second re-send doesn't count: the not-seen clock starts here and
+    // the node looks again every minute; still dropped after five minutes
+    // means the alarm.
+    assert!(!has_alarm(&pair.node, &unseen));
+    for _ in 0..BROADCAST_ALARM_SECS / BROADCAST_FIRST_CHECK_SECS {
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+    }
+    assert!(
+        has_alarm(&pair.node, &unseen),
+        "the repeated re-sends must not count as seen"
+    );
+
+    pair.b.with(|s| s.forget_broadcasts = false);
+    let posts = pair.posts()[1];
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts()[1], posts + 1);
+    assert!(has_alarm(&pair.node, &unseen));
+    assert!(
+        has_alarm(&pair.node, &forgotten),
+        "a POST alone cannot clear it"
+    );
+
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts()[1], posts + 1, "held now: no re-send");
+    assert!(!has_alarm(&pair.node, &forgotten));
+    assert!(!has_alarm(&pair.node, &unseen));
+    // One status read and one raw read per check: no extra requests.
+    let [a, b] = [&pair.a, &pair.b].map(|s| s.with(|st| (st.status_calls, st.raw_tx_calls)));
+    assert_eq!(a, b);
+    assert_eq!(a.0, a.1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unconfirmed_status_for_a_missing_broadcast_triggers_a_resend_and_alarm() {
     let pair = RelayPair::new().await;
     pair.b.with(|s| {
@@ -1394,6 +1607,49 @@ async fn final_rejections_count_once_and_rate_limits_wait() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_final_send_retries_502s_without_counting_them_as_rejections() {
+    let bad_gateway = SourceError::Http {
+        status: 502,
+        body: "Bad Gateway".into(),
+    };
+    let offline = RelayPair::new().await;
+    for source in [&offline.a, &offline.b] {
+        source.with(|s| s.fail_next.push_back(bad_gateway.clone()));
+    }
+    let (_, reply) = rpc(
+        &offline.node,
+        "sendrawtransaction",
+        json!([tx_hex(&offline.tx)]),
+    )
+    .await;
+    assert_eq!(
+        reply["error"],
+        json!({"code": -26, "message": "rejected by every explorer"})
+    );
+    assert!(offline.node.our_mempool().is_empty());
+
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    pair.a.with(|s| s.reject_body = Some("refused".into()));
+    pair.b.with(|s| {
+        s.fail_next.extend([bad_gateway.clone(), bad_gateway]);
+        s.reject_body = Some("refused".into());
+    });
+    pair.clock.advance(BROADCAST_GIVE_UP_SECS);
+    for remaining_502s in [1, 0] {
+        pair.node.recheck_broadcasts().await;
+        assert_eq!(pair.b.with(|s| s.fail_next.len()), remaining_502s);
+        assert_eq!(pair.node.our_mempool().len(), 1, "a 502 retired the watch");
+        assert!(!has_alarm(&pair.node, "broadcast-gave-up"));
+        tokio::time::advance(Duration::from_secs(60)).await;
+    }
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts(), [2, 2], "only retry the unavailable explorer");
+    assert!(pair.node.our_mempool().is_empty());
+    assert!(has_alarm(&pair.node, "broadcast-gave-up"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_source_cannot_delay_another_sources_resend() {
     let blocks = build_chain(3, 1);
     let a = FakeSource::honest("slow", &blocks);
@@ -1435,7 +1691,7 @@ async fn a_renewal_during_a_status_request_gets_a_fresh_first_check() {
     let b = FakeSource::honest("b", &blocks);
     let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
     let hex = tx_hex(&spend(&blocks[1].txdata[0], 0, 4000, 8));
-    node.broadcast(&hex).await.unwrap();
+    let txid = node.broadcast(&hex).await.unwrap();
     clock.advance(BROADCAST_ALARM_SECS);
     a.with(|s| s.request_delay = Some(Duration::from_secs(80)));
     b.with(|s| {
@@ -1446,12 +1702,15 @@ async fn a_renewal_during_a_status_request_gets_a_fresh_first_check() {
     let mut old = std::pin::pin!(node.recheck_broadcasts());
     assert!(futures::poll!(&mut old).is_pending());
     assert_eq!(a.with(|s| s.status_calls), 1);
+    let code = format!("broadcast-not-seen:{txid}");
+    let alarm = node.alarms()[&code].message.clone();
     a.with(|s| s.request_delay = None);
     node.broadcast(&hex).await.unwrap();
     old.await;
-    assert!(
-        !has_alarm(&node, "broadcast-not-seen"),
-        "the old result raised an alarm"
+    assert_eq!(
+        node.alarms()[&code].message,
+        alarm,
+        "the old result changed the alarm"
     );
     let before = b.with(|s| s.received.len());
     clock.advance(BROADCAST_FIRST_CHECK_SECS - 1);
@@ -2931,4 +3190,106 @@ fn hybrid_requires_permission_and_the_same_runtime() {
         futures::executor::block_on(pair.send());
         assert_eq!(pair.posts(), [2, 2]);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_drop_recovers_before_the_alarm_with_minute_checks() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let code = format!("broadcast-not-seen:{}", pair.tx.compute_txid());
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(!has_alarm(&pair.node, &code));
+    // Bob loses it and refuses two re-sends, then takes the third: the node
+    // must keep looking every minute, so the drop clears before five minutes.
+    pair.b.with(|s| {
+        s.mempool.clear();
+        s.reject_body = Some("refused".into());
+    });
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    pair.b.with(|s| s.reject_body = None);
+    for _ in 0..5 {
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+        assert!(!has_alarm(&pair.node, &code), "recovered within the window");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn garbled_raw_reads_dont_hide_a_dropped_broadcast_forever() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let code = format!("broadcast-not-seen:{}", pair.tx.compute_txid());
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    for s in [&pair.a, &pair.b] {
+        s.with(|st| st.raw_tx_fail = Some(SourceError::Invalid("not hex".into())));
+    }
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    for _ in 0..BROADCAST_ALARM_SECS / BROADCAST_FIRST_CHECK_SECS {
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+    }
+    assert!(
+        has_alarm(&pair.node, &code),
+        "garbled bytes aren't our transaction"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_5xx_round_is_unknown_not_a_drop() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let code = format!("broadcast-not-seen:{}", pair.tx.compute_txid());
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    for s in [&pair.a, &pair.b] {
+        s.with(|st| {
+            st.fail_next.push_back(SourceError::Http {
+                status: 503,
+                body: "busy".into(),
+            })
+        });
+    }
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    pair.clock.advance(BROADCAST_ALARM_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(
+        !has_alarm(&pair.node, &code),
+        "a 5xx says nothing about the tx"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reorg_long_after_confirmation_doesnt_raise_an_instant_alarm() {
+    let branch = build_chain(6, 1);
+    let tx = spend(&branch[1].txdata[0], 0, 4000, 8);
+    let mut old = branch[..=3].to_vec();
+    old.push(mine(&old[3].header, 4, vec![tx.clone()], 2, REGTEST_BITS));
+    let a = FakeSource::honest("a", &old);
+    let b = FakeSource::honest("b", &old);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &old).await;
+    let txid = node.broadcast(&tx_hex(&tx)).await.unwrap();
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert_eq!(
+        node.status()["pending_broadcasts"],
+        json!([]),
+        "proven mined"
+    );
+    clock.advance(4 * BROADCAST_ALARM_SECS);
+    for s in [&a, &b] {
+        s.set_chain(&branch);
+    }
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), branch[6].block_hash());
+    assert!(
+        !has_alarm(&node, &format!("broadcast-not-seen:{txid}")),
+        "the clock starts again at the reorg"
+    );
 }

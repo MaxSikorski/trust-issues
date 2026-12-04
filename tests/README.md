@@ -418,7 +418,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (115)
+## electrum.rs: the Electrum TCP protocol (118)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -518,6 +518,8 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | fresh_mempool_lists_renew_a_checked_receipt_without_refetching_its_ancestry | Renewal costs four list reads across two explorers. Losing one voucher on the next lookup removes the credit. |
 | stale_complete_lists_cannot_hide_a_newest_block_spend_or_credit | Both indexes follow the new tip and retain the old lists. A locally verified spend removes an older listed coin and credits an address with two empty lists. |
 | fork_switch_between_listing_and_proof_only_raises_a_history_alarm | Both sources list the payment in block A and return branches for block B at the same height. Each gets a history warning and keeps its global standing. |
+| history_bad_proof_alarm_clears_on_the_suppliers_next_good_proof | A wrong Merkle branch raises a warning. Empty lists, a timeout and a peer's valid proof preserve it. The original source's valid proof clears it. |
+| history_unverifiable_alarm_clears_on_the_listers_next_good_proof | A missing proof for a confirmed listing raises a warning. Empty lists, a timeout and a peer's valid proof preserve it. The lister's valid proof clears it. |
 | a_false_confirmation_costs_only_its_claimant_a_vote | An unproved chain nomination leaves two independent mempool nominations and their funded receipt intact. |
 | a_foreign_mempool_spend_is_rejected_before_status_or_parent_proofs | A foreign prevout establishes that the spend does not touch the address. Its lister is quarantined with zero status or proof reads. |
 | refresh_retries_the_front_subscription_then_yields_after_three_failed_tips | Records list request order across four tips. The broken subscription goes first three times, then the healthy one leads. |
@@ -569,4 +571,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-**Total: 482 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 485 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

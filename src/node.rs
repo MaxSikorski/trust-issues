@@ -647,6 +647,30 @@ struct FeeSummaries {
     order: VecDeque<BlockHash>,
 }
 
+#[derive(Default)]
+struct MempoolSightings {
+    first_seen: HashMap<Txid, (u64, u32)>,
+    order: VecDeque<Txid>,
+}
+
+impl MempoolSightings {
+    fn record(&mut self, txid: Txid, time: u64, height: u32) -> (u64, u32) {
+        // Keep first-seen metadata in memory, bounded even for external txids.
+        const CAPACITY: usize = 4096;
+        if let Some(&seen) = self.first_seen.get(&txid) {
+            return seen;
+        }
+        if self.order.len() == CAPACITY
+            && let Some(old) = self.order.pop_front()
+        {
+            self.first_seen.remove(&old);
+        }
+        self.order.push_back(txid);
+        self.first_seen.insert(txid, (time, height));
+        (time, height)
+    }
+}
+
 impl FeeSummaries {
     fn insert(&mut self, hash: BlockHash, summary: Option<fees::BlockSummary>) {
         // Keep a catch-up batch and competing branches independently of raw-body eviction.
@@ -777,6 +801,7 @@ pub struct Node {
     #[cfg(feature = "server")]
     recent_changed: std::sync::OnceLock<tokio::sync::Notify>,
     pending: Mutex<BTreeMap<Txid, Pending>>,
+    mempool_sightings: Mutex<MempoolSightings>,
     // Shares explicit sends while there is no pending entry (before the first
     // acceptance, or when expiry finishes before an overlapping renewal).
     starting_posts: Mutex<HashMap<Txid, Weak<BroadcastPosts>>>,
@@ -1166,6 +1191,7 @@ impl Node {
             #[cfg(feature = "server")]
             recent_changed: Default::default(),
             pending: Mutex::new(BTreeMap::new()),
+            mempool_sightings: Mutex::default(),
             starting_posts: Default::default(),
             #[cfg(feature = "server")]
             broadcast_server: Default::default(),
@@ -3977,6 +4003,15 @@ impl Node {
         if !status.confirmed {
             return Ok(None);
         }
+        self.prove_tx_confirmation(i, txid, status).await.map(Some)
+    }
+
+    async fn prove_tx_confirmation(
+        &self,
+        i: usize,
+        txid: Txid,
+        status: TxStatus,
+    ) -> Result<(BlockHash, u32), ()> {
         let proof = self
             .call(i, |s| source_merkle(s, txid))
             .await
@@ -4003,7 +4038,7 @@ impl Node {
                 .map_err(|_| ())?,
         };
         self.confirmation_in(i, txid, &proof, &header, claimed)
-            .map(|hash| Some((hash, proof.block_height)))
+            .map(|hash| (hash, proof.block_height))
             .ok_or(())
     }
 
@@ -4114,6 +4149,126 @@ impl Node {
                 "No such mempool or blockchain transaction",
             )),
         }
+    }
+
+    pub async fn mempool_entry(&self, txid: Txid) -> Result<Value, RpcError> {
+        let missing = || RpcError::new(RPC_NOT_FOUND, "Transaction not in mempool");
+        if lock(&self.pending)
+            .get(&txid)
+            .is_some_and(|p| p.confirmation.is_some())
+        {
+            return Err(missing());
+        }
+
+        let list = self.rotated();
+        let statuses = join_all(list.iter().map(|&i| self.tx_status(i, txid))).await;
+        let mut unconfirmed = Vec::new();
+        for (i, status) in list.into_iter().zip(statuses) {
+            let Ok(status) = status else { continue };
+            if !status.confirmed {
+                unconfirmed.push(i);
+            } else if let Ok((hash, _)) = self.prove_tx_confirmation(i, txid, status).await
+                && self.read_chain().is_best(&hash)
+            {
+                return Err(missing());
+            }
+        }
+        for i in unconfirmed {
+            // Esplora can report unknown txids as unconfirmed. As in the
+            // broadcast watcher, a single sighting needs matching raw bytes.
+            let Some(tx) = self.verified_source_tx(i, txid).await else {
+                continue;
+            };
+            if tx.is_coinbase() {
+                return Err(missing());
+            }
+            // LDK Node src/chain/bitcoind.rs (afa6b97) reads time and height
+            // at lines 1409-1429 and treats -5 as absent (1020-1030).
+            // Its list call passes verbose=false (980-986).
+            // lightning-block-sync/src/rpc.rs (4d46c56), lines 90-118,
+            // decodes the JSON-RPC error even on HTTP 500.
+            // Use our own clock and tip at the first verified sighting (or
+            // accepted local broadcast). Esplora supplies neither value.
+            let height = self.read_chain().tip_height();
+            let (time, height) = lock(&self.mempool_sightings).record(txid, self.now(), height);
+            let parents: BTreeSet<_> = tx.input.iter().map(|i| i.previous_output.txid).collect();
+            // Match getmempoolinfo's zero when the fee is unknown.
+            let fee = self
+                .mempool_entry_fee(i, &tx, &parents)
+                .await
+                .map_or(0.0, bitcoin::Amount::to_btc);
+            let pending = lock(&self.pending);
+            if pending.get(&txid).is_some_and(|p| p.confirmation.is_some()) {
+                return Err(missing());
+            }
+            // Only the local broadcast watch cheaply tells us which parents
+            // are in our mempool view. No remote ancestry walk.
+            let depends: Vec<_> = parents
+                .iter()
+                .filter(|&id| pending.get(id).is_some_and(|p| p.confirmation.is_none()))
+                .map(Txid::to_string)
+                .collect();
+            // The txid commits to non-witness bytes. Size and weight include
+            // the witness supplied by the explorer, which the txid can't prove.
+            // NBitcoin's RPCClient.GetMempoolEntryAsync requires wtxid and
+            // ancestor/descendant totals. Those totals cover this tx alone:
+            // we don't have the explorer's mempool graph or priority deltas.
+            let vsize = tx.vsize();
+            return Ok(json!({
+                "vsize": vsize,
+                "weight": tx.weight().to_wu(),
+                "time": time,
+                "height": height,
+                "wtxid": tx.compute_wtxid().to_string(),
+                "ancestorcount": 1,
+                "ancestorsize": vsize,
+                "descendantcount": 1,
+                "descendantsize": vsize,
+                "fees": {"base": fee, "modified": fee, "ancestor": fee, "descendant": fee},
+                "depends": depends,
+                "spentby": [],
+                "bip125-replaceable": tx.is_explicitly_rbf(),
+                "unbroadcast": false,
+            }));
+        }
+        Err(missing())
+    }
+
+    async fn mempool_entry_fee(
+        &self,
+        i: usize,
+        tx: &Transaction,
+        parents: &BTreeSet<Txid>,
+    ) -> Option<bitcoin::Amount> {
+        // At most four distinct parent fetches from the source that holds
+        // the child. Values are committed by the parent txids.
+        if parents.len() > 4 {
+            return None;
+        }
+        let mut verified = BTreeMap::new();
+        for &id in parents {
+            verified.insert(id, self.verified_source_tx(i, id).await?);
+        }
+        let mut spent = BTreeSet::new();
+        let input = tx.input.iter().try_fold(0u64, |sum, input| {
+            let prev = input.previous_output;
+            if !spent.insert(prev) {
+                return None;
+            }
+            sum.checked_add(
+                verified[&prev.txid]
+                    .output
+                    .get(prev.vout as usize)?
+                    .value
+                    .to_sat(),
+            )
+            .filter(|&value| value <= bitcoin::Amount::MAX_MONEY.to_sat())
+        })?;
+        let output = tx
+            .output
+            .iter()
+            .try_fold(0u64, |sum, out| sum.checked_add(out.value.to_sat()))?;
+        Some(bitcoin::Amount::from_sat(input.checked_sub(output)?))
     }
 
     async fn check_spend(&self, i: usize, spender: Txid, outpoint: OutPoint) -> SpendCheck {
@@ -4356,6 +4511,7 @@ impl Node {
         submission: u64,
         watched: bool,
     ) -> Result<Txid, RpcError> {
+        let height = self.read_chain().tip_height();
         let mut pending = lock(&self.pending);
         let now = self.now();
         let mut next_check = now.saturating_add(BROADCAST_FIRST_CHECK_SECS);
@@ -4435,6 +4591,7 @@ impl Node {
                 checks: 0,
             },
         );
+        lock(&self.mempool_sightings).record(txid, now, height);
         if !renewed {
             self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
             self.clear_alarm(&format!("broadcast-forgotten:{txid}"));

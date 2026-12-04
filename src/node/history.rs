@@ -1040,13 +1040,22 @@ impl Checker<'_> {
         {
             match reply {
                 Ok(proof) => {
-                    let claimed = claims
+                    let claim = claims
                         .iter()
                         .find(|(source, row)| {
                             *source == i && row.block_height == Some(proof.block_height)
                         })
-                        .and_then(|(_, row)| row.block_hash);
+                        .map(|(_, row)| *row);
+                    let claimed = claim.and_then(|row| row.block_hash);
                     if let Some(hash) = self.spare.check_proof(i, id, &proof, claimed).await? {
+                        let name = self.node.name(i);
+                        self.node.clear_alarm(&format!("history-bad-proof:{name}"));
+                        // Clear the listing warning here because this proof verifies
+                        // a confirmed claim from the same source that supplied it.
+                        if claim.is_some_and(|row| row.confirmed) {
+                            self.node
+                                .clear_alarm(&format!("history-unverifiable:{name}"));
+                        }
                         let c = self.confirmation(id, hash, proof.block_height, proof.pos);
                         lock(&self.node.history_cache).keep_branch(id, c, proof.merkle);
                         return Ok(Evidence::Mined(c));

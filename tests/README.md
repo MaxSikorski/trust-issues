@@ -2,7 +2,7 @@
 
 All tests are deterministic. They use generated regtest chains and scripted fake explorers (`src/demo/fakes.rs`, shared with the demo through `tests/common/mod.rs`), with no external network, a hand-set clock, and tokio's paused time where waits matter. Run them with `cargo test --locked`.
 
-Broadcast resend fixtures explicitly script HTTP 404 for unknown transactions. Other fake explorers return an unconfirmed status for unknown txids, matching Blockstream electrs.
+Broadcast resend fixtures cover both HTTP 404 and an unconfirmed status for an unknown transaction. Fake explorers default to the latter, matching Blockstream electrs.
 
 Two examples are not tests:
 - `examples/liar.rs` (`cargo run --example liar`) prints the five demo scenes from `src/demo/`. The browser version in `docs/` animates the same scenes from a WebAssembly build (`docs/build.sh`). Both refuse to say "caught" unless the code really caught it, and `demo.rs` below checks all five.
@@ -263,7 +263,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (91)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (107)
 | Test | Checks |
 |---|---|
 | hybrid_watches_at_55_seconds_and_logs_the_late_refusal | Alice accepts at 1 s. The watch is absent at 54.999 s and present when the RPC succeeds at 55 s. Bob’s refusal at 90 s is logged without transaction hex, and a newer witness keeps its bytes and send time. |
@@ -296,9 +296,24 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | broadcast_goes_to_every_source_and_succeeds_if_any_accepts | Every source is sent it; one acceptance is success |
 | when_every_source_rejects_the_error_is_bitcoinds_own | The caller receives the locally chosen Core-compatible missing-inputs code and reason. Bad hex returns -22. |
 | a_source_that_forgets_a_broadcast_gets_it_again | Re-sent after the 60 s check |
+| minute_by_minute_renewals_preserve_the_unseen_alarm | With only one explorer holding the transaction, repeated RPC renewals leave the five-minute alarm due and then active. After a restart the clock starts again (it isn't saved) and the restore check raises the alarm five minutes later. A new witness restarts the clock, and a check that finds both explorers holding the transaction clears the alarm. |
+| an_explorer_that_keeps_dropping_a_broadcast_stops_counting_as_seen | The first re-send counts; the second raises a warning naming the explorer, starts the not-seen clock and re-checks every minute, so the critical alarm follows five minutes later. Both clear once a check reads the transaction from that explorer. The GET and POST counts stay the same. |
+| a_long_held_broadcast_survives_one_check_where_explorers_are_busy | Held by both explorers for an hour, then one check where one is unreachable: no alarm (the clock starts at that check, not at the first send). |
+| a_refused_resend_then_an_accepted_one_still_counts_as_seen | A refused re-send followed by the first accepted one counts as seen, with no forgotten warning. |
+| repeated_already_in_the_chain_claims_dont_hide_a_dropped_broadcast | Both explorers drop the transaction and answer "already in the block chain" to every re-send without ever showing it: the first claim counts, repeats don't, and both the forgotten warning and the not-seen alarm fire. |
+| a_short_drop_recovers_before_the_alarm_with_minute_checks | An explorer drops the transaction, refuses two re-sends, then takes one: the node keeps checking every minute inside the five-minute window, so no false alarm. |
+| garbled_raw_reads_dont_hide_a_dropped_broadcast_forever | Both explorers answer the raw read with garbage: that counts as not holding it, and the not-seen alarm fires. |
+| a_status_5xx_round_is_unknown_not_a_drop | A round where both status reads get a 503 is unknown: no not-seen alarm. |
+| a_reorg_long_after_confirmation_doesnt_raise_an_instant_alarm | A reorg removes the confirming block long after it was mined: the not-seen clock starts again at the reorg, no instant alarm. |
+| an_unconfirmed_status_for_a_missing_broadcast_triggers_a_resend_and_alarm | The missing explorer reports unconfirmed and returns 404 for the bytes. It gets the transaction again after 60 seconds and continued refusal leaves the broadcast unseen by that explorer. |
+| an_unconfirmed_broadcast_is_seen_after_one_raw_read_per_check | Each explorer verifies its sighting with one raw read per check. Neither gets a resend and the alarm clears. |
+| an_unproven_confirmed_claim_does_not_count_as_a_broadcast_sighting | An explorer that never took the transaction claims it confirmed in a block off our chain. The claim is checked with one raw read, the explorer gets the transaction again, and the not-seen alarm still fires. |
+| a_failed_raw_read_after_a_status_is_unknown_not_a_refusal | After a good check, both explorers answer the status but fail the raw read with a 5xx. That round counts as unknown: no re-send and no false not-seen alarm. |
+| already_in_the_chain_on_a_resend_counts_as_a_sighting | An explorer whose index lags its node has no bytes, and the re-send answers "already in block chain". It counts as having the transaction, so no alarm. |
+| a_different_transaction_does_not_count_as_a_broadcast_sighting | Bytes for another txid leave the alarm active without a resend. |
 | a_404_after_35_seconds_still_triggers_a_resend | Both explorers evict the transaction. Each takes 35 seconds to return a 404 and another 35 seconds to accept the re-send. Both acceptances count toward clearing the alarm. |
 | too_few_sources_seeing_a_broadcast_raises_a_critical_alarm | Fewer than two after 5 min means an alarm |
-| a_proven_broadcast_is_watched_until_six_confirmations | A single status read and a verified proof hide the transaction from our mempool. Its bytes stay in state through five confirmations and are retired at six. |
+| a_proven_broadcast_is_watched_until_six_confirmations | A single status read and a verified proof hide the transaction from our mempool without a raw transaction read. Its bytes stay in state through five confirmations and are retired at six. |
 | a_broadcast_aged_59_seconds_is_checked_during_the_poll | A transaction one second short of its first check gets resent while headers are still arriving. |
 | an_rpc_broadcast_during_the_poll_gets_its_first_check | A transaction submitted through RPC during catch-up gets resent in the same round. |
 | a_proof_on_the_replaced_branch_resumes_follow_up | While the heavier fork loads, a proven transaction is hidden from the mempool and RPC reports its confirming block. Both explorers still report the disconnected block. Each gets one explicit resend, including the explorer that rate-limits the first attempt. |
@@ -311,8 +326,9 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_witness_cannot_hide_a_64_byte_merkle_leaf | A broadcast with a 64-byte base stays pending even when a witness makes it longer and the explorer reports its txid confirmed. |
 | an_all_cooling_check_stays_due | A skipped check leaves both saved counters alone. The five-minute alarm fires and follow-up resumes when the cooldown ends. |
 | final_rejections_count_once_and_rate_limits_wait | A 429 and a cooling source leave the final send due. Each explorer's rejection counts once across retries. |
+| a_final_send_retries_502s_without_counting_them_as_rejections | A final refusal and two successive 502s leave the watch active. Only the unavailable explorer is retried, and a subsequent refusal retires the watch. Two 502s on an ordinary RPC send still return the same Core-compatible error. |
 | a_slow_source_cannot_delay_another_sources_resend | A healthy explorer gets the missing transaction within two seconds while another explorer takes 80 seconds to answer. The next check is due ten minutes after the first one started. |
-| a_renewal_during_a_status_request_gets_a_fresh_first_check | An old result cannot alarm or postpone an RPC renewal. The fresh entry gets checked at 60 seconds. |
+| a_renewal_during_a_status_request_gets_a_fresh_first_check | An old result cannot change the active alarm or postpone an RPC renewal. The renewed entry gets checked at 60 seconds. |
 | an_accepted_renewal_survives_a_concurrent_final_round | A renewal starts before day 14. With either the renewal or the final round finishing first, the saved transaction keeps its new lifetime. |
 | expiry_waits_until_a_final_send_can_go_on_the_wire | The transaction survives expiry while every source is cooling or unreachable. The first reachable final send retires it. |
 | expiry_replaces_the_unseen_alarm_only_if_every_final_send_failed | Retirement clears the unseen alarm. If every final send was rejected, the txid gets a warning. |
@@ -569,4 +585,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-**Total: 482 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 499 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

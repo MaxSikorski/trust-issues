@@ -2999,6 +2999,73 @@ async fn fork_switch_between_listing_and_proof_only_raises_a_history_alarm() {
     }
 }
 
+async fn check_history_alarm_recovery(alarm: &str, initial_error: Option<SourceError>) {
+    let mut blocks = build_chain(1, 7);
+    extend(&mut blocks, 1, 8);
+    extend(&mut blocks, 6, 3); // Both payments need standalone Merkle proofs.
+    let [a, b, c] = ["a", "b", "c"].map(|name| FakeSource::honest(name, &blocks));
+    let (node, _) = started_node(&[a.clone(), b.clone(), c.clone()], &blocks).await;
+    warm_recent_blocks(&node, &blocks).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let first = mined(&blocks, 1, 0);
+    let second = mined(&blocks, 2, 0);
+    chain_list(&a, 7, std::slice::from_ref(&first));
+    for peer in [&b, &c] {
+        peer.with(|s| s.merkle_error = Some(SourceError::NotFound));
+    }
+    a.with(|s| {
+        if initial_error.is_none() {
+            // Keep the payment and header, but make the branch disagree with the root.
+            s.blocks[1].txdata.push(coinbase(1, 9));
+        }
+        s.merkle_error = initial_error;
+    });
+    let lookup = |tag| node.scripthash_history(script_hash(tag));
+    assert_eq!(lookup(7).await.unwrap().history(), json!([]));
+    assert!(node.alarms().contains_key(alarm), "initial failure");
+
+    assert_eq!(lookup(9).await.unwrap().history(), json!([]));
+    assert!(node.alarms().contains_key(alarm), "empty lists");
+
+    a.set_chain(&blocks);
+    a.with(|s| s.merkle_error = Some(SourceError::Transport("timeout".into())));
+    let before = a.with(|s| s.merkle_calls);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(lookup(7).await.unwrap().history(), json!([]));
+    assert!(a.with(|s| s.merkle_calls) > before);
+    assert!(node.alarms().contains_key(alarm), "proof request timed out");
+
+    b.with(|s| s.merkle_error = None);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(
+        lookup(7).await.unwrap().history(),
+        json!([{"tx_hash":first.txid.to_string(),"height":1}])
+    );
+    assert!(node.alarms().contains_key(alarm), "only b supplied a proof");
+
+    b.with(|s| s.merkle_error = Some(SourceError::NotFound));
+    a.with(|s| s.merkle_error = None);
+    chain_list(&a, 8, std::slice::from_ref(&second));
+    assert_eq!(
+        lookup(8).await.unwrap().history(),
+        json!([{"tx_hash":second.txid.to_string(),"height":2}])
+    );
+    assert!(
+        !node.alarms().contains_key(alarm),
+        "a supplied a good proof"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_bad_proof_alarm_clears_on_the_suppliers_next_good_proof() {
+    check_history_alarm_recovery("history-bad-proof:a", None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_unverifiable_alarm_clears_on_the_listers_next_good_proof() {
+    check_history_alarm_recovery("history-unverifiable:a", Some(SourceError::NotFound)).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_false_confirmation_costs_only_its_claimant_a_vote() {
     let blocks = build_chain(1, 3);

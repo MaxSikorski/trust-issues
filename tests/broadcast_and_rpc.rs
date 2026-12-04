@@ -2041,6 +2041,182 @@ async fn send_then_see_it_in_our_mempool_and_spending_lookup() {
     assert_eq!(v["result"][0]["reject-reason"], "txn-already-in-mempool");
 }
 
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_uses_verified_bytes_and_prevout_values() {
+    let mut blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let prev = &blocks[1].txdata[0];
+    let mut tx = spend(prev, 0, prev.output[0].value.to_sat() - 1234, 8);
+    tx.input[0].sequence = bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME;
+    tx.input[0].witness.push([42; 32]);
+    let txid = tx.compute_txid();
+    a.with(|s| s.mempool.insert(txid, tx.clone()));
+    let (status, response) = rpc(&node, "getmempoolentry", json!({"txid": txid.to_string()})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        response["result"],
+        json!({
+            "vsize": tx.vsize(), "weight": tx.weight().to_wu(),
+            "wtxid": tx.compute_wtxid().to_string(),
+            "time": node.now(), "height": 3,
+            "ancestorcount": 1, "ancestorsize": tx.vsize(),
+            "descendantcount": 1, "descendantsize": tx.vsize(),
+            "fees": {"base": 0.00001234, "modified": 0.00001234,
+                     "ancestor": 0.00001234, "descendant": 0.00001234},
+            "depends": [], "spentby": [], "bip125-replaceable": true, "unbroadcast": false,
+        })
+    );
+
+    extend(&mut blocks, 1, 9);
+    a.set_chain(&blocks);
+    b.set_chain(&blocks);
+    clock.advance(600);
+    node.poll_round().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 4);
+    // Neither the clock nor a later lookup replaces a first sighting.
+    assert_eq!(
+        rpc(&node, "getmempoolentry", json!([txid.to_string()]))
+            .await
+            .1["result"],
+        response["result"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_keeps_our_broadcast_time_and_height() {
+    let mut blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let parent = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let tx = spend(&parent, 0, 3000, 8);
+    node.broadcast(&tx_hex(&parent)).await.unwrap();
+    node.broadcast(&tx_hex(&tx)).await.unwrap();
+    let first_sent = node.now();
+    extend(&mut blocks, 1, 9);
+    a.set_chain(&blocks);
+    b.set_chain(&blocks);
+    clock.advance(600);
+    node.poll_round().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 4);
+
+    let txid = tx.compute_txid();
+    let params = json!([txid.to_string()]);
+    for _ in 0..2 {
+        let (_, response) = rpc(&node, "getmempoolentry", params.clone()).await;
+        assert_eq!(response["result"]["height"], 3);
+        assert_eq!(response["result"]["time"], first_sent);
+        assert_eq!(
+            response["result"]["depends"],
+            json!([parent.compute_txid().to_string()])
+        );
+        clock.advance(60);
+    }
+    // First-seen metadata alone cannot keep a dropped transaction present.
+    a.with(|s| s.mempool.remove(&txid));
+    b.with(|s| s.mempool.remove(&txid));
+    assert_eq!(
+        rpc(&node, "getmempoolentry", params).await.1["error"]["code"],
+        -5
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_requires_more_than_an_unconfirmed_status() {
+    let pair = RelayPair::new().await;
+    pair.a.with(|s| s.unknown_status_404 = true);
+    let (status, response) = rpc(
+        &pair.node,
+        "getmempoolentry",
+        json!([pair.tx.compute_txid().to_string()]),
+    )
+    .await;
+    assert_eq!(status, 500);
+    assert_eq!(
+        response["error"],
+        json!({"code": -5, "message": "Transaction not in mempool"})
+    );
+    assert_eq!(pair.a.with(|s| s.raw_tx_calls), 0);
+    assert_eq!(pair.b.with(|s| s.raw_tx_calls), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_refuses_a_proven_confirmation_despite_a_stale_sighting() {
+    let mut blocks = build_chain(3, 1);
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let tip = &blocks[3].header;
+    blocks.push(mine(tip, 4, vec![tx.clone()], 2, tip.bits.to_consensus()));
+    let a = FakeSource::honest("stale", &blocks);
+    let b = FakeSource::honest("current", &blocks);
+    // Install the best headers before making the first source stale.
+    let (node, _) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let txid = tx.compute_txid();
+    a.with(|s| {
+        s.visible = 3;
+        s.mempool.insert(txid, tx);
+    });
+    let (_, response) = rpc(&node, "getmempoolentry", json!([txid.to_string()])).await;
+    assert_eq!(
+        response["error"],
+        json!({"code": -5, "message": "Transaction not in mempool"})
+    );
+    assert_eq!(b.with(|s| s.merkle_calls), 1);
+    assert_eq!(a.with(|s| s.raw_tx_calls), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_refuses_mismatched_transaction_bytes() {
+    let pair = RelayPair::new().await;
+    let txid = pair.tx.compute_txid();
+    let mut wrong = pair.tx.clone();
+    wrong.output[0].value = bitcoin::Amount::from_sat(1);
+    pair.a.with(|s| {
+        s.mempool.insert(txid, pair.tx.clone());
+        s.raw_tx_override = Some(wrong);
+    });
+    let (_, response) = rpc(&pair.node, "getmempoolentry", json!([txid.to_string()])).await;
+    assert_eq!(response["error"]["code"], -5);
+    assert_eq!(pair.a.with(|s| s.raw_tx_calls), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_bounds_parent_lookups_and_zeros_unknown_fees() {
+    let blocks = build_chain(5, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, _) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    b.with(|s| s.unknown_status_404 = true);
+    let mut tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    tx.input = blocks[1..]
+        .iter()
+        .map(|block| spend(&block.txdata[0], 0, 4000, 8).input.remove(0))
+        .collect();
+    for parents in [5, 4] {
+        tx.input.truncate(parents);
+        let txid = tx.compute_txid();
+        a.with(|s| {
+            s.raw_tx_calls = 0;
+            s.status_calls = 0;
+            s.mempool.insert(txid, tx.clone());
+        });
+        b.with(|s| s.status_calls = 0);
+        let (_, response) = rpc(&node, "getmempoolentry", json!([txid.to_string()])).await;
+        assert_eq!(response["result"]["bip125-replaceable"], false);
+        if parents == 5 {
+            assert_eq!(response["result"]["fees"]["base"], 0.0);
+            assert_eq!(a.with(|s| s.raw_tx_calls), 1);
+        } else {
+            assert_eq!(response["result"]["fees"]["base"], 199.99996);
+            assert_eq!(a.with(|s| s.raw_tx_calls), 5);
+        }
+        assert_eq!(a.with(|s| s.status_calls), 1);
+        assert_eq!(b.with(|s| s.status_calls), 1);
+        assert_eq!(b.with(|s| s.raw_tx_calls), 0);
+    }
+}
+
 #[tokio::test]
 async fn the_http_server_requires_the_cookie_or_rpc_password() {
     let blocks = build_chain(2, 1);

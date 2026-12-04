@@ -276,7 +276,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (107)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (111)
 | Test | Checks |
 |---|---|
 | hybrid_watches_at_55_seconds_and_logs_the_late_refusal | Alice accepts at 1 s. The watch is absent at 54.999 s and present when the RPC succeeds at 55 s. Bob’s refusal at 90 s is logged without transaction hex, and a newer witness keeps its bytes and send time. |
@@ -384,6 +384,10 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_full_unsupported_list_warns_once | Reaching 64 names logs one "list is full" warning; the list never grows past 64 |
 | an_unauthenticated_unknown_method_gets_401_and_is_not_listed | Over HTTP, no or wrong login gets 401 and the name isn't listed; a good login lists it |
 | every_supported_method_is_known_to_the_dispatcher | Every name in `SUPPORTED` is dispatched (never -32601) |
+| raspiblitz_stop_requires_cookie_and_replies_during_warmup | A missing or wrong cookie gets 401 without requesting shutdown, and the library entry points refuse stop. With the cookie, the full Core reply (with its Content-Length) arrives before shutdown is signalled, even during startup. |
+| raspiblitz_stop_in_a_batch_answers_everything_before_shutting_down | A batch with stop and uptime gets one array with both answers before shutdown is signalled. |
+| raspiblitz_validateaddress_checks_network_checksums_and_scripts | Signet and regtest each accept P2WPKH, P2WSH, P2TR, P2PKH and P2SH with the expected script bytes and flags. Mainnet and cross-network witness addresses, garbage, a bad checksum and overlong input are rejected. Uppercase bech32 is accepted and echoed lowercase; an unknown witness version (v2) has no isscript field, like Core. |
+| raspiblitz_getnettotals_has_cores_unlimited_upload_shape | Zero byte counts, Unix milliseconds from the test clock, Core's unlimited upload fields, and all three methods in `help`. |
 | basic_auth_matches_only_complete_credential_pairs | Either complete login works, including a colon in the password. Mixed pairs, partial matches and incomplete fixed-login settings fail. |
 | repeated_login_failures_warn_privately_until_a_quiet_minute | Only failed RPC POSTs with Basic credentials count. A paused monotonic clock controls the rolling window, quiet expiry and log throttle across wall-clock jumps. Status and logs exclude credentials and request bodies. |
 
@@ -605,4 +609,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-**Total: 513 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 517 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

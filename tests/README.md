@@ -246,7 +246,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_url_that_cannot_be_shown_safely_is_never_echoed | Malformed source URLs with a login (env and file) never appear in the output |
 | a_tor_address_with_a_login_is_refused_and_never_printed | `tor_socks` with `user:pw@` is refused from env and file, never printed |
 
-## adversarial.rs: lying, hiding and failing sources (27)
+## adversarial.rs: lying, hiding and failing sources (28)
 | Test | Checks |
 |---|---|
 | two_honest_sources_mean_synced_at_their_tip | Synced at the shared tip, with only the two-source fee coverage warning |
@@ -260,6 +260,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_source_on_another_network_is_never_used | Wrong genesis: alarm, never asked again |
 | bootstrap_needs_two_sources_agreeing_six_blocks_down | Starts 6 below the agreed tip; refuses when sources disagree |
 | unspent_needs_two_agreeing_sources_and_a_proven_confirmation | `gettxout` answers only with two votes and a merkle proof |
+| old_funding_needs_a_walked_header_and_a_spend_wins | Below the checkpoint, `gettxout` returns null even after a height vote caches the header. Once the walk reaches it, the funding output has four confirmations and the block RPCs work without a height vote. A verified spend returns null. |
 | a_proven_spend_beats_any_number_of_unspent_claims | One proven spend outweighs two liars |
 | a_false_spent_claim_marks_the_liar_bad | A made-up spender is caught |
 | an_unconfirmed_output_is_answered_as_null | Fail closed on unconfirmed funding |
@@ -629,4 +630,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_tampered_body_emits_neither_topic | Two fake sources alter a block. The next queued transaction reaches the subscriber at sequence zero, with no intervening block or transaction. |
 | zmq_separate_endpoints_work_without_a_subscriber | Binds two loopback PUB sockets with no subscriber, advances the chain and accepts a broadcast. |
 
-**Total: 532 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 533 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

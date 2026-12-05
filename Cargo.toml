@@ -20,7 +20,6 @@ default = ["server"]
 signet-check = []
 server = [
     "signet-check",
-    "dep:zeromq",
     "dep:tokio",
     "dep:reqwest",
     "dep:httpdate",
@@ -60,11 +59,11 @@ clap = { version = "4", features = ["derive", "env"], optional = true }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"], optional = true }
-zeromq = { version = "0.7.0", default-features = false, features = ["tokio-runtime", "tcp-transport"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+zeromq = { version = "0.7.0", default-features = false, features = ["tokio-runtime", "tcp-transport"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
 tower = { version = "0.5", features = ["util"] }

@@ -92,6 +92,10 @@ pub const TIP_WARN_SECS: u64 = 90 * 60;
 pub const TIP_CRITICAL_SECS: u64 = 3 * 60 * 60;
 /// A source caught lying is ignored for a day.
 pub const BAD_FOR_SECS: u64 = 24 * 60 * 60;
+#[cfg(feature = "server")]
+pub(crate) const DEFAULT_PAUSE_MINUTES: u64 = 60;
+#[cfg(feature = "server")]
+const MAX_PAUSE_MINUTES: u64 = 24 * 60;
 pub const FEE_REFRESH_SECS: u64 = 5 * 60;
 /// A source's fee quote this much older than the newest quote (three missed
 /// refreshes) no longer counts, so a stale low quote can't cap a fresh one.
@@ -285,6 +289,7 @@ struct SourceState {
     genesis_ok: Option<bool>,
     bad_until: u64,
     bad_reason: Option<String>,
+    paused_until: u64,
     last_ok: Option<u64>,
     last_error: Option<String>,
     tip_height: Option<u32>,
@@ -317,6 +322,26 @@ struct SourceState {
     walk_misses: u32,
     #[cfg_attr(not(feature = "signet-check"), allow(dead_code))]
     walk_retry_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+enum RequestKind {
+    Lookup,
+    Broadcast,
+}
+
+impl SourceState {
+    fn allows_request(&self, now: u64, kind: RequestKind) -> bool {
+        match kind {
+            RequestKind::Lookup => self.paused_until <= now,
+            RequestKind::Broadcast => self.genesis_ok == Some(true) && self.bad_until <= now,
+        }
+    }
+
+    fn usable(&self, now: u64) -> bool {
+        self.allows_request(now, RequestKind::Broadcast)
+            && self.allows_request(now, RequestKind::Lookup)
+    }
 }
 
 struct Handle {
@@ -506,6 +531,7 @@ enum BroadcastSighting {
 struct BroadcastSends {
     answered: BTreeSet<usize>,
     accepted: usize,
+    accepted_while_usable: usize,
     already_confirmed: usize,
     errors: Vec<RpcError>,
 }
@@ -576,7 +602,7 @@ impl BroadcastServer {
                 && slots.iter().filter_map(|s| s.answer.get()).any(|p| {
                     p.at <= cutoff
                         && matches!(p.answer, PostAnswer::Accepted)
-                        && node.usable(p.source, now)
+                        && node.can_broadcast(p.source, now)
                 })
                 && let Ok(permit) = self.drains.clone().try_acquire_owned()
             {
@@ -1088,14 +1114,21 @@ struct ReservedToken<'a> {
 }
 
 impl ReservedToken<'_> {
-    fn dispatch(mut self, deadline: Option<Instant>) -> Result<bool, SourceError> {
+    fn dispatch(
+        mut self,
+        deadline: Option<Instant>,
+        clock: &dyn Clock,
+        kind: RequestKind,
+    ) -> Result<bool, SourceError> {
         let mut st = lock(self.state);
         let now = Instant::now();
         if deadline.is_some_and(|at| now >= at) {
             return Ok(false);
         }
-        // An in-flight request may have started cooldown while this one waited.
-        if st.cooling_until.is_some_and(|until| now < until) {
+        // A pause or cooldown may have started while this request waited.
+        if !st.allows_request(clock.now(), kind)
+            || st.cooling_until.is_some_and(|until| now < until)
+        {
             return Err(SourceError::Cooling);
         }
         st.bucket.dispatch(self.ticket);
@@ -1141,6 +1174,7 @@ impl Node {
                     genesis_ok: None,
                     bad_until: 0,
                     bad_reason: None,
+                    paused_until: 0,
                     last_ok: None,
                     last_error: None,
                     tip_height: None,
@@ -1497,6 +1531,14 @@ impl Node {
             if let Some(h) = self.refuse_votes_against_proof(height, answers) {
                 return Ok(self.proven_answer(height, h, deadline).await);
             }
+            let now = self.now();
+            answers.retain(|&(i, _)| !self.paused(i, now));
+            if Self::old_block_winner(answers) != Some(hash) {
+                return Err(RpcError::new(
+                    RPC_MISC_ERROR,
+                    "source agreement changed while fetching the header",
+                ));
+            }
             if self.impossible_below_checkpoint(height, &hash) {
                 self.drop_impossible_votes(height, answers);
                 return Err(RpcError::new(
@@ -1772,6 +1814,49 @@ impl Node {
 
     // ---------- talking to sources, politely ----------
 
+    #[cfg(feature = "server")]
+    fn source_index(&self, name: &str) -> Result<usize, RpcError> {
+        let mut matches = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.source.name() == name);
+        let Some((i, _)) = matches.next() else {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "Unknown configured source name",
+            ));
+        };
+        if matches.next().is_some() {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "Configured source name is ambiguous",
+            ));
+        }
+        Ok(i)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn pause_source(&self, name: &str, minutes: u64) -> Result<u64, RpcError> {
+        let i = self.source_index(name)?;
+        if !(1..=MAX_PAUSE_MINUTES).contains(&minutes) {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "minutes must be from 1 to 1440",
+            ));
+        }
+        let mut st = lock(&self.sources[i].state);
+        st.paused_until = self.now().saturating_add(minutes * 60);
+        Ok(st.paused_until)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn resume_source(&self, name: &str) -> Result<(), RpcError> {
+        let i = self.source_index(name)?;
+        lock(&self.sources[i].state).paused_until = 0;
+        Ok(())
+    }
+
     async fn call<T, F, Fut>(&self, i: usize, f: F) -> Result<T, SourceError>
     where
         F: FnOnce(Arc<dyn Source>) -> Fut,
@@ -1794,9 +1879,26 @@ impl Node {
         F: FnOnce(Arc<dyn Source>) -> Fut,
         Fut: Future<Output = Result<T, SourceError>>,
     {
+        self.call_source(i, deadline, RequestKind::Lookup, f).await
+    }
+
+    async fn call_source<T, F, Fut>(
+        &self,
+        i: usize,
+        deadline: Option<Instant>,
+        kind: RequestKind,
+        f: F,
+    ) -> Result<T, SourceError>
+    where
+        F: FnOnce(Arc<dyn Source>) -> Fut,
+        Fut: Future<Output = Result<T, SourceError>>,
+    {
         let h = &self.sources[i];
         let reservation = {
             let mut st = lock(&h.state);
+            if !st.allows_request(self.now(), kind) {
+                return Err(SourceError::Cooling);
+            }
             let now = Instant::now();
             if let Some(until) = st.cooling_until {
                 if now < until {
@@ -1830,10 +1932,10 @@ impl Node {
         if !wait.is_zero() {
             crate::time::sleep(wait).await;
         }
-        if !token.dispatch(deadline)? {
+        if !token.dispatch(deadline, self.clock.as_ref(), kind)? {
             return futures::future::pending().await;
         }
-        self.dispatched(i, None, f).await
+        self.dispatched(i, None, kind, f).await
     }
 
     // A circuit-local failure cannot establish failure of the ordinary route.
@@ -1841,17 +1943,28 @@ impl Node {
         &self,
         i: usize,
         session: Option<Arc<dyn Source>>,
+        kind: RequestKind,
         f: impl FnOnce(Arc<dyn Source>) -> Fut,
     ) -> Result<T, SourceError> {
         let h = &self.sources[i];
+        if !lock(&h.state).allows_request(self.now(), kind) {
+            return Err(SourceError::Cooling);
+        }
         let isolated = session.is_some();
         let res = f(session.unwrap_or_else(|| h.source.clone())).await;
         self.mark_progress();
-        if isolated && !matches!(res, Err(SourceError::RateLimited { .. })) {
-            return res;
-        }
         let now = self.clock.now();
         let mut st = lock(&h.state);
+        // A lookup already on the wire can finish. Preserve its cooldown,
+        // but don't pass its answer to a caller while the source is paused.
+        let allowed = st.allows_request(now, kind);
+        if isolated && !matches!(res, Err(SourceError::RateLimited { .. })) {
+            return if allowed {
+                res
+            } else {
+                Err(SourceError::Cooling)
+            };
+        }
         match &res {
             Ok(_) | Err(SourceError::NotFound) => {
                 st.failures = 0;
@@ -1890,18 +2003,38 @@ impl Node {
             Err(e @ SourceError::Invalid(_)) => st.last_error = Some(e.to_string()),
             Err(SourceError::Cooling) => {}
         }
-        res
+        if allowed {
+            res
+        } else {
+            Err(SourceError::Cooling)
+        }
     }
 
     fn usable(&self, i: usize, now: u64) -> bool {
-        let st = lock(&self.sources[i].state);
-        st.genesis_ok == Some(true) && st.bad_until <= now
+        lock(&self.sources[i].state).usable(now)
+    }
+
+    fn paused(&self, i: usize, now: u64) -> bool {
+        lock(&self.sources[i].state).paused_until > now
     }
 
     fn usable_list(&self) -> Vec<usize> {
         let now = self.clock.now();
         (0..self.sources.len())
             .filter(|&i| self.usable(i, now))
+            .collect()
+    }
+
+    fn can_broadcast(&self, i: usize, now: u64) -> bool {
+        lock(&self.sources[i].state).allows_request(now, RequestKind::Broadcast)
+    }
+
+    // Keep relaying justice transactions to paused sources, with the usual
+    // network, quarantine and rate limits. Follow-up reads still respect pauses.
+    fn broadcast_sources(&self) -> Vec<usize> {
+        let now = self.now();
+        (0..self.sources.len())
+            .filter(|&i| self.can_broadcast(i, now))
             .collect()
     }
 
@@ -1931,11 +2064,9 @@ impl Node {
     }
 
     fn healthy(&self, i: usize, now: u64) -> bool {
-        if !self.usable(i, now) {
-            return false;
-        }
         let st = lock(&self.sources[i].state);
-        !st.lagging
+        st.usable(now)
+            && !st.lagging
             && st
                 .last_ok
                 .is_some_and(|t| now.saturating_sub(t) <= HEALTHY_WITHIN_SECS)
@@ -2261,7 +2392,8 @@ impl Node {
         )
         .await
         .into_iter()
-        .filter_map(Result::ok)
+        .zip(&list)
+        .filter_map(|(reply, &i)| reply.ok().filter(|_| !self.paused(i, self.now())))
         .collect();
         if tips.len() < MIN_AGREEING {
             return Err(Reprove::TooFew(
@@ -2282,7 +2414,8 @@ impl Node {
         )
         .await
         .into_iter()
-        .filter_map(Result::ok)
+        .zip(&list)
+        .filter_map(|(reply, &i)| reply.ok().filter(|_| !self.paused(i, self.now())))
         .collect();
         if named.len() < MIN_AGREEING {
             return Err(Reprove::TooFew(
@@ -2572,7 +2705,8 @@ impl Node {
         )
         .await
         .into_iter()
-        .filter_map(Result::ok)
+        .zip(&list)
+        .filter_map(|(reply, &i)| reply.ok().filter(|_| !self.paused(i, self.now())))
         .collect();
         if heights.len() < MIN_AGREEING {
             self.set_alarm(
@@ -2597,7 +2731,8 @@ impl Node {
         )
         .await
         .into_iter()
-        .filter_map(Result::ok)
+        .zip(&list)
+        .filter_map(|(reply, &i)| reply.ok().filter(|_| !self.paused(i, self.now())))
         .collect();
         let first = hashes.first().copied();
         if hashes.len() < MIN_AGREEING || hashes.iter().any(|h| Some(*h) != first) {
@@ -3532,7 +3667,10 @@ impl Node {
             BlockDispatch::Old(deadline) => deadline.call(self, i, download).await,
             BlockDispatch::Ordinary => self.call(i, download).await,
             #[cfg(feature = "server")]
-            BlockDispatch::Electrum(session) => self.dispatched(i, Some(session), download).await,
+            BlockDispatch::Electrum(session) => {
+                self.dispatched(i, Some(session), RequestKind::Lookup, download)
+                    .await
+            }
         };
         let Ok(raw) = reply else {
             return Fetched::Missing;
@@ -3750,7 +3888,7 @@ impl Node {
             let st = lock(&source.state);
             if let Some(map) = &st.fees {
                 newest = Some(newest.unwrap_or(0).max(st.fees_at));
-                if st.genesis_ok == Some(true) && st.bad_until <= now {
+                if st.usable(now) {
                     maps.push((st.fees_at, map.clone()));
                 }
             }
@@ -4295,9 +4433,12 @@ impl Node {
         )
         .await;
         let outpoint = OutPoint { txid, vout };
-        let mut unspent_votes = 0;
+        let mut unspent_voters = Vec::new();
         let mut unsure = false;
         for (&i, answer) in list.iter().zip(answers) {
+            if self.paused(i, self.now()) {
+                continue;
+            }
             match answer {
                 Ok(o) if o.spent => match o.txid {
                     Some(spender) => match self.check_spend(i, spender, outpoint).await {
@@ -4312,11 +4453,11 @@ impl Node {
                     },
                     None => unsure = true,
                 },
-                Ok(_) => unspent_votes += 1,
+                Ok(_) => unspent_voters.push(i),
                 Err(_) => {}
             }
         }
-        if unsure || unspent_votes < MIN_AGREEING {
+        if unsure || unspent_voters.len() < MIN_AGREEING {
             return Ok(None);
         }
         let Ok((tx, Some((_, height)))) = self.get_tx(txid).await else {
@@ -4325,6 +4466,14 @@ impl Node {
         let Some(out) = tx.output.get(vout as usize) else {
             return Ok(None);
         };
+        if unspent_voters
+            .iter()
+            .filter(|&&i| !self.paused(i, self.now()))
+            .count()
+            < MIN_AGREEING
+        {
+            return Ok(None);
+        }
         let (tip_hash, tip_height) = {
             let c = self.read_chain();
             (c.tip_hash(), c.tip_height())
@@ -4430,7 +4579,7 @@ impl Node {
         }
     }
 
-    /// Send to every usable source at once. Success if any accepts.
+    /// Send to every relay-eligible source at once. Success if any accepts.
     pub async fn broadcast(&self, hex: &str) -> Result<Txid, RpcError> {
         #[cfg(feature = "server")]
         let cutoff = Instant::now() + Duration::from_secs(BROADCAST_EARLY_ANSWER_SECS);
@@ -4462,7 +4611,7 @@ impl Node {
                 (posts, false)
             }
         };
-        let list = self.usable_list();
+        let list = self.broadcast_sources();
         if list.is_empty() {
             return Err(RpcError::new(
                 RPC_MISC_ERROR,
@@ -4619,6 +4768,7 @@ impl Node {
         let mut sends = BroadcastSends {
             answered: Default::default(),
             accepted: 0,
+            accepted_while_usable: 0,
             already_confirmed: 0,
             errors: Vec::new(),
         };
@@ -4630,7 +4780,12 @@ impl Node {
                 sends.answered.insert(i);
             }
             match answer {
-                PostAnswer::Accepted if self.usable(i, self.now()) => sends.accepted += 1,
+                PostAnswer::Accepted => {
+                    let now = self.now();
+                    let st = lock(&self.sources[i].state);
+                    sends.accepted += usize::from(st.allows_request(now, RequestKind::Broadcast));
+                    sends.accepted_while_usable += usize::from(st.usable(now));
+                }
                 PostAnswer::AlreadyConfirmed if self.usable(i, self.now()) => {
                     sends.already_confirmed += 1;
                 }
@@ -4679,7 +4834,7 @@ impl Node {
 
     async fn post_once(&self, i: usize, txid: Txid, hex: &str) -> PostAnswer {
         let result = self
-            .call(i, |s| async move {
+            .call_source(i, None, RequestKind::Broadcast, |s| async move {
                 let answer = post_raw(s, hex).await;
                 if already_known(&answer) {
                     info!(%txid, source = %self.name(i), "explorer already had it");
@@ -4807,7 +4962,7 @@ impl Node {
     }
 
     async fn check_broadcast(&self, txid: Txid, generation: u64) {
-        let list = self.usable_list();
+        let list = self.broadcast_sources();
         let started = self.now();
         let (hex, posts, resend, status_sources) = {
             let pending = lock(&self.pending);
@@ -4822,6 +4977,8 @@ impl Node {
             // status checks while another peer's POST keeps failing.
             if p.resend.as_ref().is_some_and(|r| r.final_send) {
                 check.clear();
+            } else {
+                check.retain(|&i| self.usable(i, started));
             }
             (p.hex.clone(), p.posts.clone(), post, check)
         };
@@ -4841,9 +4998,13 @@ impl Node {
         else {
             return;
         };
-        let checked = sightings.iter().any(Option::is_some);
-        let mut seen = sends.accepted;
+        let mut checked = false;
+        let mut seen = sends.accepted_while_usable;
         for (i, sighting) in status_sources.into_iter().zip(sightings) {
+            if !self.usable(i, self.now()) {
+                continue;
+            }
+            checked |= sighting.is_some();
             match sighting {
                 Some(BroadcastSighting::Held) => {
                     p.missed.remove(&i);
@@ -5175,12 +5336,15 @@ impl Node {
             .map(|i| {
                 let healthy = self.healthy(i, now);
                 let st = lock(&self.sources[i].state);
+                let paused = st.paused_until > now;
                 json!({
                     "name": self.sources[i].source.name(),
                     "healthy": healthy,
                     "network_ok": st.genesis_ok,
                     "bad": st.bad_until > now,
                     "bad_reason": st.bad_reason,
+                    "paused_until": paused.then_some(st.paused_until),
+                    "paused_reason": paused.then_some("Paused by operator"),
                     "lagging": st.lagging,
                     "tip_height": st.tip_height,
                     "last_ok_secs_ago": st.last_ok.map(|t| now.saturating_sub(t)),

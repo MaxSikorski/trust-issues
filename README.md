@@ -65,6 +65,11 @@ The browser version is the same five scenes, run by the real Rust code compiled 
   You can read them at `GET /status`, which needs the same login as the RPC.
 - **No wallet calls, no keys, no funds.** The supported RPC list is in `src/rpc.rs` (`SUPPORTED`).
 
+### Trust Issues RPC extensions
+
+- `pausesource <name> [minutes]` pauses lookups and votes for the exact configured explorer name for 60 minutes by default, up to 24 hours. Transaction broadcasts still go to it. The pause clears on restart.
+- `resumesource <name>` ends the explorer's pause early.
+
 ## What has run on it so far
 
 All of this was on signet, with my own test wallets and no real money. Don't take my word for any of it: the transactions are on [mempool.space/signet](https://mempool.space/signet).

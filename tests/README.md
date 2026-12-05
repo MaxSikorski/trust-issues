@@ -277,9 +277,14 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (117)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (122)
 | Test | Checks |
 |---|---|
+| pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
+| a_source_pause_expires_at_the_minute_and_validates_duration | Rejects invalid durations, accepts 24 hours and resumes requests at exactly 60 seconds for a one-minute pause. A fresh node loading the saved state has no pause. |
+| pause_rpcs_require_login_and_status_distinguishes_a_pause | Both methods require login. The cookie and fixed login work, names match exactly and must be unique, help documents the methods, and status shows the operator pause separately from quarantine. |
+| a_pause_stops_a_poll_already_waiting_for_its_request_slot | A tip poll queued for a rate-limit token sends zero requests when the explorer is paused before dispatch. |
+| paused_sources_get_broadcast_posts_but_no_follow_up_reads | The paused explorer accepts a broadcast over both RPC and Electrum, while the broadcast watch only reads from the active explorer. |
 | mempool_entry_uses_verified_bytes_and_prevout_values | One explorer supplies the entry. Transaction size, weight and replaceability come from the decoded transaction, and the fee comes from a txid-checked parent. First-seen time and height survive a later tip. |
 | mempool_entry_keeps_our_broadcast_time_and_height | The entry uses the original broadcast watch time and height and lists the watched parent. Dropping the transaction from both explorers makes the next lookup return −5. |
 | mempool_entry_requires_more_than_an_unconfirmed_status | A 404 and an unknown status of unconfirmed yield −5. Only the latter triggers a raw transaction lookup. |
@@ -629,4 +634,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_tampered_body_emits_neither_topic | Two fake sources alter a block. The next queued transaction reaches the subscriber at sequence zero, with no intervening block or transaction. |
 | zmq_separate_endpoints_work_without_a_subscriber | Binds two loopback PUB sockets with no subscriber, advances the chain and accepts a broadcast. |
 
-**Total: 532 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 537 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

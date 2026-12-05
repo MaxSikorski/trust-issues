@@ -279,9 +279,15 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (112)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (118)
 | Test | Checks |
 |---|---|
+| mempool_entry_uses_verified_bytes_and_prevout_values | One explorer supplies the entry. Transaction size, weight and replaceability come from the decoded transaction, and the fee comes from a txid-checked parent. First-seen time and height survive a later tip. |
+| mempool_entry_keeps_our_broadcast_time_and_height | The entry uses the original broadcast watch time and height and lists the watched parent. Dropping the transaction from both explorers makes the next lookup return −5. |
+| mempool_entry_requires_more_than_an_unconfirmed_status | A 404 and an unknown status of unconfirmed yield −5. Only the latter triggers a raw transaction lookup. |
+| mempool_entry_refuses_a_proven_confirmation_despite_a_stale_sighting | A best-chain Merkle proof takes precedence over another explorer still listing the transaction as unconfirmed. |
+| mempool_entry_refuses_mismatched_transaction_bytes | A transaction whose bytes hash to another txid is refused with −5. |
+| mempool_entry_bounds_parent_lookups_and_zeros_unknown_fees | Four distinct parents cost four raw lookups. Five parents skip fee lookups and return zero. |
 | hybrid_watches_at_55_seconds_and_logs_the_late_refusal | Alice accepts at 1 s. The watch is absent at 54.999 s and present when the RPC succeeds at 55 s. Bob’s refusal at 90 s is logged without transaction hex, and a newer witness keeps its bytes and send time. |
 | hybrid_waits_for_fast_sources | Alice accepts at 1 s and Bob refuses at 4 s. Both have answered when the RPC succeeds at 4 s. |
 | hybrid_a_first_acceptance_at_56_waits_for_every_answer | The RPC first sees an acceptance at 56 s, stays pending, and succeeds at 90 s. |
@@ -460,7 +466,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (118)
+## electrum.rs: the Electrum TCP protocol (120)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -563,6 +569,8 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | fresh_mempool_lists_renew_a_checked_receipt_without_refetching_its_ancestry | Renewal costs four list reads across two explorers. Losing one voucher on the next lookup removes the credit. |
 | stale_complete_lists_cannot_hide_a_newest_block_spend_or_credit | Both indexes follow the new tip and retain the old lists. A locally verified spend removes an older listed coin and credits an address with two empty lists. |
 | fork_switch_between_listing_and_proof_only_raises_a_history_alarm | Both sources list the payment in block A and return branches for block B at the same height. Each gets a history warning and keeps its global standing. |
+| history_bad_proof_alarm_clears_on_the_suppliers_next_good_proof | A wrong Merkle branch raises a warning. Empty lists, a timeout and a peer's valid proof preserve it. The original source's valid proof clears it. |
+| history_unverifiable_alarm_clears_on_the_listers_next_good_proof | A missing proof for a confirmed listing raises a warning. Empty lists, a timeout and a peer's valid proof preserve it. The lister's valid proof clears it. |
 | a_false_confirmation_costs_only_its_claimant_a_vote | An unproved chain nomination leaves two independent mempool nominations and their funded receipt intact. |
 | a_foreign_mempool_spend_is_rejected_before_status_or_parent_proofs | A foreign prevout establishes that the spend does not touch the address. Its lister is quarantined with zero status or proof reads. |
 | refresh_retries_the_front_subscription_then_yields_after_three_failed_tips | Records list request order across four tips. The broken subscription goes first three times, then the healthy one leads. |
@@ -614,7 +622,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-## src/zmq/tests.rs: publisher and RPC (6)
+## src/zmq/tests.rs: publisher and RPC (12)
 
 | Test | Checks |
 |---|---|
@@ -624,5 +632,11 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_a_long_catch_up_announces_only_the_newest_blocks_ending_at_the_tip | 40 new blocks in one poll: only the newest 16 are announced, in order, ending at the tip. |
 | zmq_tampered_body_emits_neither_topic | Two fake sources alter a block. The next queued transaction reaches the subscriber at sequence zero, with no intervening block or transaction. |
 | zmq_separate_endpoints_work_without_a_subscriber | Binds two loopback PUB sockets with no subscriber, advances the chain and accepts a broadcast. |
+| zmq_stalled_peer_hits_message_cap_and_recovers_with_a_gap | Holds a writer while its subscriber stops reading. Inspects all 1,000 outstanding messages including the in-flight write, checks the healthy subscriber's full stream, and verifies the stalled subscriber's FIFO and sequence gap. |
+| zmq_stalled_peer_hits_byte_cap_and_recovers_with_a_gap | Fills exactly 64 MiB including frame headers and the in-flight write, then checks both streams as in the message-cap test. |
+| zmq_refuses_malformed_greeting_and_wrong_socket_type | Closes invalid signature, version, NULL mechanism, role and filler, and rejects READY with the wrong or missing socket type. |
+| zmq_refuses_oversized_frames_and_subscription_tables | Rejects a 257-byte prefix in both formats, an oversized READY before reading the body, and a 65th subscription. |
+| zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
+| zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 528 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 542 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

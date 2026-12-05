@@ -196,6 +196,10 @@ const AMOUNT_KEYS: &[&str] = &[
     "minrelaytxfee",
     "incrementalrelayfee",
     "total_fee",
+    "base",
+    "modified",
+    "ancestor",
+    "descendant",
 ];
 
 /// JSON text the way Bitcoin Core writes it: amounts always with exactly 8
@@ -599,6 +603,7 @@ async fn dispatch_request(
                 "incrementalrelayfee": floor, "unbroadcastcount": 0, "fullrbf": true,
             }))
         }
+        "getmempoolentry" => node.mempool_entry(req_parse(params, 0, "txid")?).await,
         "getrawmempool" => {
             let ours = node.our_mempool();
             if verbosity(params, 0, "verbose", 0) != 0 {
@@ -692,6 +697,7 @@ pub const SUPPORTED: &[&str] = &[
     "gettxout",
     "estimatesmartfee",
     "getmempoolinfo",
+    "getmempoolentry",
     "getrawmempool",
     "sendrawtransaction",
     "testmempoolaccept",

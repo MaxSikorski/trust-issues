@@ -1015,6 +1015,114 @@ async fn a_taller_side_branch_can_catch_up_across_a_difficulty_change() {
 }
 
 #[tokio::test]
+async fn a_shorter_branch_with_more_work_wins_after_more_than_one_walk() {
+    use trust_issues::node::MAX_WALK;
+
+    const FORK: usize = 16;
+    const SHORT_TIP: usize = 2200;
+    const LONG_TIP: usize = 4000;
+    let params = retargeting_regtest();
+    let long = slow_chain(LONG_TIP as u32);
+    let mut short = long[..=FORK].to_vec();
+    for height in FORK + 1..=SHORT_TIP {
+        let prev = short.last().unwrap().header;
+        let bits = if height % 16 == 0 {
+            trust_issues::chain::next_work_required(
+                prev.bits,
+                short[height - 16].header.time,
+                prev.time,
+                &params,
+            )
+        } else {
+            prev.bits
+        };
+        // One fast period hardens the target. The later periods keep it.
+        let time = match height {
+            17..32 => prev.time + 150,
+            SHORT_TIP => long[LONG_TIP].header.time,
+            _ => prev.time + 640,
+        };
+        let mut block = mine(&prev, height as u32, vec![], 2, bits.to_consensus());
+        block.header.time = time;
+        while block.header.validate_pow(block.header.target()).is_err() {
+            block.header.nonce += 1;
+        }
+        short.push(block);
+    }
+    let works = |blocks: &[bitcoin::Block]| {
+        blocks[1..]
+            .iter()
+            .fold(blocks[0].header.work(), |work, b| work + b.header.work())
+    };
+    let long_work = works(&long);
+    let short_work = works(&short);
+    assert!(short_work > long_work);
+    assert!(short.len() < long.len() && short.len() - 1 - FORK > MAX_WALK);
+
+    let sources = [indexed_source("a", &long), indexed_source("b", &long)];
+    let node = retargeting_node(&sources, &long, 0);
+    node.start().await.unwrap();
+    for _ in 0..3 {
+        node.tick().await;
+    }
+    node.with_chain(|c| {
+        assert_eq!(c.tip_hash(), long[LONG_TIP].block_hash());
+        assert_eq!(c.tip_work(), long_work);
+    });
+    for source in &sources {
+        source.set_chain(&short);
+        source.with(|st| {
+            st.extra_headers
+                .extend(short.iter().map(|b| (b.block_hash(), b.header)));
+        });
+    }
+    for _ in 0..3 {
+        node.tick().await;
+    }
+    node.with_chain(|c| {
+        assert_eq!(c.tip_height(), SHORT_TIP as u32);
+        assert_eq!(c.tip_hash(), short[SHORT_TIP].block_hash());
+        assert_eq!(c.tip_work(), short_work);
+        assert_eq!(c.hash_at(FORK as u32), Some(long[FORK].block_hash()));
+        assert!(!c.is_best(&long[LONG_TIP].block_hash()));
+    });
+    assert!(node.is_synced(), "{:?}", node.alarms());
+}
+
+#[tokio::test]
+async fn rotating_short_tips_cannot_repeat_a_failed_deep_walk_during_backoff() {
+    use trust_issues::node::MAX_WALK;
+
+    let (node, [a, b], _, clock) = explorers_switch_branches(4000, 3984, 0, 0).await;
+    b.with(|st| st.visible = 0);
+    let old_tip = node.with_chain(|c| c.tip_hash());
+    a.with(|st| {
+        st.visible = 2200;
+        st.missing_header = Some(st.blocks[17].block_hash());
+    });
+    node.tick().await;
+    let first_probe_count = a.with(|st| st.hash_at_calls);
+    assert_eq!(a.with(|st| st.header_calls), 6 + MAX_WALK);
+    assert_eq!(a.with(|st| st.tip_height_calls), 1);
+
+    for seconds in [1, 598] {
+        clock.advance(seconds);
+        a.with(|st| st.visible -= 1);
+        node.tick().await;
+    }
+    assert_eq!(a.with(|st| st.header_calls), 18 + MAX_WALK);
+    assert_eq!(a.with(|st| st.hash_at_calls), first_probe_count);
+    assert_eq!(a.with(|st| st.tip_height_calls), 1);
+    assert_eq!(node.with_chain(|c| c.tip_hash()), old_tip);
+
+    clock.advance(1);
+    a.with(|st| st.missing_header = None);
+    node.tick().await;
+    let step = a.with(|st| st.blocks[16 + MAX_WALK].block_hash());
+    assert!(node.with_chain(|c| c.contains(&step) && !c.is_best(&step)));
+}
+
+#[tokio::test]
 async fn a_poll_skips_at_most_eight_stored_steps_and_resumes_next_poll() {
     let side = slow_chain(24_000);
     // Retarget every 16 blocks. Five fast periods give this short chain

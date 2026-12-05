@@ -892,6 +892,20 @@ async fn a_source_that_forgets_a_broadcast_gets_it_again() {
     node.recheck_broadcasts().await;
     assert_eq!(b.with(|s| s.received.len()), 2, "re-sent once");
     assert!(b.with(|s| s.mempool.contains_key(&tx.compute_txid())));
+
+    clock.advance(BROADCAST_RECHECK_SECS);
+    node.recheck_broadcasts().await;
+    let (status, raw) = b.with(|s| {
+        s.mempool.clear();
+        (s.status_calls, s.raw_tx_calls)
+    });
+    clock.advance(BROADCAST_RECHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert_eq!(
+        b.with(|s| (s.status_calls, s.raw_tx_calls)),
+        (status, raw + 1)
+    );
+    assert_eq!(b.with(|s| s.received.len()), 3, "raw 404 triggers a resend");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1101,10 +1115,12 @@ async fn an_explorer_that_keeps_dropping_a_broadcast_stops_counting_as_seen() {
     assert_eq!(pair.posts()[1], posts + 1, "held now: no re-send");
     assert!(!has_alarm(&pair.node, &forgotten));
     assert!(!has_alarm(&pair.node, &unseen));
-    // One status read and one raw read per check: no extra requests.
+    // A held transaction can skip a status read on the next check, unlike
+    // a transaction that keeps disappearing.
     let [a, b] = [&pair.a, &pair.b].map(|s| s.with(|st| (st.status_calls, st.raw_tx_calls)));
-    assert_eq!(a, b);
-    assert_eq!(a.0, a.1);
+    assert_eq!(a.1, b.1);
+    assert_eq!(a.0, a.1.div_ceil(2));
+    assert_eq!(b.0, b.1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1134,18 +1150,37 @@ async fn an_unconfirmed_broadcast_is_seen_after_one_raw_read_per_check() {
     let pair = RelayPair::new().await;
     pair.send().await;
     pair.clock.advance(BROADCAST_ALARM_SECS);
-    for check in 1..=2 {
+    for check in 1_usize..=3 {
         pair.node.recheck_broadcasts().await;
         for source in [&pair.a, &pair.b] {
             assert_eq!(
                 source.with(|s| (s.status_calls, s.raw_tx_calls)),
-                (check, check)
+                (check.div_ceil(2), check)
             );
         }
         assert_eq!(pair.posts(), [1, 1]);
         assert!(!has_alarm(&pair.node, "broadcast-not-seen"));
         pair.clock.advance(BROADCAST_RECHECK_SECS);
     }
+
+    // A new tip requires confirmation checks even after a verified sighting.
+    let mut blocks = pair.a.with(|s| s.blocks.clone());
+    blocks.push(mine(
+        &blocks[3].header,
+        4,
+        vec![pair.tx.clone()],
+        1,
+        REGTEST_BITS,
+    ));
+    for source in [&pair.a, &pair.b] {
+        source.set_chain(&blocks);
+    }
+    pair.node.poll_round().await;
+    pair.node.recheck_broadcasts().await;
+    assert!(pair.node.our_mempool().is_empty());
+    let counts = [&pair.a, &pair.b].map(|s| s.with(|st| (st.status_calls, st.raw_tx_calls)));
+    assert!(counts.iter().any(|&(status, _)| status == 3));
+    assert!(counts.iter().all(|&(_, raw)| raw == 3));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1227,6 +1262,40 @@ async fn a_different_transaction_does_not_count_as_a_broadcast_sighting() {
     assert_eq!(pair.b.with(|s| s.raw_tx_calls), 1);
     assert_eq!(pair.posts(), [1, 1]);
     assert!(has_alarm(&pair.node, "broadcast-not-seen"));
+    assert!(has_alarm(&pair.node, "source-bad:bob"));
+    pair.clock.advance(trust_issues::node::BAD_FOR_SECS - 1);
+    assert_eq!(pair.node.status()["sources"][1]["bad"], true);
+    pair.clock.advance(1);
+    assert_eq!(pair.node.status()["sources"][1]["bad"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_raw_follow_up_is_unknown() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    let saved = || trust_issues::state::decode(&pair.node.save_state().unwrap()).unwrap();
+    let last_check = saved().pending[0].last_check;
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| {
+            s.raw_tx_delay = Some(Duration::from_secs(90));
+            s.raw_tx_fail = Some(SourceError::Transport("request timed out".into()));
+        });
+    }
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    let start = tokio::time::Instant::now();
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(start.elapsed(), Duration::from_secs(90));
+    for source in [&pair.a, &pair.b] {
+        assert_eq!(source.with(|s| (s.status_calls, s.raw_tx_calls)), (1, 2));
+    }
+    assert_eq!(pair.posts(), [1, 1]);
+    assert_eq!(saved().pending[0].last_check, last_check);
+    pair.clock.advance(BROADCAST_ALARM_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(!has_alarm(&pair.node, "broadcast-not-seen"));
+    assert!(!has_alarm(&pair.node, "source-bad:"));
 }
 
 #[tokio::test(start_paused = true)]

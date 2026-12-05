@@ -6,12 +6,15 @@ mod common;
 
 use std::sync::Arc;
 
-use bitcoin::{Block, OutPoint};
+use bitcoin::hashes::Hash;
+use bitcoin::{Block, OutPoint, ScriptBuf, WScriptHash};
 use common::*;
+use serde_json::{Value, json};
 use trust_issues::node::{
     FEE_MAX_AGE_SECS, FEE_REFRESH_SECS, LAG_SECS, ManualClock, Node, TIP_CRITICAL_SECS,
     TIP_WARN_SECS,
 };
+use trust_issues::rpc::dispatch;
 use trust_issues::source::{Outspend, Source, SourceError};
 
 fn has_alarm(node: &Node, prefix: &str) -> bool {
@@ -214,10 +217,11 @@ async fn bootstrap_needs_two_sources_agreeing_six_blocks_down() {
 
 // ---------- gettxout: "spent" is provable, "unspent" is not ----------
 
-/// A chain where block 2 holds a funding tx paying to output 0.
+/// A chain where block 2 holds a funding tx with a synthetic P2WSH channel output.
 fn chain_with_funding() -> (Vec<Block>, bitcoin::Transaction) {
     let mut blocks = build_chain(1, 1);
-    let funding = spend(&blocks[1].txdata[0], 0, 1_000_000, 4);
+    let mut funding = spend(&blocks[1].txdata[0], 0, 1_000_000, 4);
+    funding.output[0].script_pubkey = ScriptBuf::new_p2wsh(&WScriptHash::from_byte_array([4; 32]));
     let b2 = mine(&blocks[1].header, 2, vec![funding.clone()], 1, REGTEST_BITS);
     blocks.push(b2);
     extend(&mut blocks, 3, 1);
@@ -252,6 +256,98 @@ async fn unspent_needs_two_agreeing_sources_and_a_proven_confirmation() {
             .unwrap()
             .is_none(),
         "one voice isn't enough"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_funding_needs_a_walked_header_and_a_spend_wins() {
+    let (mut blocks, funding) = chain_with_funding();
+    let hash = blocks[2].block_hash();
+    let tip = blocks[5].block_hash();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let mut cfg = settings(Some((5, tip)));
+    cfg.electrum_headers_from = Some(2);
+    let clock = Arc::new(ManualClock::new(blocks[5].header.time.into()));
+    let node = Node::new(cfg, vec![a.clone(), b.clone()], clock.clone());
+    node.start().await.unwrap();
+
+    let txid = funding.compute_txid();
+    let outpoint = json!([txid.to_string(), 0]);
+    let height = json!([2]);
+    let block = json!([hash.to_string()]);
+    let height_reads = || a.with(|s| s.hash_at_calls) + b.with(|s| s.hash_at_calls);
+    assert!(node.with_chain(|c| c.proven_hash_below(2).is_none()));
+    let reads = height_reads();
+    assert!(
+        dispatch(&node, "gettxout", &outpoint)
+            .await
+            .unwrap()
+            .is_null()
+    );
+    assert_eq!(height_reads(), reads, "gettxout does not ask for a vote");
+    assert!(dispatch(&node, "getblock", &block).await.is_err());
+    assert!(dispatch(&node, "getblockheader", &block).await.is_err());
+
+    assert_eq!(
+        dispatch(&node, "getblockhash", &height).await.unwrap(),
+        block[0]
+    );
+    assert_eq!(height_reads(), reads + 2, "getblockhash needs two votes");
+    assert!(
+        node.deep_header(&hash).is_some(),
+        "the voted header is cached"
+    );
+    assert!(
+        dispatch(&node, "gettxout", &outpoint)
+            .await
+            .unwrap()
+            .is_null()
+    );
+
+    node.tick().await;
+    assert!(node.with_chain(|c| c.deep_walk_done() && c.walked_header(&hash).is_some()));
+    let reads = height_reads();
+    let out = dispatch(&node, "gettxout", &outpoint).await.unwrap();
+    assert_eq!(
+        dispatch(&node, "getblockhash", &height).await.unwrap(),
+        block[0]
+    );
+    assert_eq!(height_reads(), reads, "the walk eliminates the height vote");
+    let header = dispatch(&node, "getblockheader", &block).await.unwrap();
+    assert_eq!(header["height"], 2);
+    assert_eq!(
+        header["merkleroot"],
+        blocks[2].header.merkle_root.to_string()
+    );
+    let body = dispatch(&node, "getblock", &block).await.unwrap();
+    assert_eq!(body["height"], 2);
+    assert_eq!(body["tx"][1], txid.to_string());
+
+    assert_eq!(
+        out["bestblock"],
+        tip.to_string(),
+        "walked funding is unspent"
+    );
+    assert_eq!(out["confirmations"], 4);
+    assert_eq!(out["value"], 0.01);
+    assert_eq!(out["coinbase"], false);
+
+    let spender = spend(&funding, 0, 900_000, 5);
+    let spender_id = spender.compute_txid();
+    blocks.push(mine(&blocks[5].header, 6, vec![spender], 1, REGTEST_BITS));
+    a.set_chain(&blocks);
+    b.set_chain(&blocks);
+    clock.set(blocks[6].header.time.into());
+    node.tick().await;
+    assert_eq!(
+        dispatch(&node, "gettxout", &outpoint).await.unwrap(),
+        Value::Null
+    );
+    assert!(
+        [&a, &b]
+            .iter()
+            .any(|s| s.with(|s| s.last_raw_tx == Some(spender_id)))
     );
 }
 

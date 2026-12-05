@@ -324,14 +324,12 @@ impl OmissionAlarms {
         *last = Instant::now();
     }
 
-    pub(super) fn omission_alarms(&mut self, alarms: &mut BTreeMap<String, Alarm>) {
-        self.0.retain(|code, (last, alarm)| {
-            let active = last.elapsed() < OMISSION_TTL;
-            if active {
+    pub(super) fn omission_alarms(&self, alarms: &mut BTreeMap<String, Alarm>) {
+        for (code, (last, alarm)) in &self.0 {
+            if last.elapsed() < OMISSION_TTL {
                 alarms.insert(code.clone(), alarm.clone());
             }
-            active
-        });
+        }
     }
 }
 

@@ -31,7 +31,7 @@ Run the wallet setup checks separately from Cargo.
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
 
-## chain_rules.rs: the header chain (96)
+## chain_rules.rs: the header chain (98)
 | Test | Checks |
 |---|---|
 | valid_chain_extends_from_checkpoint | A valid run of headers extends the chain; heights, confirmations, next block |
@@ -64,6 +64,8 @@ Run the wallet setup checks separately from Cargo.
 | nearby_tips_cost_only_the_missing_headers | At height 5000, one, two or six new blocks, a sibling, and a sibling with a child each cost exactly their missing headers and no height requests |
 | a_deep_fork_advances_from_the_headers_kept_on_a_side_branch | From height 5000 with common ancestors at 2984 and 2000, the first step stays on a side branch and the node reaches the honest tip at 7017 within four rounds |
 | a_taller_side_branch_can_catch_up_across_a_difficulty_change | A retarget gives the branch at 6000 more work than its rival at 7872. The next poll advances past that stored header and switches to the winning tip at 8000 |
+| a_shorter_branch_with_more_work_wins_after_more_than_one_walk | Two explorers switch from height 4000 to a harder branch at 2200, more than one walk from the fork. The node verifies the new branch, switches to it, and reports synced |
+| rotating_short_tips_cannot_repeat_a_failed_deep_walk_during_backoff | A missing ancestor stops the deep walk. Two changes of the lower tip cost six headers each and no height probes. The full walk retries at 600 seconds |
 | a_poll_skips_at_most_eight_stored_steps_and_resumes_next_poll | A short, high-work chain stays ahead while the node builds a competing branch to 24000. Each poll starts at the last matched height and looks up at most two more heights in increasing order |
 | a_tip_height_one_block_behind_still_allows_a_full_step | A height one block behind the advertised hash at the 2016-header boundary still lets the node reach the tip in two rounds |
 | an_exhausted_walk_retries_the_same_tip_after_ten_minutes | A lagging height costs one full walk and the overlapping step is unavailable. After the height catches up, the unchanged tip gets six header requests at 599 seconds and a full retry at 600 |
@@ -639,4 +641,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 542 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 544 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

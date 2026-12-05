@@ -775,9 +775,10 @@ impl Node {
             )
             .await?
             .ok_or_else(unavailable)?;
+        let proven = proven_hash(&votes);
         let now = self.now();
         votes.retain(|&(i, _)| !self.paused(i, now));
-        if proven_hash(&votes).or_else(|| Self::old_block_winner(&votes)) != Some(hash)
+        if proven.or_else(|| Self::old_block_winner(&votes)) != Some(hash)
             || self.impossible_below_checkpoint(height, &hash)
         {
             return Err(unavailable());

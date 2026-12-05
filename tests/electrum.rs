@@ -11,7 +11,7 @@ use common::*;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use trust_issues::electrum::{peer_allowed, serve_connection};
-use trust_issues::node::{ManualClock, Node, header_hex};
+use trust_issues::node::{BAD_FOR_SECS, ManualClock, Node, TIP_CRITICAL_SECS, header_hex};
 use trust_issues::proof::verify_merkle_branch;
 
 struct Client(BufReader<DuplexStream>);
@@ -1199,6 +1199,72 @@ async fn old_header_disagreement_checks_the_remaining_voters() {
     }
     let mut c = Client::connect(node);
     assert!(c.call("blockchain.block.header", json!([3])).await["error"].is_object());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_paused_old_header_voter_is_quarantined_when_the_walk_proves_its_vote_wrong() {
+    let blocks = build_chain(10, 1);
+    let side = build_chain(10, 2);
+    let a = FakeSource::honest("alice", &blocks);
+    let b = FakeSource::honest("bob", &blocks);
+    let c = FakeSource::honest("carol", &blocks);
+    let mut cfg = settings(Some((8, blocks[8].block_hash())));
+    // Height 3 is below the wallet floor, but walking to 4 proves its hash.
+    cfg.electrum_headers_from = Some(4);
+    let tip_time = u64::from(blocks[10].header.time);
+    let clock = Arc::new(ManualClock::new(tip_time + TIP_CRITICAL_SECS));
+    let node = Arc::new(Node::new(
+        cfg,
+        vec![b.clone(), a.clone(), c.clone()],
+        clock.clone(),
+    ));
+    node.tick().await;
+    assert_eq!(node.status()["headers_proven_from"], 8);
+    assert_eq!(node.with_chain(|chain| chain.proven_hash_below(3)), None);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    a.with(|s| {
+        s.at_height.insert(3, side[3].block_hash());
+        s.hash_at_heights = Some(Vec::new());
+    });
+    for source in [&b, &c] {
+        source.with(|s| {
+            s.header_delay = Some(Duration::from_secs(5));
+            s.header_hashes = Some(Vec::new());
+        });
+    }
+
+    let mut client = Client::connect(node.clone());
+    let lookup = client.call("blockchain.block.header", json!([3]));
+    tokio::pin!(lookup);
+    tokio::select! {
+        reply = &mut lookup => panic!("header fetch finished early: {reply}"),
+        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    assert!(a.with(|s| s.hash_at_heights.as_deref() == Some(&[3])));
+    assert!([&b, &c].iter().any(|source| {
+        source.with(|s| s.header_hashes.as_deref() == Some(&[blocks[3].block_hash()]))
+    }));
+
+    clock.set(tip_time + 60);
+    let request = br#"{"id":1,"method":"pausesource","params":["alice",1]}"#;
+    let (_, pause) = trust_issues::rpc::process_body(&node, request).await;
+    assert!(pause["error"].is_null());
+    for source in [&b, &c] {
+        source.with(|s| s.header_delay = None);
+    }
+    node.tick().await;
+    assert_eq!(
+        node.with_chain(|chain| chain.proven_hash_below(3)),
+        Some(blocks[3].block_hash())
+    );
+    assert_eq!(lookup.await["result"], header_hex(&blocks[3].header));
+    assert_eq!(node.status()["sources"][1]["bad"], true);
+
+    clock.advance(BAD_FOR_SECS - 1);
+    assert!(node.status()["sources"][1]["paused_until"].is_null());
+    assert_eq!(node.status()["sources"][1]["bad"], true);
+    clock.advance(1);
+    assert_eq!(node.status()["sources"][1]["bad"], false);
 }
 
 #[tokio::test(start_paused = true)]

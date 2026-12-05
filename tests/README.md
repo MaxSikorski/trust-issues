@@ -277,14 +277,16 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (122)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (124)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
+| a_paused_source_starts_a_fresh_lag_timer_after_resume_or_expiry | A paused explorer raises no lag warning while peers advance. Pausing clears an existing warning immediately, and both resume and expiry start a fresh 30-minute timer. |
 | a_source_pause_expires_at_the_minute_and_validates_duration | Rejects invalid durations, accepts 24 hours and resumes requests at exactly 60 seconds for a one-minute pause. A fresh node loading the saved state has no pause. |
 | pause_rpcs_require_login_and_status_distinguishes_a_pause | Both methods require login. The cookie and fixed login work, names match exactly and must be unique, help documents the methods, and status shows the operator pause separately from quarantine. |
 | a_pause_stops_a_poll_already_waiting_for_its_request_slot | A tip poll queued for a rate-limit token sends zero requests when the explorer is paused before dispatch. |
 | paused_sources_get_broadcast_posts_but_no_follow_up_reads | The paused explorer accepts a broadcast over both RPC and Electrum, while the broadcast watch only reads from the active explorer. |
+| two_paused_confirmed_rejections_return_already_in_chain | Two paused explorers report a transaction already in chain. All three receive the POST, and RPC returns error −27 despite the active explorer's rejection. |
 | mempool_entry_uses_verified_bytes_and_prevout_values | One explorer supplies the entry. Transaction size, weight and replaceability come from the decoded transaction, and the fee comes from a txid-checked parent. First-seen time and height survive a later tip. |
 | mempool_entry_keeps_our_broadcast_time_and_height | The entry uses the original broadcast watch time and height and lists the watched parent. Dropping the transaction from both explorers makes the next lookup return −5. |
 | mempool_entry_requires_more_than_an_unconfirmed_status | A 404 and an unknown status of unconfirmed yield −5. Only the latter triggers a raw transaction lookup. |
@@ -467,7 +469,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (120)
+## electrum.rs: the Electrum TCP protocol (121)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -512,6 +514,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | malformed_lines_do_not_extend_the_idle_deadline | An invalid request and a blank frame at 899 seconds leave the original idle timeout intact |
 | merkle_proofs_use_headers_already_walked_below_the_checkpoint | A proof checks against a locally walked header at height 3 below checkpoint 8 |
 | old_header_disagreement_checks_the_remaining_voters | A two-against-two vote below the checkpoint fails after all four answers |
+| a_paused_old_header_voter_is_quarantined_when_the_walk_proves_its_vote_wrong | A vote cast before a pause earns a 24-hour quarantine when the walk proves it wrong during the header fetch. The wallet receives the correct header. |
 | stalled_electrum_old_headers_keep_the_wallet_deadline | A stalled old-header vote releases the request at the original 45-second wallet deadline |
 | an_invalid_reply_cannot_hold_a_writer_past_idle_expiry | A blocked error response at 899 seconds still closes at the existing idle deadline |
 | an_ordinary_burst_after_electrum_waits_at_most_one_refill | After an Electrum relay, five simultaneous fee queries reach both five-token sources within one ten-second refill interval while a second relay competes |
@@ -634,4 +637,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_tampered_body_emits_neither_topic | Two fake sources alter a block. The next queued transaction reaches the subscriber at sequence zero, with no intervening block or transaction. |
 | zmq_separate_endpoints_work_without_a_subscriber | Binds two loopback PUB sockets with no subscriber, advances the chain and accepts a broadcast. |
 
-**Total: 537 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 540 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

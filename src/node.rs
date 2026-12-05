@@ -1612,10 +1612,17 @@ impl Node {
     ) -> Option<BlockHash> {
         let proven = self.read_chain().proven_hash_below(height)?;
         for &(i, h) in answers {
-            if h == proven || !self.usable(i, self.clock.now()) {
+            if h == proven {
                 continue;
             }
-            let follows_us = lock(&self.sources[i].state).follows_us;
+            let follows_us = {
+                let st = lock(&self.sources[i].state);
+                // A lookup pause does not invalidate evidence from an earlier vote.
+                if st.genesis_ok != Some(true) || st.bad_until > self.now() {
+                    continue;
+                }
+                st.follows_us
+            };
             if follows_us || self.impossible_below_checkpoint(height, &h) {
                 self.mark_bad(
                     i,
@@ -1845,9 +1852,16 @@ impl Node {
                 "minutes must be from 1 to 1440",
             ));
         }
-        let mut st = lock(&self.sources[i].state);
-        st.paused_until = self.now().saturating_add(minutes * 60);
-        Ok(st.paused_until)
+        let paused_until = {
+            let mut st = lock(&self.sources[i].state);
+            st.paused_until = self.now().saturating_add(minutes * 60);
+            st.behind_since = None;
+            st.lagging = false;
+            st.paused_until
+        };
+        // Alarms are set with no source lock held.
+        self.clear_alarm(&format!("source-lagging:{name}"));
+        Ok(paused_until)
     }
 
     #[cfg(feature = "server")]
@@ -3714,7 +3728,7 @@ impl Node {
         for h in &self.sources {
             let mut st = lock(&h.state);
             match st.tip_height {
-                Some(t) if best > t + LAG_BLOCKS => {
+                Some(t) if st.allows_request(now, RequestKind::Lookup) && best > t + LAG_BLOCKS => {
                     let since = *st.behind_since.get_or_insert(now);
                     st.lagging = now.saturating_sub(since) >= LAG_SECS;
                 }
@@ -4786,7 +4800,7 @@ impl Node {
                     sends.accepted += usize::from(st.allows_request(now, RequestKind::Broadcast));
                     sends.accepted_while_usable += usize::from(st.usable(now));
                 }
-                PostAnswer::AlreadyConfirmed if self.usable(i, self.now()) => {
+                PostAnswer::AlreadyConfirmed if self.can_broadcast(i, self.now()) => {
                     sends.already_confirmed += 1;
                 }
                 PostAnswer::Refused(e) | PostAnswer::Unavailable(e) => sends.errors.push(e),

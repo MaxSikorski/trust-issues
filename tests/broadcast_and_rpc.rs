@@ -11,7 +11,8 @@ use common::*;
 use serde_json::{Value, json};
 use trust_issues::node::{
     BROADCAST_ALARM_SECS, BROADCAST_FIRST_CHECK_SECS, BROADCAST_GIVE_UP_SECS,
-    BROADCAST_RECHECK_SECS, MAX_WALK, ManualClock, Node, TIP_WARN_SECS, header_hex,
+    BROADCAST_RECHECK_SECS, LAG_BLOCKS, LAG_SECS, MAX_WALK, ManualClock, Node,
+    RPC_VERIFY_ALREADY_IN_CHAIN, TIP_WARN_SECS, header_hex,
 };
 use trust_issues::rpc::{Auth, process_body, router, to_core_json};
 use trust_issues::source::{Source, SourceError};
@@ -124,6 +125,54 @@ async fn pausing_sources_skips_polls_and_votes_without_weakening_agreement() {
     assert!(a.with(|s| s.calls) > a_calls);
     assert!(node.is_synced());
     assert_eq!(node.deep_hash_at(3).await.unwrap(), blocks[3].block_hash());
+}
+
+#[tokio::test]
+async fn a_paused_source_starts_a_fresh_lag_timer_after_resume_or_expiry() {
+    let blocks = build_chain(10 + LAG_BLOCKS + 1, 1);
+    let a = FakeSource::honest("alice", &blocks);
+    let b = FakeSource::honest("bob", &blocks);
+    let c = FakeSource::honest("carol", &blocks);
+    for source in [&a, &b, &c] {
+        source.with(|s| s.visible = 10);
+    }
+    let (node, clock) = started_node(&[a, b.clone(), c.clone()], &blocks).await;
+    assert_eq!(node.status()["sources"][0]["tip_height"], 10);
+    let (_, pause) = rpc(&node, "pausesource", json!(["alice"])).await;
+    assert!(pause["error"].is_null());
+    let tip = blocks.len() as u32 - 1;
+    for source in [&b, &c] {
+        source.with(|s| s.visible = tip);
+    }
+    node.tick().await;
+    assert_eq!(node.status()["tip"]["height"], tip);
+
+    let assert_lagging = |expected| {
+        assert_eq!(node.status()["sources"][0]["lagging"], expected);
+        assert_eq!(has_alarm(&node, "source-lagging:alice"), expected);
+    };
+    clock.advance(LAG_SECS);
+    node.tick().await;
+    assert_lagging(false);
+
+    let (_, resume) = rpc(&node, "resumesource", json!(["alice"])).await;
+    assert!(resume["error"].is_null());
+    node.tick().await;
+    assert_lagging(false);
+    clock.advance(LAG_SECS);
+    node.tick().await;
+    assert_lagging(true);
+
+    let (_, pause) = rpc(&node, "pausesource", json!(["alice", 1])).await;
+    assert!(pause["error"].is_null());
+    assert_lagging(false);
+    clock.advance(60);
+    node.tick().await;
+    assert!(node.status()["sources"][0]["paused_until"].is_null());
+    assert_lagging(false);
+    clock.advance(LAG_SECS);
+    node.tick().await;
+    assert_lagging(true);
 }
 
 #[tokio::test]
@@ -536,6 +585,32 @@ async fn two_confirmed_rejections_return_core_error_unless_a_peer_accepts() {
     c.with(|s| s.reject_body = None);
     let (_, reply) = rpc(&node, "sendrawtransaction", params).await;
     assert_eq!(reply["result"], tx.compute_txid().to_string());
+}
+
+#[tokio::test]
+async fn two_paused_confirmed_rejections_return_already_in_chain() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("alice", &blocks);
+    let b = FakeSource::honest("bob", &blocks);
+    let c = FakeSource::honest("carol", &blocks);
+    let (node, _) = started_node(&[a.clone(), b.clone(), c.clone()], &blocks).await;
+    let message = "Transaction outputs already in utxo set";
+    for source in [&a, &b] {
+        source.with(|s| s.reject_body = Some(message.into()));
+        let (_, pause) = rpc(&node, "pausesource", json!([source.name()])).await;
+        assert!(pause["error"].is_null());
+    }
+    c.with(|s| s.reject_body = Some("min relay fee not met".into()));
+
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let (_, reply) = rpc(&node, "sendrawtransaction", json!([tx_hex(&tx)])).await;
+    for source in [&a, &b, &c] {
+        assert_eq!(source.with(|s| s.received.len()), 1);
+    }
+    assert_eq!(
+        reply["error"],
+        json!({"code": RPC_VERIFY_ALREADY_IN_CHAIN, "message": message})
+    );
 }
 
 #[tokio::test]

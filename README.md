@@ -1,6 +1,23 @@
-# Trust Issues
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/favicon-dark.svg">
+    <img src="docs/favicon-light.svg" alt="Trust Issues logo: three hexagons whose notches form a block in the middle" width="96" height="96">
+  </picture>
+</p>
 
-**Not a node. Just a chorus of block explorers it doesn't believe.**
+<h1 align="center">Trust Issues</h1>
+
+<p align="center"><strong>Not a node. Just a chorus of block explorers it doesn't believe.</strong></p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/status-signet%20only-orange?style=flat-square" alt="Status: signet only">
+  <a href="https://github.com/MaxSikorski/trust-issues/stargazers"><img src="https://img.shields.io/github/stars/MaxSikorski/trust-issues?style=flat-square&logo=github&label=stars" alt="GitHub stars"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/MaxSikorski/trust-issues?style=flat-square" alt="License: Apache-2.0"></a>
+  <a href="https://github.com/sponsors/MaxSikorski"><img src="https://img.shields.io/github/sponsors/MaxSikorski?style=flat-square&logo=githubsponsors&label=sponsors&color=EA4AAA" alt="GitHub Sponsors"></a>
+  <a href="https://njump.me/npub18rxdd7k5ayly50965a9rv8r7qrqmxn3tjsdp348xg205msrwyc9sacjx70"><img src="https://img.shields.io/badge/nostr-follow-8E44AD?style=flat-square&logo=nostr&logoColor=white" alt="Follow on Nostr"></a>
+  <a href="https://github.com/MaxSikorski"><img src="https://img.shields.io/github/followers/MaxSikorski?style=flat-square&logo=github&label=follow" alt="Follow on GitHub"></a>
+  <a href="https://maxsikorski.github.io/trust-issues/"><img src="https://img.shields.io/badge/website-trust--issues-000000?style=flat-square" alt="Website"></a>
+</p>
 
 Trust Issues stands in for `bitcoind` under a home Lightning node. Instead of downloading the whole blockchain, it reads the chain from several block explorers over Tor, and it doesn't take any of them at their word:
 - it **checks everything it can prove**: proof of work on every header, block hashes, merkle roots;
@@ -112,6 +129,8 @@ docker compose --profile lnd up    # LND
 For ZMQ, set `zmq_pub_raw_block = "tcp://127.0.0.1:23332"` and `zmq_pub_raw_tx = "tcp://127.0.0.1:23333"` in the Trust Issues TOML. These are the RaspiBlitz signet endpoints. Point LND’s `bitcoind.zmqpubrawblock` and `bitcoind.zmqpubrawtx` at the corresponding addresses and LND can run without `bitcoind.rpcpolling`. Wildcard binds (`0.0.0.0`, `[::]`) are refused: bind a loopback or private address. For separate Docker containers, give Trust Issues a fixed private address on its network (for example `ipv4_address` in a compose override) and bind to that. With `bitcoind.rpcpolling=true`, both publishers can stay off.
 
 Each ZMQ endpoint allows 16 TCP peers, including handshakes, which time out after five seconds. Each peer may register 64 subscriptions with prefixes up to 256 bytes. Peer frames are limited to 266 bytes of content. Each subscriber can have up to 1,000 notifications and 64 MiB of wire data outstanding in the publisher, including the notification being written. A shared endpoint uses one queue per subscriber for both topics. When either limit would be exceeded, the publisher drops the new notification for that subscriber, which sees a gap in the topic sequence.
+
+LND logs a warning that the chain backend has fewer than 6 outbound peers. That is expected and never fatal: each "peer" Trust Issues reports is one healthy explorer, and I report the real count rather than inflate it. Trust Issues raises its own alarm on `/status` when too few explorers answer.
 
 The Lightning node starts only after Trust Issues says it's synced, so the first start takes a few minutes. If the Lightning node didn't start (compose gave up waiting), run the same `up` again once Trust Issues is healthy.
 

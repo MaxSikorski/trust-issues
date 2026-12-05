@@ -603,6 +603,20 @@ async fn a_source_that_forgets_a_broadcast_gets_it_again() {
     node.recheck_broadcasts().await;
     assert_eq!(b.with(|s| s.received.len()), 2, "re-sent once");
     assert!(b.with(|s| s.mempool.contains_key(&tx.compute_txid())));
+
+    clock.advance(BROADCAST_RECHECK_SECS);
+    node.recheck_broadcasts().await;
+    let (status, raw) = b.with(|s| {
+        s.mempool.clear();
+        (s.status_calls, s.raw_tx_calls)
+    });
+    clock.advance(BROADCAST_RECHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert_eq!(
+        b.with(|s| (s.status_calls, s.raw_tx_calls)),
+        (status, raw + 1)
+    );
+    assert_eq!(b.with(|s| s.received.len()), 3, "raw 404 triggers a resend");
 }
 
 #[tokio::test(start_paused = true)]
@@ -812,10 +826,12 @@ async fn an_explorer_that_keeps_dropping_a_broadcast_stops_counting_as_seen() {
     assert_eq!(pair.posts()[1], posts + 1, "held now: no re-send");
     assert!(!has_alarm(&pair.node, &forgotten));
     assert!(!has_alarm(&pair.node, &unseen));
-    // One status read and one raw read per check: no extra requests.
+    // A held transaction can skip a status read on the next check, unlike
+    // a transaction that keeps disappearing.
     let [a, b] = [&pair.a, &pair.b].map(|s| s.with(|st| (st.status_calls, st.raw_tx_calls)));
-    assert_eq!(a, b);
-    assert_eq!(a.0, a.1);
+    assert_eq!(a.1, b.1);
+    assert_eq!(a.0, a.1.div_ceil(2));
+    assert_eq!(b.0, b.1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -845,18 +861,37 @@ async fn an_unconfirmed_broadcast_is_seen_after_one_raw_read_per_check() {
     let pair = RelayPair::new().await;
     pair.send().await;
     pair.clock.advance(BROADCAST_ALARM_SECS);
-    for check in 1..=2 {
+    for check in 1_usize..=3 {
         pair.node.recheck_broadcasts().await;
         for source in [&pair.a, &pair.b] {
             assert_eq!(
                 source.with(|s| (s.status_calls, s.raw_tx_calls)),
-                (check, check)
+                (check.div_ceil(2), check)
             );
         }
         assert_eq!(pair.posts(), [1, 1]);
         assert!(!has_alarm(&pair.node, "broadcast-not-seen"));
         pair.clock.advance(BROADCAST_RECHECK_SECS);
     }
+
+    // A new tip requires confirmation checks even after a verified sighting.
+    let mut blocks = pair.a.with(|s| s.blocks.clone());
+    blocks.push(mine(
+        &blocks[3].header,
+        4,
+        vec![pair.tx.clone()],
+        1,
+        REGTEST_BITS,
+    ));
+    for source in [&pair.a, &pair.b] {
+        source.set_chain(&blocks);
+    }
+    pair.node.poll_round().await;
+    pair.node.recheck_broadcasts().await;
+    assert!(pair.node.our_mempool().is_empty());
+    let counts = [&pair.a, &pair.b].map(|s| s.with(|st| (st.status_calls, st.raw_tx_calls)));
+    assert!(counts.iter().any(|&(status, _)| status == 3));
+    assert!(counts.iter().all(|&(_, raw)| raw == 3));
 }
 
 #[tokio::test(start_paused = true)]
@@ -938,6 +973,40 @@ async fn a_different_transaction_does_not_count_as_a_broadcast_sighting() {
     assert_eq!(pair.b.with(|s| s.raw_tx_calls), 1);
     assert_eq!(pair.posts(), [1, 1]);
     assert!(has_alarm(&pair.node, "broadcast-not-seen"));
+    assert!(has_alarm(&pair.node, "source-bad:bob"));
+    pair.clock.advance(trust_issues::node::BAD_FOR_SECS - 1);
+    assert_eq!(pair.node.status()["sources"][1]["bad"], true);
+    pair.clock.advance(1);
+    assert_eq!(pair.node.status()["sources"][1]["bad"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_raw_follow_up_is_unknown() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    let saved = || trust_issues::state::decode(&pair.node.save_state().unwrap()).unwrap();
+    let last_check = saved().pending[0].last_check;
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| {
+            s.raw_tx_delay = Some(Duration::from_secs(90));
+            s.raw_tx_fail = Some(SourceError::Transport("request timed out".into()));
+        });
+    }
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    let start = tokio::time::Instant::now();
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(start.elapsed(), Duration::from_secs(90));
+    for source in [&pair.a, &pair.b] {
+        assert_eq!(source.with(|s| (s.status_calls, s.raw_tx_calls)), (1, 2));
+    }
+    assert_eq!(pair.posts(), [1, 1]);
+    assert_eq!(saved().pending[0].last_check, last_check);
+    pair.clock.advance(BROADCAST_ALARM_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(!has_alarm(&pair.node, "broadcast-not-seen"));
+    assert!(!has_alarm(&pair.node, "source-bad:"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2039,6 +2108,182 @@ async fn send_then_see_it_in_our_mempool_and_spending_lookup() {
         .await
         .1;
     assert_eq!(v["result"][0]["reject-reason"], "txn-already-in-mempool");
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_uses_verified_bytes_and_prevout_values() {
+    let mut blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let prev = &blocks[1].txdata[0];
+    let mut tx = spend(prev, 0, prev.output[0].value.to_sat() - 1234, 8);
+    tx.input[0].sequence = bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME;
+    tx.input[0].witness.push([42; 32]);
+    let txid = tx.compute_txid();
+    a.with(|s| s.mempool.insert(txid, tx.clone()));
+    let (status, response) = rpc(&node, "getmempoolentry", json!({"txid": txid.to_string()})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        response["result"],
+        json!({
+            "vsize": tx.vsize(), "weight": tx.weight().to_wu(),
+            "wtxid": tx.compute_wtxid().to_string(),
+            "time": node.now(), "height": 3,
+            "ancestorcount": 1, "ancestorsize": tx.vsize(),
+            "descendantcount": 1, "descendantsize": tx.vsize(),
+            "fees": {"base": 0.00001234, "modified": 0.00001234,
+                     "ancestor": 0.00001234, "descendant": 0.00001234},
+            "depends": [], "spentby": [], "bip125-replaceable": true, "unbroadcast": false,
+        })
+    );
+
+    extend(&mut blocks, 1, 9);
+    a.set_chain(&blocks);
+    b.set_chain(&blocks);
+    clock.advance(600);
+    node.poll_round().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 4);
+    // Neither the clock nor a later lookup replaces a first sighting.
+    assert_eq!(
+        rpc(&node, "getmempoolentry", json!([txid.to_string()]))
+            .await
+            .1["result"],
+        response["result"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_keeps_our_broadcast_time_and_height() {
+    let mut blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let parent = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let tx = spend(&parent, 0, 3000, 8);
+    node.broadcast(&tx_hex(&parent)).await.unwrap();
+    node.broadcast(&tx_hex(&tx)).await.unwrap();
+    let first_sent = node.now();
+    extend(&mut blocks, 1, 9);
+    a.set_chain(&blocks);
+    b.set_chain(&blocks);
+    clock.advance(600);
+    node.poll_round().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 4);
+
+    let txid = tx.compute_txid();
+    let params = json!([txid.to_string()]);
+    for _ in 0..2 {
+        let (_, response) = rpc(&node, "getmempoolentry", params.clone()).await;
+        assert_eq!(response["result"]["height"], 3);
+        assert_eq!(response["result"]["time"], first_sent);
+        assert_eq!(
+            response["result"]["depends"],
+            json!([parent.compute_txid().to_string()])
+        );
+        clock.advance(60);
+    }
+    // First-seen metadata alone cannot keep a dropped transaction present.
+    a.with(|s| s.mempool.remove(&txid));
+    b.with(|s| s.mempool.remove(&txid));
+    assert_eq!(
+        rpc(&node, "getmempoolentry", params).await.1["error"]["code"],
+        -5
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_requires_more_than_an_unconfirmed_status() {
+    let pair = RelayPair::new().await;
+    pair.a.with(|s| s.unknown_status_404 = true);
+    let (status, response) = rpc(
+        &pair.node,
+        "getmempoolentry",
+        json!([pair.tx.compute_txid().to_string()]),
+    )
+    .await;
+    assert_eq!(status, 500);
+    assert_eq!(
+        response["error"],
+        json!({"code": -5, "message": "Transaction not in mempool"})
+    );
+    assert_eq!(pair.a.with(|s| s.raw_tx_calls), 0);
+    assert_eq!(pair.b.with(|s| s.raw_tx_calls), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_refuses_a_proven_confirmation_despite_a_stale_sighting() {
+    let mut blocks = build_chain(3, 1);
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let tip = &blocks[3].header;
+    blocks.push(mine(tip, 4, vec![tx.clone()], 2, tip.bits.to_consensus()));
+    let a = FakeSource::honest("stale", &blocks);
+    let b = FakeSource::honest("current", &blocks);
+    // Install the best headers before making the first source stale.
+    let (node, _) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let txid = tx.compute_txid();
+    a.with(|s| {
+        s.visible = 3;
+        s.mempool.insert(txid, tx);
+    });
+    let (_, response) = rpc(&node, "getmempoolentry", json!([txid.to_string()])).await;
+    assert_eq!(
+        response["error"],
+        json!({"code": -5, "message": "Transaction not in mempool"})
+    );
+    assert_eq!(b.with(|s| s.merkle_calls), 1);
+    assert_eq!(a.with(|s| s.raw_tx_calls), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_refuses_mismatched_transaction_bytes() {
+    let pair = RelayPair::new().await;
+    let txid = pair.tx.compute_txid();
+    let mut wrong = pair.tx.clone();
+    wrong.output[0].value = bitcoin::Amount::from_sat(1);
+    pair.a.with(|s| {
+        s.mempool.insert(txid, pair.tx.clone());
+        s.raw_tx_override = Some(wrong);
+    });
+    let (_, response) = rpc(&pair.node, "getmempoolentry", json!([txid.to_string()])).await;
+    assert_eq!(response["error"]["code"], -5);
+    assert_eq!(pair.a.with(|s| s.raw_tx_calls), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_bounds_parent_lookups_and_zeros_unknown_fees() {
+    let blocks = build_chain(5, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, _) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    b.with(|s| s.unknown_status_404 = true);
+    let mut tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    tx.input = blocks[1..]
+        .iter()
+        .map(|block| spend(&block.txdata[0], 0, 4000, 8).input.remove(0))
+        .collect();
+    for parents in [5, 4] {
+        tx.input.truncate(parents);
+        let txid = tx.compute_txid();
+        a.with(|s| {
+            s.raw_tx_calls = 0;
+            s.status_calls = 0;
+            s.mempool.insert(txid, tx.clone());
+        });
+        b.with(|s| s.status_calls = 0);
+        let (_, response) = rpc(&node, "getmempoolentry", json!([txid.to_string()])).await;
+        assert_eq!(response["result"]["bip125-replaceable"], false);
+        if parents == 5 {
+            assert_eq!(response["result"]["fees"]["base"], 0.0);
+            assert_eq!(a.with(|s| s.raw_tx_calls), 1);
+        } else {
+            assert_eq!(response["result"]["fees"]["base"], 199.99996);
+            assert_eq!(a.with(|s| s.raw_tx_calls), 5);
+        }
+        assert_eq!(a.with(|s| s.status_calls), 1);
+        assert_eq!(b.with(|s| s.status_calls), 1);
+        assert_eq!(b.with(|s| s.raw_tx_calls), 0);
+    }
 }
 
 #[tokio::test]

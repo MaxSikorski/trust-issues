@@ -181,16 +181,19 @@ pub struct FeeBand {
     pub zero: usize,
     pub empty: usize,
     pub missing: usize,
+    pub unsummarized: usize,
 }
 
 pub const BAND_HEIGHTS: u32 = 12;
 
-/// Rows are the (height, header time, verified summary) of the selected best-chain window.
+/// Rows give the height, header time and verified body data in the selected
+/// window. The outer option records whether a body was verified. The inner
+/// option contains its summary if one could be computed.
 pub fn band(
     network: bitcoin::Network,
     now: u64,
     tip_time: u64,
-    rows: impl Iterator<Item = (u32, u64, Option<BlockSummary>)>,
+    rows: impl Iterator<Item = (u32, u64, Option<Option<BlockSummary>>)>,
 ) -> FeeBand {
     let mut band = FeeBand::default();
     let mut rates = Vec::new();
@@ -200,8 +203,9 @@ pub fn band(
         }
         match body {
             None => band.missing += 1,
-            Some(body) if !body.nonempty => band.empty += 1,
-            Some(body) => {
+            Some(None) => band.unsummarized += 1,
+            Some(Some(body)) if !body.nonempty => band.empty += 1,
+            Some(Some(body)) => {
                 let rate = body.claimed_rate(network, height);
                 if rate.0 == 0 {
                     band.zero += 1;

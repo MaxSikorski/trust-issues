@@ -126,11 +126,11 @@ fn claimed_fee_observations_use_the_subsidy_and_full_weight() {
 fn fee_band_requires_recent_positive_observations() {
     let now = 100_000;
     let sample = |excess: u64, nonempty| {
-        Some(BlockSummary {
+        Some(Some(BlockSummary {
             coinbase_sum: 5_000_000_000 + excess,
             weight: 4,
             nonempty,
-        })
+        }))
     };
     let mut rows = vec![(1, now, sample(0, false)); 12];
     let band = |rows: &[_], tip| fees::band(Network::Regtest, now, tip, rows.iter().copied());
@@ -252,6 +252,65 @@ fn claimed_chain(n: u32, claim: bool) -> Vec<bitcoin::Block> {
 }
 
 #[tokio::test]
+async fn status_keeps_fee_warnings_until_the_next_poll() {
+    let blocks = claimed_chain(7, true);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    a.with(|s| s.fees.insert(1, 1.0));
+    b.with(|s| s.fees.insert(1, 80.0));
+    let (node, clock) = started_node(&[a, b], &blocks).await;
+    let warning = || {
+        node.status()["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["code"] == "fee-disagreement")
+            .unwrap()
+            .clone()
+    };
+    let initial = warning();
+    for block in &blocks[1..] {
+        node.get_block(block.block_hash()).await.unwrap();
+    }
+    clock.advance(1);
+    assert_eq!(node.status()["fee_targets"]["1"]["proposed"], 80.0);
+    assert_eq!(warning(), initial);
+    assert!(
+        node.alarms()["fee-disagreement"]
+            .message
+            .contains("no fee band yet")
+    );
+    node.poll_round().await;
+    let updated = warning();
+    assert!(
+        updated["message"]
+            .as_str()
+            .unwrap()
+            .contains("fee band P75")
+    );
+    assert_eq!(updated["since"], initial["since"]);
+}
+
+#[tokio::test]
+async fn a_verified_body_without_a_fee_summary_is_not_missing() {
+    let mut blocks = claimed_chain(1, true);
+    let block = &mut blocks[1];
+    block.txdata[0].output[0].value = Amount::from_sat(u64::MAX);
+    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    while block.header.validate_pow(block.header.target()).is_err() {
+        block.header.nonce += 1;
+    }
+    let source = FakeSource::honest("a", &blocks);
+    let (node, _) = started_node(&[source], &blocks).await;
+    let counts = || node.status()["fee_band_counts"].clone();
+    assert_eq!(counts()["missing"], 1);
+    node.get_block(blocks[1].block_hash()).await.unwrap();
+    assert_eq!(counts()["missing"], 0);
+    assert_eq!(counts()["unsummarized"], 1);
+    assert_eq!(counts()["positive"], 0);
+}
+
+#[tokio::test]
 async fn fee_sampling_has_the_same_request_budget_with_and_without_a_band() {
     let mut runs = Vec::new();
     for claim in [false, true] {
@@ -334,6 +393,7 @@ async fn only_verified_bodies_on_the_current_best_branch_contribute() {
     for block in blocks[1..].iter().chain(&side[2..]) {
         node.get_block(block.block_hash()).await.unwrap();
     }
+    node.poll_round().await;
     assert_eq!(node.status()["fee_band_counts"]["positive"], 7);
     let status = node.status();
     assert_eq!(status["fee_targets"]["1"]["proposed"], 80.0);
@@ -344,6 +404,7 @@ async fn only_verified_bodies_on_the_current_best_branch_contribute() {
     );
     clock.set(u64::from(blocks[7].header.time) + 5400);
     assert_eq!(node.status()["fee_targets"]["1"]["proposed"], 50.0);
+    node.poll_round().await;
     assert!(
         node.alarms()["fee-disagreement"]
             .message
@@ -357,7 +418,7 @@ async fn only_verified_bodies_on_the_current_best_branch_contribute() {
     let s = node.status();
     assert_eq!(
         s["fee_band_counts"],
-        json!({"positive":1,"zero":0,"empty":5,"missing":2})
+        json!({"positive":1,"zero":0,"empty":5,"missing":2,"unsummarized":0})
     );
     assert!(s["fee_band"].is_null());
     assert_eq!(s["fee_targets"]["1"]["proposed"], 50.0);

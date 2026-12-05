@@ -1,9 +1,14 @@
+use super::pub_socket::{MAX_PEERS, MAX_PREFIX, MAX_QUEUED_BYTES, MAX_SUBSCRIPTIONS};
 use super::*;
 use crate::{demo::fakes::*, rpc::process_body};
 use bitcoin::consensus::serialize;
 use serde_json::json;
 use std::time::Duration;
-use zeromq::{SocketRecv, SubSocket};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+use zeromq::{Socket, SocketRecv, SubSocket, ZmqMessage};
 
 async fn fixture() -> (Arc<Node>, [Arc<FakeSource>; 2]) {
     let blocks = build_chain(0, 1);
@@ -71,47 +76,20 @@ async fn zmq_full_queue_does_not_stall_chain_or_broadcast() {
     assert!(matches!(rx.try_recv(),Ok(Event::Block(h)) if h == chain[1].block_hash()));
 }
 
-async fn subscriber(socket: &mut PubSocket, endpoint: &str) -> SubSocket {
+async fn subscriber(socket: &PubSocket, endpoint: &str) -> SubSocket {
     let mut sub = SubSocket::new();
     sub.subscribe("rawblock").await.unwrap();
     sub.subscribe("rawtx").await.unwrap();
     sub.connect(endpoint).await.unwrap();
-    // Confirm the subscription reached PUB before driving any chain events.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        for topic in ["rawblock", "rawtx"] {
-            let probe = format!("{topic}-ready");
-            loop {
-                socket.send(ZmqMessage::from(probe.clone())).await.unwrap();
-                if let Ok(message) =
-                    tokio::time::timeout(Duration::from_millis(20), sub.recv()).await
-                    && message.unwrap().get(0).unwrap().as_ref() == probe.as_bytes()
-                {
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .unwrap();
+    until(|| socket.has_subscriptions(&[b"rawblock", b"rawtx"])).await;
     sub
 }
 
 async fn next(sub: &mut SubSocket) -> ZmqMessage {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let msg = sub.recv().await.unwrap();
-            if msg.len() != 1
-                || !matches!(
-                    msg.get(0).unwrap().as_ref(),
-                    b"rawblock-ready" | b"rawtx-ready"
-                )
-            {
-                return msg;
-            }
-        }
-    })
-    .await
-    .unwrap()
+    tokio::time::timeout(DEADLINE, sub.recv())
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 async fn expect(sub: &mut SubSocket, topic: &str, bytes: Vec<u8>, seq: u32) {
@@ -126,10 +104,10 @@ async fn expect(sub: &mut SubSocket, topic: &str, bytes: Vec<u8>, seq: u32) {
 async fn zmq_wire_follows_connections_reorgs_and_first_acceptance() {
     let (node, sources) = fixture().await;
     let addr = Some("127.0.0.1:0".parse().unwrap());
-    let mut sockets = Sockets::bind(addr, addr).await.unwrap();
+    let sockets = Sockets::bind(addr, addr).await.unwrap();
     assert_eq!(sockets.sockets.len(), 1);
     let endpoint = format!("tcp://{}", sockets.block.unwrap());
-    let mut sub = subscriber(&mut sockets.sockets[0], &endpoint).await;
+    let mut sub = subscriber(&sockets.sockets[0], &endpoint).await;
     sockets.start(&node).unwrap();
 
     let mut chain = build_chain(2, 1);
@@ -171,9 +149,9 @@ async fn zmq_wire_follows_connections_reorgs_and_first_acceptance() {
 async fn zmq_tampered_body_emits_neither_topic() {
     let (node, sources) = fixture().await;
     let addr = Some("127.0.0.1:0".parse().unwrap());
-    let mut sockets = Sockets::bind(addr, addr).await.unwrap();
+    let sockets = Sockets::bind(addr, addr).await.unwrap();
     let endpoint = format!("tcp://{}", sockets.tx.unwrap());
-    let mut sub = subscriber(&mut sockets.sockets[0], &endpoint).await;
+    let mut sub = subscriber(&sockets.sockets[0], &endpoint).await;
     sockets.start(&node).unwrap();
     let chain = build_chain(1, 1);
     for s in &sources {
@@ -214,9 +192,9 @@ async fn zmq_separate_endpoints_work_without_a_subscriber() {
 async fn zmq_a_long_catch_up_announces_only_the_newest_blocks_ending_at_the_tip() {
     let (node, sources) = fixture().await;
     let addr = Some("127.0.0.1:0".parse().unwrap());
-    let mut sockets = Sockets::bind(addr, None).await.unwrap();
+    let sockets = Sockets::bind(addr, None).await.unwrap();
     let endpoint = format!("tcp://{}", sockets.block.unwrap());
-    let mut sub = subscriber(&mut sockets.sockets[0], &endpoint).await;
+    let mut sub = subscriber(&sockets.sockets[0], &endpoint).await;
     sockets.start(&node).unwrap();
     // 40 new blocks in one poll: only the newest 16 go out, in order, and the
     // last one is the tip (LND fetches the gap over RPC).
@@ -231,4 +209,319 @@ async fn zmq_a_long_catch_up_announces_only_the_newest_blocks_ending_at_the_tip(
     for (seq, b) in chain[first..=tip].iter().enumerate() {
         expect(&mut sub, "rawblock", serialize(b), seq as u32).await;
     }
+}
+
+const DEADLINE: Duration = Duration::from_secs(5);
+const PUB_READY: &[u8] = b"\x05READY\x0bSocket-Type\0\0\0\x03PUB";
+
+async fn until(mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(DEADLINE, async {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("publisher state did not reach expected checkpoint");
+}
+
+async fn read_exact(stream: &mut TcpStream, bytes: &mut [u8]) {
+    tokio::time::timeout(DEADLINE, stream.read_exact(bytes))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn socket() -> (PubSocket, SocketAddr) {
+    PubSocket::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap()
+}
+
+async fn connect(addr: SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let mut greeting = [0; 64];
+    read_exact(&mut stream, &mut greeting).await;
+    assert_eq!(greeting[0], 0xff);
+    assert_eq!(&greeting[9..16], b"\x7f\x03\x01NULL");
+    assert_eq!(greeting[16..], [0; 48]);
+    stream
+}
+
+fn greeting(minor: u8) -> [u8; 64] {
+    let mut greeting = [0; 64];
+    greeting[0] = 0xff;
+    greeting[8] = 1; // Legacy length in libzmq's signature padding.
+    greeting[9..16].copy_from_slice(b"\x7f\x03\x00NULL");
+    greeting[11] = minor;
+    greeting
+}
+
+async fn write_frame(stream: &mut TcpStream, flags: u8, body: &[u8]) {
+    if let Ok(len) = u8::try_from(body.len()) {
+        stream.write_all(&[flags, len]).await.unwrap();
+    } else {
+        stream.write_u8(flags | 2).await.unwrap();
+        stream.write_u64(body.len() as u64).await.unwrap();
+    }
+    stream.write_all(body).await.unwrap();
+}
+
+async fn ready(stream: &mut TcpStream, minor: u8, socket_type: &[u8]) {
+    stream.write_all(&greeting(minor)).await.unwrap();
+    let mut body = b"\x05READY\x0bSocket-Type".to_vec();
+    body.extend_from_slice(&(socket_type.len() as u32).to_be_bytes());
+    body.extend_from_slice(socket_type);
+    write_frame(stream, 4, &body).await;
+}
+
+async fn expect_frame(stream: &mut TcpStream, flags: u8, expected: &[u8]) {
+    let mut header = vec![flags];
+    if let Ok(len) = u8::try_from(expected.len()) {
+        header.push(len);
+    } else {
+        header[0] |= 2;
+        header.extend_from_slice(&(expected.len() as u64).to_be_bytes());
+    }
+    let mut actual = vec![0; header.len()];
+    read_exact(stream, &mut actual).await;
+    assert_eq!(actual, header);
+    actual.resize(expected.len(), 0);
+    read_exact(stream, &mut actual).await;
+    assert!(actual == expected, "frame body differs");
+}
+
+async fn raw_sub(addr: SocketAddr, minor: u8, socket_type: &[u8]) -> TcpStream {
+    let mut stream = connect(addr).await;
+    ready(&mut stream, minor, socket_type).await;
+    expect_frame(&mut stream, 4, PUB_READY).await;
+    stream
+}
+
+async fn closed(stream: &mut TcpStream) {
+    match tokio::time::timeout(DEADLINE, stream.read_u8())
+        .await
+        .unwrap()
+    {
+        Err(error) => assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            "{error}"
+        ),
+        Ok(byte) => panic!("expected disconnect, got {byte:#x}"),
+    }
+}
+
+async fn expect_wire(stream: &mut TcpStream, topic: &[u8], body: &[u8], seq: u32) {
+    expect_frame(stream, 1, topic).await;
+    expect_frame(stream, 1, body).await;
+    expect_frame(stream, 0, &seq.to_le_bytes()).await;
+}
+
+async fn check_peer_cap(body_size: usize, accepted: usize) {
+    let (socket, addr) = socket().await;
+    let mut slow = raw_sub(addr, 0, b"SUB").await;
+    let slow_addr = slow.local_addr().unwrap();
+    write_frame(&mut slow, 0, b"\x01raw").await;
+    until(|| {
+        socket
+            .peer_snapshot(slow_addr)
+            .is_some_and(|peer| peer.prefixes == [b"raw"])
+    })
+    .await;
+    let gate = socket.pause_writer(slow_addr);
+    let mut fast = subscriber(&socket, &format!("tcp://{addr}")).await;
+    let body = Bytes::from(vec![0x2a; body_size]);
+    let mut seq = 0;
+    for expected in 0..=accepted as u32 {
+        send(&socket, "rawtx", body.clone(), &mut seq);
+        let received = next(&mut fast).await;
+        assert_eq!(received.len(), 3);
+        assert_eq!(received.get(0).unwrap().as_ref(), b"rawtx");
+        assert!(received.get(1).unwrap() == &body);
+        assert_eq!(received.get(2).unwrap().as_ref(), expected.to_le_bytes());
+        if expected == 0 {
+            // The writer has taken the first publication but has not written it.
+            until(|| {
+                let peer = socket.peer_snapshot(slow_addr).unwrap();
+                peer.outstanding == 1 && peer.queued == 0
+            })
+            .await;
+        }
+    }
+    let wire_bytes = 7 + body_size + if body_size <= 255 { 2 } else { 9 } + 6;
+    let peer = socket.peer_snapshot(slow_addr).unwrap();
+    assert_eq!(peer.outstanding, accepted);
+    assert_eq!(peer.queued, accepted - 1);
+    assert_eq!(peer.bytes, accepted * wire_bytes);
+    assert!(accepted == HWM || (accepted + 1) * wire_bytes > MAX_QUEUED_BYTES);
+
+    gate.add_permits(1);
+    for expected in 0..accepted as u32 {
+        expect_wire(&mut slow, b"rawtx", &body, expected).await;
+    }
+    until(|| {
+        let peer = socket.peer_snapshot(slow_addr).unwrap();
+        peer.outstanding == 0 && peer.bytes == 0
+    })
+    .await;
+    send(&socket, "rawtx", Bytes::from_static(b"after"), &mut seq);
+    expect_wire(&mut slow, b"rawtx", b"after", accepted as u32 + 1).await;
+    expect(&mut fast, "rawtx", b"after".to_vec(), accepted as u32 + 1).await;
+}
+
+#[tokio::test]
+async fn zmq_stalled_peer_hits_message_cap_and_recovers_with_a_gap() {
+    check_peer_cap(1, HWM).await;
+}
+
+#[tokio::test]
+async fn zmq_stalled_peer_hits_byte_cap_and_recovers_with_a_gap() {
+    // Sixteen ~4 MiB publications exactly fill the byte budget including framing.
+    check_peer_cap(MAX_QUEUED_BYTES / 16 - 22, 16).await;
+}
+
+#[tokio::test]
+async fn zmq_refuses_malformed_greeting_and_wrong_socket_type() {
+    let (socket, addr) = socket().await;
+    for (offset, value) in [(9, 0), (10, 2), (12, b'P'), (32, 1), (63, 1)] {
+        let mut stream = connect(addr).await;
+        let mut invalid = greeting(0);
+        invalid[offset] = value;
+        stream.write_all(&invalid).await.unwrap();
+        closed(&mut stream).await;
+        assert!(socket.peer_snapshot(stream.local_addr().unwrap()).is_none());
+    }
+    for socket_type in [b"PUB".as_slice(), b"DEALER", b""] {
+        let mut stream = connect(addr).await;
+        ready(&mut stream, 0, socket_type).await;
+        closed(&mut stream).await;
+        assert!(socket.peer_snapshot(stream.local_addr().unwrap()).is_none());
+    }
+    let mut stream = connect(addr).await;
+    stream.write_all(&greeting(1)).await.unwrap();
+    write_frame(&mut stream, 4, b"\x05READY\x08Identity\0\0\0\0").await;
+    closed(&mut stream).await;
+    assert!(socket.peer_snapshot(stream.local_addr().unwrap()).is_none());
+}
+
+#[tokio::test]
+async fn zmq_refuses_oversized_frames_and_subscription_tables() {
+    let (socket, addr) = socket().await;
+    for minor in [0, 1] {
+        let mut stream = raw_sub(addr, minor, b"SUB").await;
+        let mut body = if minor == 0 {
+            vec![1]
+        } else {
+            b"\x09SUBSCRIBE".to_vec()
+        };
+        body.resize(body.len() + MAX_PREFIX + 1, b'a');
+        write_frame(&mut stream, minor * 4, &body).await;
+        closed(&mut stream).await;
+        assert!(socket.peer_snapshot(stream.local_addr().unwrap()).is_none());
+    }
+
+    let mut stream = connect(addr).await;
+    stream.write_all(&greeting(1)).await.unwrap();
+    stream.write_all(&[6; 9]).await.unwrap(); // Huge READY length, with no body.
+    closed(&mut stream).await;
+    assert!(socket.peer_snapshot(stream.local_addr().unwrap()).is_none());
+
+    let mut stream = raw_sub(addr, 0, b"SUB").await;
+    let peer_addr = stream.local_addr().unwrap();
+    for i in 0..MAX_SUBSCRIPTIONS as u8 {
+        write_frame(&mut stream, 0, &[1, i]).await;
+    }
+    until(|| {
+        socket
+            .peer_snapshot(peer_addr)
+            .is_some_and(|p| p.prefixes.len() == MAX_SUBSCRIPTIONS)
+    })
+    .await;
+    write_frame(&mut stream, 0, &[1, MAX_SUBSCRIPTIONS as u8]).await;
+    closed(&mut stream).await;
+    assert!(socket.peer_snapshot(peer_addr).is_none());
+}
+
+#[tokio::test]
+async fn zmq_peer_cap_includes_handshakes_and_releases_on_disconnect() {
+    let (socket, addr) = socket().await;
+    let mut peers = Vec::new();
+    for _ in 0..MAX_PEERS - 1 {
+        peers.push(raw_sub(addr, 0, b"SUB").await);
+    }
+    let mut handshaking = connect(addr).await;
+    closed(&mut TcpStream::connect(addr).await.unwrap()).await;
+    ready(&mut handshaking, 0, b"SUB").await;
+    expect_frame(&mut handshaking, 4, PUB_READY).await;
+
+    let mut old_peer = peers.pop().unwrap();
+    let old_addr = old_peer.local_addr().unwrap();
+    write_frame(&mut old_peer, 0, b"\x01raw").await;
+    until(|| {
+        socket
+            .peer_snapshot(old_addr)
+            .is_some_and(|peer| !peer.prefixes.is_empty())
+    })
+    .await;
+    let _gate = socket.pause_writer(old_addr);
+    socket.publish(b"rawtx", Bytes::from_static(b"queued"), 0);
+    until(|| {
+        let peer = socket.peer_snapshot(old_addr).unwrap();
+        peer.outstanding == 1 && peer.queued == 0
+    })
+    .await;
+    drop(old_peer);
+    until(|| socket.peer_snapshot(old_addr).is_none()).await;
+
+    // The listener may have seen the disconnect just before reaping the task.
+    let mut replacement = raw_sub(addr, 1, b"XSUB").await;
+    drop(socket);
+    closed(&mut replacement).await;
+    closed(&mut handshaking).await;
+    for mut peer in peers {
+        closed(&mut peer).await;
+    }
+}
+
+#[tokio::test]
+async fn zmq_subscription_commands_and_legacy_cancels_match_prefixes() {
+    let (socket, addr) = socket().await;
+    let mut legacy = raw_sub(addr, 0, b"SUB").await;
+    let mut modern = raw_sub(addr, 1, b"XSUB").await;
+    let legacy_addr = legacy.local_addr().unwrap();
+    let modern_addr = modern.local_addr().unwrap();
+
+    write_frame(&mut legacy, 0, b"\x01rawb").await;
+    write_frame(&mut legacy, 0, b"\x01rawt").await;
+    write_frame(&mut legacy, 0, b"\x00rawb").await;
+    write_frame(&mut modern, 4, b"\x09SUBSCRIBErawb").await;
+    write_frame(&mut modern, 4, b"\x09SUBSCRIBErawb").await;
+    write_frame(&mut modern, 4, b"\x09SUBSCRIBErawt").await;
+    write_frame(&mut modern, 4, b"\x06CANCELrawb").await;
+    write_frame(&mut modern, 4, b"\x06CANCELrawt").await;
+    // Fence the modern controls. One prefix also matches the initial state
+    // after the first SUBSCRIBE while the rest are still in flight.
+    write_frame(&mut modern, 4, b"\x04PING\0\0echo").await;
+    expect_frame(&mut modern, 4, b"\x04PONGecho").await;
+    until(|| {
+        socket
+            .peer_snapshot(legacy_addr)
+            .is_some_and(|p| p.prefixes == [b"rawt"])
+            && socket
+                .peer_snapshot(modern_addr)
+                .is_some_and(|p| p.prefixes == [b"rawb"])
+    })
+    .await;
+    socket.publish(b"rawblock", Bytes::from_static(b"block"), 0);
+    socket.publish(b"rawtx", Bytes::from_static(b"tx"), 0);
+    expect_wire(&mut legacy, b"rawtx", b"tx", 0).await;
+    expect_wire(&mut modern, b"rawblock", b"block", 0).await;
+
+    socket.publish(b"rawblock", Bytes::from_static(b"second"), 1);
+    socket.publish(b"rawtx", Bytes::from_static(b"second"), 1);
+    expect_wire(&mut legacy, b"rawtx", b"second", 1).await;
+    expect_wire(&mut modern, b"rawblock", b"second", 1).await;
 }

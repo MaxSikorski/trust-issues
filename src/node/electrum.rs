@@ -89,10 +89,11 @@ impl<'a> Spare<'a> {
             .is_some_and(|t| t > Instant::now())
     }
 
-    fn try_take(&self, i: usize, until: Instant) -> bool {
+    fn try_take(&self, i: usize, until: Instant, kind: RequestKind) -> bool {
         let mut st = lock(&self.node.sources[i].state);
         let now = Instant::now();
         now < until
+            && st.allows_request(self.node.now(), kind)
             && st.booked == 0
             && st.cooling_until.is_none_or(|t| now >= t)
             && st.bucket.try_take_spare(now)
@@ -114,10 +115,25 @@ impl<'a> Spare<'a> {
         sources: &mut Vec<usize>,
         f: impl FnOnce(Arc<dyn Source>) -> Fut,
     ) -> Result<Option<(usize, Result<T, SourceError>)>, RpcError> {
+        self.call_next_with_kind(sources, RequestKind::Lookup, f)
+            .await
+    }
+
+    async fn call_next_with_kind<T, Fut: Future<Output = Result<T, SourceError>>>(
+        &self,
+        sources: &mut Vec<usize>,
+        kind: RequestKind,
+        f: impl FnOnce(Arc<dyn Source>) -> Fut,
+    ) -> Result<Option<(usize, Result<T, SourceError>)>, RpcError> {
         let until = self.until;
         loop {
             sources.retain(|&i| {
-                self.node.usable(i, self.node.now())
+                let now = self.node.now();
+                let eligible = match kind {
+                    RequestKind::Lookup => self.node.usable(i, now),
+                    RequestKind::Broadcast => self.node.can_broadcast(i, now),
+                };
+                eligible
                     && self
                         .sessions
                         .as_ref()
@@ -136,7 +152,7 @@ impl<'a> Spare<'a> {
             if sources.is_empty() {
                 return Ok(None);
             }
-            if let Some(at) = sources.iter().position(|&i| self.try_take(i, until)) {
+            if let Some(at) = sources.iter().position(|&i| self.try_take(i, until, kind)) {
                 let i = sources.remove(at);
                 return Ok(Some((
                     i,
@@ -144,6 +160,7 @@ impl<'a> Spare<'a> {
                         .dispatched(
                             i,
                             self.sessions.as_ref().map(|sessions| sessions[&i].clone()),
+                            kind,
                             f,
                         )
                         .await,
@@ -176,7 +193,7 @@ impl<'a> Spare<'a> {
         txid: Txid,
     ) -> Result<(Option<Transaction>, bool), RpcError> {
         let mut sources = self.node.rotated();
-        let mut not_found = 0;
+        let mut not_found = Vec::new();
         let mut unanimous = true;
         while let Some((i, answer)) = self
             .call_next(&mut sources, |s| source_raw_tx(s, txid))
@@ -192,7 +209,7 @@ impl<'a> Spare<'a> {
                     }
                     unanimous = false;
                 }
-                Err(SourceError::NotFound) => not_found += 1,
+                Err(SourceError::NotFound) => not_found.push(i),
                 Err(
                     SourceError::Transport(_)
                     | SourceError::RateLimited { .. }
@@ -204,7 +221,9 @@ impl<'a> Spare<'a> {
                 Err(_) => unanimous = false,
             }
         }
-        Ok((None, unanimous && not_found >= MIN_AGREEING))
+        let now = self.node.now();
+        not_found.retain(|&i| !self.node.paused(i, now));
+        Ok((None, unanimous && not_found.len() >= MIN_AGREEING))
     }
 
     async fn raw_tx(&self, txid: Txid) -> Result<Transaction, RpcError> {
@@ -333,7 +352,7 @@ impl<'a> Spare<'a> {
                             return None;
                         }
                         let turn = node.try_idle_download_turn(i)?;
-                        if !self.try_take(i, self.until) {
+                        if !self.try_take(i, self.until, RequestKind::Lookup) {
                             return None;
                         }
                         Some((at, turn, progress.register(slot, i)))
@@ -379,24 +398,33 @@ impl<'a> Spare<'a> {
     }
 
     async fn relay(&self, txid: Txid, hex: &str) -> Result<Txid, RpcError> {
-        let replies = join_all(self.node.usable_list().into_iter().map(|i| async move {
-            let (_, answer) = self
-                .call_next(&mut vec![i], |s| post_raw(s, hex))
-                .await?
-                .ok_or_else(busy)?;
-            if self.node.usable(i, self.node.now())
-                && (answer == Ok(txid) || already_known(&answer))
-            {
-                return Ok(PostAnswer::Accepted);
-            }
-            Ok(match answer {
-                Err(SourceError::BroadcastRejected { code, reason, .. }) => {
-                    PostAnswer::Refused(rejection_rpc_error(code, reason))
-                }
-                Err(e) => PostAnswer::Unavailable(RpcError::new(RPC_MISC_ERROR, e.to_string())),
-                Ok(_) => PostAnswer::WrongTxid,
-            })
-        }))
+        let replies = join_all(
+            self.node
+                .broadcast_sources()
+                .into_iter()
+                .map(|i| async move {
+                    let (_, answer) = self
+                        .call_next_with_kind(&mut vec![i], RequestKind::Broadcast, |s| {
+                            post_raw(s, hex)
+                        })
+                        .await?
+                        .ok_or_else(busy)?;
+                    if self.node.can_broadcast(i, self.node.now())
+                        && (answer == Ok(txid) || already_known(&answer))
+                    {
+                        return Ok(PostAnswer::Accepted);
+                    }
+                    Ok(match answer {
+                        Err(SourceError::BroadcastRejected { code, reason, .. }) => {
+                            PostAnswer::Refused(rejection_rpc_error(code, reason))
+                        }
+                        Err(e) => {
+                            PostAnswer::Unavailable(RpcError::new(RPC_MISC_ERROR, e.to_string()))
+                        }
+                        Ok(_) => PostAnswer::WrongTxid,
+                    })
+                }),
+        )
         .await;
         let mut refused = Vec::new();
         let mut unavailable = Vec::new();
@@ -747,7 +775,10 @@ impl Node {
             )
             .await?
             .ok_or_else(unavailable)?;
-        if proven_hash(&votes).is_some_and(|h| h != hash)
+        let proven = proven_hash(&votes);
+        let now = self.now();
+        votes.retain(|&(i, _)| !self.paused(i, now));
+        if proven.or_else(|| Self::old_block_winner(&votes)) != Some(hash)
             || self.impossible_below_checkpoint(height, &hash)
         {
             return Err(unavailable());
@@ -782,7 +813,7 @@ impl Node {
                 }
                 relay.answer.clone()
             } else {
-                if self.usable_list().is_empty() {
+                if self.broadcast_sources().is_empty() {
                     return Err(RpcError::new(
                         RPC_MISC_ERROR,
                         "no usable source to broadcast to",

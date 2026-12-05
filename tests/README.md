@@ -31,7 +31,7 @@ Run the wallet setup checks separately from Cargo.
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
 
-## chain_rules.rs: the header chain (96)
+## chain_rules.rs: the header chain (98)
 | Test | Checks |
 |---|---|
 | valid_chain_extends_from_checkpoint | A valid run of headers extends the chain; heights, confirmations, next block |
@@ -64,6 +64,8 @@ Run the wallet setup checks separately from Cargo.
 | nearby_tips_cost_only_the_missing_headers | At height 5000, one, two or six new blocks, a sibling, and a sibling with a child each cost exactly their missing headers and no height requests |
 | a_deep_fork_advances_from_the_headers_kept_on_a_side_branch | From height 5000 with common ancestors at 2984 and 2000, the first step stays on a side branch and the node reaches the honest tip at 7017 within four rounds |
 | a_taller_side_branch_can_catch_up_across_a_difficulty_change | A retarget gives the branch at 6000 more work than its rival at 7872. The next poll advances past that stored header and switches to the winning tip at 8000 |
+| a_shorter_branch_with_more_work_wins_after_more_than_one_walk | Two explorers switch from height 4000 to a harder branch at 2200, more than one walk from the fork. The node verifies the new branch, switches to it, and reports synced |
+| rotating_short_tips_cannot_repeat_a_failed_deep_walk_during_backoff | A missing ancestor stops the deep walk. Two changes of the lower tip cost six headers each and no height probes. The full walk retries at 600 seconds |
 | a_poll_skips_at_most_eight_stored_steps_and_resumes_next_poll | A short, high-work chain stays ahead while the node builds a competing branch to 24000. Each poll starts at the last matched height and looks up at most two more heights in increasing order |
 | a_tip_height_one_block_behind_still_allows_a_full_step | A height one block behind the advertised hash at the 2016-header boundary still lets the node reach the tip in two rounds |
 | an_exhausted_walk_retries_the_same_tip_after_ten_minutes | A lagging height costs one full walk and the overlapping step is unavailable. After the height catches up, the unchanged tip gets six header requests at 599 seconds and a full retry at 600 |
@@ -187,7 +189,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | duplicated_merkle_nodes_only_prove_the_left_position | The last leaf in a three-transaction block proves position 2. Fabricated right children at leaf and interior levels and positions outside the tree fail |
 | spare_tokens_preserve_the_reserve_and_never_book_future_slots | An idle one-token bucket at 0.25 req/s serves Electrum again after four seconds, and a bucket below 0.25 req/s never serves Electrum. In a two-token bucket, spare admissions preserve one ordinary token and leave tickets and refunds intact |
 
-## fee_coverage.rs (7)
+## fee_coverage.rs: fee coverage and warnings (9)
 
 | Test | Checks |
 |---|---|
@@ -195,6 +197,8 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | claimed_fee_observations_use_the_subsidy_and_full_weight | Both halving intervals (and mainnet/testnet without a panic), late shifts, multiple outputs including a witness commitment, money-range and overflow checks, fractional rates and an underclaim. |
 | fee_band_requires_recent_positive_observations | Empty, missing, zero and positive samples, nearest-rank quartiles with an outlier, six-observation minimum, future timestamps and both age boundaries. |
 | two_source_status_shows_the_proposal_while_rpc_serves_the_existing_fee | Authenticated status and fee RPC with a hand-set clock. At exactly 15 minutes the third quote counts. One second later two quotes serve 1,000 with a proposal of 50. Recovery clears the coverage warning. The two-source note stays out of getblockchaininfo `warnings`; the disagreement stays in. |
+| status_keeps_fee_warnings_until_the_next_poll | Downloading verified bodies changes the displayed fee band. Status and RPC warnings keep their previous message until the next poll, which updates it and preserves its original since time. |
+| a_verified_body_without_a_fee_summary_is_not_missing | A verified body with an out-of-range coinbase changes the count from missing to unsummarized and supplies no fee observation. |
 | fee_sampling_has_the_same_request_budget_with_and_without_a_band | Positive and zero-claim chains match the original per-explorer call counts through poll, historical and repeated getblock, fee RPCs, status reads, a 429 and restore. Only twelve heights count. |
 | only_verified_bodies_on_the_current_best_branch_contribute | A verified losing branch leaves the band intact. Tip expiry or a winning fork drops the proposal from 80 to 50, and the new branch contributes its previously cached bodies. |
 | a_split_only_at_long_targets_raises_no_disagreement_alarm | Explorers agree for the next block and differ 9x at 144 blocks: no fee-disagreement alarm (urgent targets only, as before). |
@@ -246,7 +250,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_url_that_cannot_be_shown_safely_is_never_echoed | Malformed source URLs with a login (env and file) never appear in the output |
 | a_tor_address_with_a_login_is_refused_and_never_printed | `tor_socks` with `user:pw@` is refused from env and file, never printed |
 
-## adversarial.rs: lying, hiding and failing sources (27)
+## adversarial.rs: lying, hiding and failing sources (28)
 | Test | Checks |
 |---|---|
 | two_honest_sources_mean_synced_at_their_tip | Synced at the shared tip, with only the two-source fee coverage warning |
@@ -260,6 +264,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_source_on_another_network_is_never_used | Wrong genesis: alarm, never asked again |
 | bootstrap_needs_two_sources_agreeing_six_blocks_down | Starts 6 below the agreed tip; refuses when sources disagree |
 | unspent_needs_two_agreeing_sources_and_a_proven_confirmation | `gettxout` answers only with two votes and a merkle proof |
+| old_funding_needs_a_walked_header_and_a_spend_wins | Below the checkpoint, `gettxout` returns null even after a height vote caches the header. Once the walk reaches it, the funding output has four confirmations and the block RPCs work without a height vote. A verified spend returns null. |
 | a_proven_spend_beats_any_number_of_unspent_claims | One proven spend outweighs two liars |
 | a_false_spent_claim_marks_the_liar_bad | A made-up spender is caught |
 | an_unconfirmed_output_is_answered_as_null | Fail closed on unconfirmed funding |
@@ -277,9 +282,22 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (111)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (125)
 | Test | Checks |
 |---|---|
+| pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
+| a_paused_source_starts_a_fresh_lag_timer_after_resume_or_expiry | A paused explorer raises no lag warning while peers advance. Pausing clears an existing warning immediately, and both resume and expiry start a fresh 30-minute timer. |
+| a_source_pause_expires_at_the_minute_and_validates_duration | Rejects invalid durations, accepts 24 hours and resumes requests at exactly 60 seconds for a one-minute pause. A fresh node loading the saved state has no pause. |
+| pause_rpcs_require_login_and_status_distinguishes_a_pause | Both methods require login. The cookie and fixed login work, names match exactly and must be unique, help documents the methods, and status shows the operator pause separately from quarantine. |
+| a_pause_stops_a_poll_already_waiting_for_its_request_slot | A tip poll queued for a rate-limit token sends zero requests when the explorer is paused before dispatch. |
+| paused_sources_get_broadcast_posts_but_no_follow_up_reads | The paused explorer accepts a broadcast over both RPC and Electrum, while the broadcast watch only reads from the active explorer. |
+| two_paused_confirmed_rejections_return_already_in_chain | Two paused explorers report a transaction already in chain. All three receive the POST, and RPC returns error −27 despite the active explorer's rejection. |
+| mempool_entry_uses_verified_bytes_and_prevout_values | One explorer supplies the entry. Transaction size, weight and replaceability come from the decoded transaction, and the fee comes from a txid-checked parent. First-seen time and height survive a later tip. |
+| mempool_entry_keeps_our_broadcast_time_and_height | The entry uses the original broadcast watch time and height and lists the watched parent. Dropping the transaction from both explorers makes the next lookup return −5. |
+| mempool_entry_requires_more_than_an_unconfirmed_status | A 404 and an unknown status of unconfirmed yield −5. Only the latter triggers a raw transaction lookup. |
+| mempool_entry_refuses_a_proven_confirmation_despite_a_stale_sighting | A best-chain Merkle proof takes precedence over another explorer still listing the transaction as unconfirmed. |
+| mempool_entry_refuses_mismatched_transaction_bytes | A transaction whose bytes hash to another txid is refused with −5. |
+| mempool_entry_bounds_parent_lookups_and_zeros_unknown_fees | Four distinct parents cost four raw lookups. Five parents skip fee lookups and return zero. |
 | hybrid_watches_at_55_seconds_and_logs_the_late_refusal | Alice accepts at 1 s. The watch is absent at 54.999 s and present when the RPC succeeds at 55 s. Bob’s refusal at 90 s is logged without transaction hex, and a newer witness keeps its bytes and send time. |
 | hybrid_waits_for_fast_sources | Alice accepts at 1 s and Bob refuses at 4 s. Both have answered when the RPC succeeds at 4 s. |
 | hybrid_a_first_acceptance_at_56_waits_for_every_answer | The RPC first sees an acceptance at 56 s, stays pending, and succeeds at 90 s. |
@@ -309,9 +327,9 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_late_rpc_answer_preserves_the_disconnect_resend | A slow RPC carrying another witness spans confirmation and a disconnect. The saved bytes still match the proven transaction and both explorers receive the mandatory resend. |
 | broadcast_goes_to_every_source_and_succeeds_if_any_accepts | Every source is sent it; one acceptance is success |
 | when_every_source_rejects_the_error_is_bitcoinds_own | The caller receives the locally chosen Core-compatible missing-inputs code and reason. Bad hex returns -22. |
-| a_source_that_forgets_a_broadcast_gets_it_again | Re-sent after the 60 s check |
+| a_source_that_forgets_a_broadcast_gets_it_again | Re-sent after the 60-second check. After a verified unconfirmed sighting, a single raw 404 triggers another resend. |
 | minute_by_minute_renewals_preserve_the_unseen_alarm | With only one explorer holding the transaction, repeated RPC renewals leave the five-minute alarm due and then active. After a restart the clock starts again (it isn't saved) and the restore check raises the alarm five minutes later. A new witness restarts the clock, and a check that finds both explorers holding the transaction clears the alarm. |
-| an_explorer_that_keeps_dropping_a_broadcast_stops_counting_as_seen | The first re-send counts; the second raises a warning naming the explorer, starts the not-seen clock and re-checks every minute, so the critical alarm follows five minutes later. Both clear once a check reads the transaction from that explorer. The GET and POST counts stay the same. |
+| an_explorer_that_keeps_dropping_a_broadcast_stops_counting_as_seen | The first re-send counts. The second raises a warning, starts the not-seen clock and re-checks every minute. Reading the transaction clears both alarms. The explorer holding the transaction can skip alternate status reads. |
 | a_long_held_broadcast_survives_one_check_where_explorers_are_busy | Held by both explorers for an hour, then one check where one is unreachable: no alarm (the clock starts at that check, not at the first send). |
 | a_refused_resend_then_an_accepted_one_still_counts_as_seen | A refused re-send followed by the first accepted one counts as seen, with no forgotten warning. |
 | repeated_already_in_the_chain_claims_dont_hide_a_dropped_broadcast | Both explorers drop the transaction and answer "already in the block chain" to every re-send without ever showing it: the first claim counts, repeats don't, and both the forgotten warning and the not-seen alarm fire. |
@@ -320,11 +338,12 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_status_5xx_round_is_unknown_not_a_drop | A round where both status reads get a 503 is unknown: no not-seen alarm. |
 | a_reorg_long_after_confirmation_doesnt_raise_an_instant_alarm | A reorg removes the confirming block long after it was mined: the not-seen clock starts again at the reorg, no instant alarm. |
 | an_unconfirmed_status_for_a_missing_broadcast_triggers_a_resend_and_alarm | The missing explorer reports unconfirmed and returns 404 for the bytes. It gets the transaction again after 60 seconds and continued refusal leaves the broadcast unseen by that explorer. |
-| an_unconfirmed_broadcast_is_seen_after_one_raw_read_per_check | Each explorer verifies its sighting with one raw read per check. Neither gets a resend and the alarm clears. |
+| an_unconfirmed_broadcast_is_seen_after_one_raw_read_per_check | A verified unconfirmed sighting at the same tip costs one raw read on the next check. Status is sampled again for a delayed index, and a new tip brings back the verified confirmation path. |
 | an_unproven_confirmed_claim_does_not_count_as_a_broadcast_sighting | An explorer that never took the transaction claims it confirmed in a block off our chain. The claim is checked with one raw read, the explorer gets the transaction again, and the not-seen alarm still fires. |
 | a_failed_raw_read_after_a_status_is_unknown_not_a_refusal | After a good check, both explorers answer the status but fail the raw read with a 5xx. That round counts as unknown: no re-send and no false not-seen alarm. |
 | already_in_the_chain_on_a_resend_counts_as_a_sighting | An explorer whose index lags its node has no bytes, and the re-send answers "already in block chain". It counts as having the transaction, so no alarm. |
-| a_different_transaction_does_not_count_as_a_broadcast_sighting | Bytes for another txid leave the alarm active without a resend. |
+| a_different_transaction_does_not_count_as_a_broadcast_sighting | Bytes for another txid leave the alarm active and quarantine the supplier for 24 hours. |
+| a_timed_out_raw_follow_up_is_unknown | A 90-second raw transaction timeout leaves the last completed check unchanged, sends no POST and raises no drop or source-bad alarm. |
 | a_404_after_35_seconds_still_triggers_a_resend | Both explorers evict the transaction. Each takes 35 seconds to return a 404 and another 35 seconds to accept the re-send. Both acceptances count toward clearing the alarm. |
 | too_few_sources_seeing_a_broadcast_raises_a_critical_alarm | Fewer than two after 5 min means an alarm |
 | a_proven_broadcast_is_watched_until_six_confirmations | A single status read and a verified proof hide the transaction from our mempool without a raw transaction read. Its bytes stay in state through five confirmations and are retired at six. |
@@ -449,14 +468,15 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | only_successful_body_bytes_mark_a_block_started_and_cancelled_bytes_count | A loopback 404 leaves the progress flag clear. The first body chunk of a 200 sets it, and cancelling the download retains its byte count. |
 | a_chunked_answer_is_cut_off_at_the_limit_while_streaming | A loopback HTTP server streams 64 MiB chunked with no length: refused as too large, and reading stops within one 64 KiB chunk past 8 MiB (counted on our side) |
 
-## src/node.rs: unit tests (2, plus 1 in the browser build)
+## src/node.rs: unit tests (3, plus 1 in the browser build)
 | Test | Checks |
 |---|---|
+| historical_fee_summaries_cannot_evict_the_tip_window | Filling the 4,096-entry cache with historical summaries preserves all twelve current best-chain entries at the same capacity. |
 | hybrid_checks_eligibility_in_configured_order | Bob reports an already-confirmed transaction before Alice accepts. Disqualifying Alice between the two eligibility checks gives the same success with and without the server opt-in. |
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (120)
+## electrum.rs: the Electrum TCP protocol (121)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -501,6 +521,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | malformed_lines_do_not_extend_the_idle_deadline | An invalid request and a blank frame at 899 seconds leave the original idle timeout intact |
 | merkle_proofs_use_headers_already_walked_below_the_checkpoint | A proof checks against a locally walked header at height 3 below checkpoint 8 |
 | old_header_disagreement_checks_the_remaining_voters | A two-against-two vote below the checkpoint fails after all four answers |
+| a_paused_old_header_voter_is_quarantined_when_the_walk_proves_its_vote_wrong | A vote cast before a pause earns a 24-hour quarantine when the walk proves it wrong during the header fetch. The wallet receives the correct header. |
 | stalled_electrum_old_headers_keep_the_wallet_deadline | A stalled old-header vote releases the request at the original 45-second wallet deadline |
 | an_invalid_reply_cannot_hold_a_writer_past_idle_expiry | A blocked error response at 899 seconds still closes at the existing idle deadline |
 | an_ordinary_burst_after_electrum_waits_at_most_one_refill | After an Electrum relay, five simultaneous fee queries reach both five-token sources within one ten-second refill interval while a second relay competes |
@@ -612,7 +633,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-## src/zmq/tests.rs: publisher and RPC (6)
+## src/zmq/tests.rs: publisher and RPC (12)
 
 | Test | Checks |
 |---|---|
@@ -622,5 +643,11 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_a_long_catch_up_announces_only_the_newest_blocks_ending_at_the_tip | 40 new blocks in one poll: only the newest 16 are announced, in order, ending at the tip. |
 | zmq_tampered_body_emits_neither_topic | Two fake sources alter a block. The next queued transaction reaches the subscriber at sequence zero, with no intervening block or transaction. |
 | zmq_separate_endpoints_work_without_a_subscriber | Binds two loopback PUB sockets with no subscriber, advances the chain and accepts a broadcast. |
+| zmq_stalled_peer_hits_message_cap_and_recovers_with_a_gap | Holds a writer while its subscriber stops reading. Inspects all 1,000 outstanding messages including the in-flight write, checks the healthy subscriber's full stream, and verifies the stalled subscriber's FIFO and sequence gap. |
+| zmq_stalled_peer_hits_byte_cap_and_recovers_with_a_gap | Fills exactly 64 MiB including frame headers and the in-flight write, then checks both streams as in the message-cap test. |
+| zmq_refuses_malformed_greeting_and_wrong_socket_type | Closes invalid signature, version, NULL mechanism, role and filler, and rejects READY with the wrong or missing socket type. |
+| zmq_refuses_oversized_frames_and_subscription_tables | Rejects a 257-byte prefix in both formats, an oversized READY before reading the body, and a 65th subscription. |
+| zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
+| zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 526 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 553 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

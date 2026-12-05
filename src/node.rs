@@ -92,6 +92,10 @@ pub const TIP_WARN_SECS: u64 = 90 * 60;
 pub const TIP_CRITICAL_SECS: u64 = 3 * 60 * 60;
 /// A source caught lying is ignored for a day.
 pub const BAD_FOR_SECS: u64 = 24 * 60 * 60;
+#[cfg(feature = "server")]
+pub(crate) const DEFAULT_PAUSE_MINUTES: u64 = 60;
+#[cfg(feature = "server")]
+const MAX_PAUSE_MINUTES: u64 = 24 * 60;
 pub const FEE_REFRESH_SECS: u64 = 5 * 60;
 /// A source's fee quote this much older than the newest quote (three missed
 /// refreshes) no longer counts, so a stale low quote can't cap a fresh one.
@@ -285,6 +289,7 @@ struct SourceState {
     genesis_ok: Option<bool>,
     bad_until: u64,
     bad_reason: Option<String>,
+    paused_until: u64,
     last_ok: Option<u64>,
     last_error: Option<String>,
     tip_height: Option<u32>,
@@ -317,6 +322,26 @@ struct SourceState {
     walk_misses: u32,
     #[cfg_attr(not(feature = "signet-check"), allow(dead_code))]
     walk_retry_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+enum RequestKind {
+    Lookup,
+    Broadcast,
+}
+
+impl SourceState {
+    fn allows_request(&self, now: u64, kind: RequestKind) -> bool {
+        match kind {
+            RequestKind::Lookup => self.paused_until <= now,
+            RequestKind::Broadcast => self.genesis_ok == Some(true) && self.bad_until <= now,
+        }
+    }
+
+    fn usable(&self, now: u64) -> bool {
+        self.allows_request(now, RequestKind::Broadcast)
+            && self.allows_request(now, RequestKind::Lookup)
+    }
 }
 
 struct Handle {
@@ -469,6 +494,8 @@ struct Pending {
     claim: Arc<futures::lock::Mutex<()>>,
     generation: u64,
     confirmation: Option<BlockHash>,
+    // Which explorers verified a pending sighting at this best tip.
+    unconfirmed_at_tip: Option<(BlockHash, BTreeSet<usize>)>,
     next_check: u64,
     // Even an expired saved entry might have been a watch. Check it on the
     // installed chain before deciding whether to make a final send.
@@ -495,7 +522,9 @@ struct ResendRound {
 }
 
 enum BroadcastSighting {
-    Held,
+    Held {
+        status_unconfirmed: bool,
+    },
     Unverified,
     Missing {
         accepted: bool,
@@ -506,6 +535,7 @@ enum BroadcastSighting {
 struct BroadcastSends {
     answered: BTreeSet<usize>,
     accepted: usize,
+    accepted_while_usable: usize,
     already_confirmed: usize,
     errors: Vec<RpcError>,
 }
@@ -576,7 +606,7 @@ impl BroadcastServer {
                 && slots.iter().filter_map(|s| s.answer.get()).any(|p| {
                     p.at <= cutoff
                         && matches!(p.answer, PostAnswer::Accepted)
-                        && node.usable(p.source, now)
+                        && node.can_broadcast(p.source, now)
                 })
                 && let Ok(permit) = self.drains.clone().try_acquire_owned()
             {
@@ -636,29 +666,60 @@ enum PostAnswer {
     WrongTxid,
 }
 
-struct FeeDiagnostics {
-    targets: BTreeMap<u16, fees::Decision>,
-    warnings: [(&'static str, Option<String>); 3],
-}
-
 #[derive(Default)]
 struct FeeSummaries {
     map: HashMap<BlockHash, Option<fees::BlockSummary>>,
     order: VecDeque<BlockHash>,
 }
 
+#[derive(Default)]
+struct MempoolSightings {
+    first_seen: HashMap<Txid, (u64, u32)>,
+    order: VecDeque<Txid>,
+}
+
+impl MempoolSightings {
+    fn record(&mut self, txid: Txid, time: u64, height: u32) -> (u64, u32) {
+        // Keep first-seen metadata in memory, bounded even for external txids.
+        const CAPACITY: usize = 4096;
+        if let Some(&seen) = self.first_seen.get(&txid) {
+            return seen;
+        }
+        if self.order.len() == CAPACITY
+            && let Some(old) = self.order.pop_front()
+        {
+            self.first_seen.remove(&old);
+        }
+        self.order.push_back(txid);
+        self.first_seen.insert(txid, (time, height));
+        (time, height)
+    }
+}
+
 impl FeeSummaries {
-    fn insert(&mut self, hash: BlockHash, summary: Option<fees::BlockSummary>) {
+    fn insert(
+        &mut self,
+        hash: BlockHash,
+        summary: Option<fees::BlockSummary>,
+        chain: &HeaderChain,
+    ) {
         // Keep a catch-up batch and competing branches independently of raw-body eviction.
         const CAPACITY: usize = 4096;
         // Two downloads of the same block can both arrive: keep the first.
         if self.map.contains_key(&hash) {
             return;
         }
-        while self.order.len() >= CAPACITY {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
+        if self.order.len() == CAPACITY {
+            let index = self
+                .order
+                .iter()
+                .position(|hash| {
+                    chain
+                        .confirmations(hash)
+                        .is_none_or(|depth| depth > fees::BAND_HEIGHTS)
+                })
+                .expect("the fee window is smaller than the cache");
+            let old = self.order.remove(index).expect("fee cache order");
             self.map.remove(&old);
         }
         self.map.insert(hash, summary);
@@ -777,6 +838,7 @@ pub struct Node {
     #[cfg(feature = "server")]
     recent_changed: std::sync::OnceLock<tokio::sync::Notify>,
     pending: Mutex<BTreeMap<Txid, Pending>>,
+    mempool_sightings: Mutex<MempoolSightings>,
     // Shares explicit sends while there is no pending entry (before the first
     // acceptance, or when expiry finishes before an overlapping renewal).
     starting_posts: Mutex<HashMap<Txid, Weak<BroadcastPosts>>>,
@@ -1063,14 +1125,21 @@ struct ReservedToken<'a> {
 }
 
 impl ReservedToken<'_> {
-    fn dispatch(mut self, deadline: Option<Instant>) -> Result<bool, SourceError> {
+    fn dispatch(
+        mut self,
+        deadline: Option<Instant>,
+        clock: &dyn Clock,
+        kind: RequestKind,
+    ) -> Result<bool, SourceError> {
         let mut st = lock(self.state);
         let now = Instant::now();
         if deadline.is_some_and(|at| now >= at) {
             return Ok(false);
         }
-        // An in-flight request may have started cooldown while this one waited.
-        if st.cooling_until.is_some_and(|until| now < until) {
+        // A pause or cooldown may have started while this request waited.
+        if !st.allows_request(clock.now(), kind)
+            || st.cooling_until.is_some_and(|until| now < until)
+        {
             return Err(SourceError::Cooling);
         }
         st.bucket.dispatch(self.ticket);
@@ -1116,6 +1185,7 @@ impl Node {
                     genesis_ok: None,
                     bad_until: 0,
                     bad_reason: None,
+                    paused_until: 0,
                     last_ok: None,
                     last_error: None,
                     tip_height: None,
@@ -1166,6 +1236,7 @@ impl Node {
             #[cfg(feature = "server")]
             recent_changed: Default::default(),
             pending: Mutex::new(BTreeMap::new()),
+            mempool_sightings: Mutex::default(),
             starting_posts: Default::default(),
             #[cfg(feature = "server")]
             broadcast_server: Default::default(),
@@ -1471,6 +1542,14 @@ impl Node {
             if let Some(h) = self.refuse_votes_against_proof(height, answers) {
                 return Ok(self.proven_answer(height, h, deadline).await);
             }
+            let now = self.now();
+            answers.retain(|&(i, _)| !self.paused(i, now));
+            if Self::old_block_winner(answers) != Some(hash) {
+                return Err(RpcError::new(
+                    RPC_MISC_ERROR,
+                    "source agreement changed while fetching the header",
+                ));
+            }
             if self.impossible_below_checkpoint(height, &hash) {
                 self.drop_impossible_votes(height, answers);
                 return Err(RpcError::new(
@@ -1544,10 +1623,17 @@ impl Node {
     ) -> Option<BlockHash> {
         let proven = self.read_chain().proven_hash_below(height)?;
         for &(i, h) in answers {
-            if h == proven || !self.usable(i, self.clock.now()) {
+            if h == proven {
                 continue;
             }
-            let follows_us = lock(&self.sources[i].state).follows_us;
+            let follows_us = {
+                let st = lock(&self.sources[i].state);
+                // A lookup pause does not invalidate evidence from an earlier vote.
+                if st.genesis_ok != Some(true) || st.bad_until > self.now() {
+                    continue;
+                }
+                st.follows_us
+            };
             if follows_us || self.impossible_below_checkpoint(height, &h) {
                 self.mark_bad(
                     i,
@@ -1746,6 +1832,56 @@ impl Node {
 
     // ---------- talking to sources, politely ----------
 
+    #[cfg(feature = "server")]
+    fn source_index(&self, name: &str) -> Result<usize, RpcError> {
+        let mut matches = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.source.name() == name);
+        let Some((i, _)) = matches.next() else {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "Unknown configured source name",
+            ));
+        };
+        if matches.next().is_some() {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "Configured source name is ambiguous",
+            ));
+        }
+        Ok(i)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn pause_source(&self, name: &str, minutes: u64) -> Result<u64, RpcError> {
+        let i = self.source_index(name)?;
+        if !(1..=MAX_PAUSE_MINUTES).contains(&minutes) {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "minutes must be from 1 to 1440",
+            ));
+        }
+        let paused_until = {
+            let mut st = lock(&self.sources[i].state);
+            st.paused_until = self.now().saturating_add(minutes * 60);
+            st.behind_since = None;
+            st.lagging = false;
+            st.paused_until
+        };
+        // Alarms are set with no source lock held.
+        self.clear_alarm(&format!("source-lagging:{name}"));
+        Ok(paused_until)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn resume_source(&self, name: &str) -> Result<(), RpcError> {
+        let i = self.source_index(name)?;
+        lock(&self.sources[i].state).paused_until = 0;
+        Ok(())
+    }
+
     async fn call<T, F, Fut>(&self, i: usize, f: F) -> Result<T, SourceError>
     where
         F: FnOnce(Arc<dyn Source>) -> Fut,
@@ -1768,9 +1904,26 @@ impl Node {
         F: FnOnce(Arc<dyn Source>) -> Fut,
         Fut: Future<Output = Result<T, SourceError>>,
     {
+        self.call_source(i, deadline, RequestKind::Lookup, f).await
+    }
+
+    async fn call_source<T, F, Fut>(
+        &self,
+        i: usize,
+        deadline: Option<Instant>,
+        kind: RequestKind,
+        f: F,
+    ) -> Result<T, SourceError>
+    where
+        F: FnOnce(Arc<dyn Source>) -> Fut,
+        Fut: Future<Output = Result<T, SourceError>>,
+    {
         let h = &self.sources[i];
         let reservation = {
             let mut st = lock(&h.state);
+            if !st.allows_request(self.now(), kind) {
+                return Err(SourceError::Cooling);
+            }
             let now = Instant::now();
             if let Some(until) = st.cooling_until {
                 if now < until {
@@ -1804,10 +1957,10 @@ impl Node {
         if !wait.is_zero() {
             crate::time::sleep(wait).await;
         }
-        if !token.dispatch(deadline)? {
+        if !token.dispatch(deadline, self.clock.as_ref(), kind)? {
             return futures::future::pending().await;
         }
-        self.dispatched(i, None, f).await
+        self.dispatched(i, None, kind, f).await
     }
 
     // A circuit-local failure cannot establish failure of the ordinary route.
@@ -1815,17 +1968,28 @@ impl Node {
         &self,
         i: usize,
         session: Option<Arc<dyn Source>>,
+        kind: RequestKind,
         f: impl FnOnce(Arc<dyn Source>) -> Fut,
     ) -> Result<T, SourceError> {
         let h = &self.sources[i];
+        if !lock(&h.state).allows_request(self.now(), kind) {
+            return Err(SourceError::Cooling);
+        }
         let isolated = session.is_some();
         let res = f(session.unwrap_or_else(|| h.source.clone())).await;
         self.mark_progress();
-        if isolated && !matches!(res, Err(SourceError::RateLimited { .. })) {
-            return res;
-        }
         let now = self.clock.now();
         let mut st = lock(&h.state);
+        // A lookup already on the wire can finish. Preserve its cooldown,
+        // but don't pass its answer to a caller while the source is paused.
+        let allowed = st.allows_request(now, kind);
+        if isolated && !matches!(res, Err(SourceError::RateLimited { .. })) {
+            return if allowed {
+                res
+            } else {
+                Err(SourceError::Cooling)
+            };
+        }
         match &res {
             Ok(_) | Err(SourceError::NotFound) => {
                 st.failures = 0;
@@ -1864,18 +2028,38 @@ impl Node {
             Err(e @ SourceError::Invalid(_)) => st.last_error = Some(e.to_string()),
             Err(SourceError::Cooling) => {}
         }
-        res
+        if allowed {
+            res
+        } else {
+            Err(SourceError::Cooling)
+        }
     }
 
     fn usable(&self, i: usize, now: u64) -> bool {
-        let st = lock(&self.sources[i].state);
-        st.genesis_ok == Some(true) && st.bad_until <= now
+        lock(&self.sources[i].state).usable(now)
+    }
+
+    fn paused(&self, i: usize, now: u64) -> bool {
+        lock(&self.sources[i].state).paused_until > now
     }
 
     fn usable_list(&self) -> Vec<usize> {
         let now = self.clock.now();
         (0..self.sources.len())
             .filter(|&i| self.usable(i, now))
+            .collect()
+    }
+
+    fn can_broadcast(&self, i: usize, now: u64) -> bool {
+        lock(&self.sources[i].state).allows_request(now, RequestKind::Broadcast)
+    }
+
+    // Keep relaying justice transactions to paused sources, with the usual
+    // network, quarantine and rate limits. Follow-up reads still respect pauses.
+    fn broadcast_sources(&self) -> Vec<usize> {
+        let now = self.now();
+        (0..self.sources.len())
+            .filter(|&i| self.can_broadcast(i, now))
             .collect()
     }
 
@@ -1905,11 +2089,9 @@ impl Node {
     }
 
     fn healthy(&self, i: usize, now: u64) -> bool {
-        if !self.usable(i, now) {
-            return false;
-        }
         let st = lock(&self.sources[i].state);
-        !st.lagging
+        st.usable(now)
+            && !st.lagging
             && st
                 .last_ok
                 .is_some_and(|t| now.saturating_sub(t) <= HEALTHY_WITHIN_SECS)
@@ -1966,35 +2148,7 @@ impl Node {
     }
 
     pub fn alarms(&self) -> BTreeMap<String, Alarm> {
-        let now = self.clock.now();
-        let band = self.fee_band(&self.read_chain(), now);
-        let (_, maps) = self.fee_maps(now);
-        self.alarms_with_fees(&self.fee_diagnostics(&maps, &band))
-    }
-
-    fn apply_fee_warnings(&self, alarms: &mut BTreeMap<String, Alarm>, fees: &FeeDiagnostics) {
-        for &(code, ref message) in &fees.warnings {
-            if let Some(message) = message {
-                alarms
-                    .entry(code.to_owned())
-                    .and_modify(|a| a.message.clone_from(message))
-                    .or_insert_with(|| Alarm {
-                        level: AlarmLevel::Warning,
-                        since: self.clock.now(),
-                        message: message.clone(),
-                    });
-            } else {
-                alarms.remove(code);
-            }
-        }
-    }
-
-    fn alarms_with_fees(&self, fees: &FeeDiagnostics) -> BTreeMap<String, Alarm> {
-        let alarms = {
-            let mut alarms = lock(&self.alarms);
-            self.apply_fee_warnings(&mut alarms, fees);
-            alarms.clone()
-        };
+        let alarms = lock(&self.alarms).clone();
         #[cfg(feature = "server")]
         let alarms = {
             let mut alarms = alarms;
@@ -2235,7 +2389,8 @@ impl Node {
         )
         .await
         .into_iter()
-        .filter_map(Result::ok)
+        .zip(&list)
+        .filter_map(|(reply, &i)| reply.ok().filter(|_| !self.paused(i, self.now())))
         .collect();
         if tips.len() < MIN_AGREEING {
             return Err(Reprove::TooFew(
@@ -2256,7 +2411,8 @@ impl Node {
         )
         .await
         .into_iter()
-        .filter_map(Result::ok)
+        .zip(&list)
+        .filter_map(|(reply, &i)| reply.ok().filter(|_| !self.paused(i, self.now())))
         .collect();
         if named.len() < MIN_AGREEING {
             return Err(Reprove::TooFew(
@@ -2361,6 +2517,7 @@ impl Node {
                 last_seen: 0,
                 missed: Default::default(),
                 confirmation: None,
+                unconfirmed_at_tip: None,
                 hex: b.raw.to_lower_hex_string().into(),
                 posts: Default::default(),
                 first_sent: b.first_sent,
@@ -2449,6 +2606,7 @@ impl Node {
         p.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         p.posts = Default::default();
         p.confirmation = None;
+        p.unconfirmed_at_tip = None;
         p.resend = Some(ResendRound::default());
         p.last_seen = 0;
         p.next_check = self.now();
@@ -2546,7 +2704,8 @@ impl Node {
         )
         .await
         .into_iter()
-        .filter_map(Result::ok)
+        .zip(&list)
+        .filter_map(|(reply, &i)| reply.ok().filter(|_| !self.paused(i, self.now())))
         .collect();
         if heights.len() < MIN_AGREEING {
             self.set_alarm(
@@ -2571,7 +2730,8 @@ impl Node {
         )
         .await
         .into_iter()
-        .filter_map(Result::ok)
+        .zip(&list)
+        .filter_map(|(reply, &i)| reply.ok().filter(|_| !self.paused(i, self.now())))
         .collect();
         let first = hashes.first().copied();
         if hashes.len() < MIN_AGREEING || hashes.iter().any(|h| Some(*h) != first) {
@@ -2702,7 +2862,9 @@ impl Node {
         self.update_lag(now);
         self.refresh_fees_if_due(now).await;
         self.walk_back_deep(WALK_BACK_PER_TICK).await;
-        self.update_alarms(self.clock.now());
+        let now = self.clock.now();
+        self.update_alarms(now);
+        self.update_fee_warnings(now);
         self.mark_progress();
     }
 
@@ -2896,13 +3058,32 @@ impl Node {
                 st.last_matched_step,
             )
         };
-        let Some(mut anchor) = self.catch_up_anchor(i, our_tip, base, saved).await? else {
+        let tip_height = || self.call(i, |s| async move { s.tip_height().await });
+        let (anchor, reported_height) = match self.catch_up_anchor(i, our_tip, base, saved).await {
+            Ok(anchor) => (anchor, None),
+            Err(SourceError::NotFound) => {
+                // The first probe can land past a shorter branch's tip.
+                // Use its reported height to put the probes in range.
+                let height = tip_height().await?;
+                let first_probe = our_tip.saturating_sub(CATCH_UP_OVERLAP).max(base);
+                if height < base || height >= first_probe {
+                    return Ok(Some(CatchUpStart::Tip));
+                }
+                (
+                    self.catch_up_anchor(i, height, base, None).await?,
+                    Some(height),
+                )
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(mut anchor) = anchor else {
             // The checkpoint lookup may be stale. Finish walking by hash.
             return Ok(Some(CatchUpStart::UnmatchedCheckpoint(base)));
         };
-        let height = self
-            .call(i, |s| async move { s.tip_height().await })
-            .await?;
+        let height = match reported_height {
+            Some(height) => height,
+            None => tip_height().await?,
+        };
         for _ in 0..MAX_STORED_STEPS {
             // The height endpoint can lag the tip hash by a few blocks.
             if height <= anchor.saturating_add((MAX_WALK - SHORT_WALK) as u32) {
@@ -2935,8 +3116,10 @@ impl Node {
             Ok((self.read_chain().height_of(&hash) == Some(height)).then_some(hash))
         };
         if let Some((height, hash)) = saved {
-            if known_hash(height).await? == Some(hash) {
-                return Ok(Some(height));
+            match known_hash(height).await {
+                Ok(Some(known)) if known == hash => return Ok(Some(height)),
+                Ok(_) | Err(SourceError::NotFound) => {}
+                Err(e) => return Err(e),
             }
             lock(&self.sources[i].state).last_matched_step = None;
         }
@@ -3506,7 +3689,10 @@ impl Node {
             BlockDispatch::Old(deadline) => deadline.call(self, i, download).await,
             BlockDispatch::Ordinary => self.call(i, download).await,
             #[cfg(feature = "server")]
-            BlockDispatch::Electrum(session) => self.dispatched(i, Some(session), download).await,
+            BlockDispatch::Electrum(session) => {
+                self.dispatched(i, Some(session), RequestKind::Lookup, download)
+                    .await
+            }
         };
         let Ok(raw) = reply else {
             return Fetched::Missing;
@@ -3518,7 +3704,8 @@ impl Node {
                 // outside the cache lock so a large body does not hold up status.
                 if !lock(&self.fee_summaries).map.contains_key(&hash) {
                     let summary = fees::BlockSummary::from_block(&block);
-                    lock(&self.fee_summaries).insert(hash, summary);
+                    let chain = self.read_chain();
+                    lock(&self.fee_summaries).insert(hash, summary, &chain);
                 }
                 let raw = Arc::new(raw);
                 lock(&self.blocks).insert(hash, raw.clone());
@@ -3550,7 +3737,7 @@ impl Node {
         for h in &self.sources {
             let mut st = lock(&h.state);
             match st.tip_height {
-                Some(t) if best > t + LAG_BLOCKS => {
+                Some(t) if st.allows_request(now, RequestKind::Lookup) && best > t + LAG_BLOCKS => {
                     let since = *st.behind_since.get_or_insert(now);
                     st.lagging = now.saturating_sub(since) >= LAG_SECS;
                 }
@@ -3668,13 +3855,19 @@ impl Node {
             }
         }
         // Only wait the full interval after a refresh that got some fees.
-        if self.refresh_fees().await > 0 {
+        if self.refresh_fee_quotes().await > 0 {
             *lock(&self.last_fee_refresh) = Some(now);
         }
     }
 
     /// Ask every usable source for fee estimates; returns how many answered.
     pub async fn refresh_fees(&self) -> usize {
+        let answered = self.refresh_fee_quotes().await;
+        self.update_fee_warnings(self.clock.now());
+        answered
+    }
+
+    async fn refresh_fee_quotes(&self) -> usize {
         let list = self.usable_list();
         // Each quote is stamped when its own answer arrived, not when the
         // whole batch (or the slowest onion) finished.
@@ -3699,7 +3892,7 @@ impl Node {
         // Nobody answered and what we have is old: keep serving it (better
         // than no fee at all), but say so.
         let now = self.clock.now();
-        let (newest, maps) = self.fee_maps(now);
+        let (newest, _) = self.fee_maps(now);
         if answered == 0 && newest.is_none_or(|at| now.saturating_sub(at) > FEE_MAX_AGE_SECS) {
             self.set_alarm(
                 "fee-stale",
@@ -3710,9 +3903,6 @@ impl Node {
         } else if answered > 0 {
             self.clear_alarm("fee-stale");
         }
-        let band = self.fee_band(&self.read_chain(), now);
-        let diagnostics = self.fee_diagnostics(&maps, &band);
-        self.apply_fee_warnings(&mut lock(&self.alarms), &diagnostics);
         answered
     }
 
@@ -3724,7 +3914,7 @@ impl Node {
             let st = lock(&source.state);
             if let Some(map) = &st.fees {
                 newest = Some(newest.unwrap_or(0).max(st.fees_at));
-                if st.genesis_ok == Some(true) && st.bad_until <= now {
+                if st.usable(now) {
                     maps.push((st.fees_at, map.clone()));
                 }
             }
@@ -3747,11 +3937,7 @@ impl Node {
         let rows = (first..=tip).map(|height| {
             let hash = chain.hash_at(height).expect("best-chain height");
             let time = chain.header(&hash).expect("best-chain header").time;
-            (
-                height,
-                u64::from(time),
-                cache.map.get(&hash).copied().flatten(),
-            )
+            (height, u64::from(time), cache.map.get(&hash).copied())
         });
         fees::band(
             self.settings.network,
@@ -3769,13 +3955,13 @@ impl Node {
         fees::decision(&values, target, self.settings.fee_ceiling_sat_vb, p75)
     }
 
-    fn fee_diagnostics(&self, maps: &[Arc<FeeMap>], band: &fees::FeeBand) -> FeeDiagnostics {
-        let decision = |t| self.fee_decision(maps, t, band.p75);
-        let targets: BTreeMap<_, _> = (1..=fees::URGENT_TARGET)
-            .chain([12, 144])
-            .map(|t| (t, decision(t)))
+    fn update_fee_warnings(&self, now: u64) {
+        let (_, maps) = self.fee_maps(now);
+        let band = self.fee_band(&self.read_chain(), now);
+        let targets: Vec<_> = (1..=fees::URGENT_TARGET)
+            .map(|t| (t, self.fee_decision(&maps, t, band.p75)))
             .collect();
-        let urgent = || targets.range(..=fees::URGENT_TARGET);
+        let urgent = || targets.iter();
         let two: Vec<_> = urgent()
             .filter(|(_, d)| d.quotes == 2)
             .map(|(t, _)| t.to_string())
@@ -3808,22 +3994,35 @@ impl Node {
         // by 2x between explorers and that isn't worth a warning.
         let split = urgent()
             .find(|(_, d)| d.disagreement())
-            .map(|(&t, d)| message(t, d));
-        FeeDiagnostics {
-            targets,
-            warnings: [
-                (
-                    "fee-two-sources",
-                    (!two.is_empty()).then(|| {
-                        format!(
-                            "exactly two fee quotes contribute for targets {}",
-                            two.join(", ")
-                        )
-                    }),
-                ),
-                ("fee-single-source", alone),
-                ("fee-disagreement", split),
-            ],
+            .map(|(t, d)| message(*t, d));
+        let two_sources = (!two.is_empty()).then(|| {
+            format!(
+                "exactly two fee quotes contribute for targets {}",
+                two.join(", ")
+            )
+        });
+        let mut alarms = lock(&self.alarms);
+        for (code, message) in [
+            ("fee-two-sources", two_sources),
+            ("fee-single-source", alone),
+            ("fee-disagreement", split),
+        ] {
+            if let Some(message) = message {
+                if let Some(alarm) = alarms.get_mut(code) {
+                    alarm.message = message;
+                } else {
+                    alarms.insert(
+                        code.to_owned(),
+                        Alarm {
+                            level: AlarmLevel::Warning,
+                            since: now,
+                            message,
+                        },
+                    );
+                }
+            } else {
+                alarms.remove(code);
+            }
         }
     }
 
@@ -3977,18 +4176,20 @@ impl Node {
         if !status.confirmed {
             return Ok(None);
         }
+        self.prove_tx_confirmation(i, txid, status).await.map(Some)
+    }
+
+    async fn prove_tx_confirmation(
+        &self,
+        i: usize,
+        txid: Txid,
+        status: TxStatus,
+    ) -> Result<(BlockHash, u32), ()> {
         let proof = self
             .call(i, |s| source_merkle(s, txid))
             .await
             .map_err(|_| ())?;
-        let header = {
-            let chain = self.read_chain();
-            let Some(hash) = chain.hash_at(proof.block_height) else {
-                // Beyond our tip, or below our checkpoint: can't check it yet.
-                return Err(());
-            };
-            chain.header(&hash).ok_or(())?
-        };
+        let header = self.read_chain().header_at(proof.block_height).ok_or(())?;
         if status.block_height.is_some_and(|h| h != proof.block_height) {
             return Err(());
         }
@@ -4003,7 +4204,7 @@ impl Node {
                 .map_err(|_| ())?,
         };
         self.confirmation_in(i, txid, &proof, &header, claimed)
-            .map(|hash| Some((hash, proof.block_height)))
+            .map(|hash| (hash, proof.block_height))
             .ok_or(())
     }
 
@@ -4116,6 +4317,126 @@ impl Node {
         }
     }
 
+    pub async fn mempool_entry(&self, txid: Txid) -> Result<Value, RpcError> {
+        let missing = || RpcError::new(RPC_NOT_FOUND, "Transaction not in mempool");
+        if lock(&self.pending)
+            .get(&txid)
+            .is_some_and(|p| p.confirmation.is_some())
+        {
+            return Err(missing());
+        }
+
+        let list = self.rotated();
+        let statuses = join_all(list.iter().map(|&i| self.tx_status(i, txid))).await;
+        let mut unconfirmed = Vec::new();
+        for (i, status) in list.into_iter().zip(statuses) {
+            let Ok(status) = status else { continue };
+            if !status.confirmed {
+                unconfirmed.push(i);
+            } else if let Ok((hash, _)) = self.prove_tx_confirmation(i, txid, status).await
+                && self.read_chain().is_best(&hash)
+            {
+                return Err(missing());
+            }
+        }
+        for i in unconfirmed {
+            // Esplora can report unknown txids as unconfirmed. As in the
+            // broadcast watcher, a single sighting needs matching raw bytes.
+            let Some(tx) = self.verified_source_tx(i, txid).await else {
+                continue;
+            };
+            if tx.is_coinbase() {
+                return Err(missing());
+            }
+            // LDK Node src/chain/bitcoind.rs (afa6b97) reads time and height
+            // at lines 1409-1429 and treats -5 as absent (1020-1030).
+            // Its list call passes verbose=false (980-986).
+            // lightning-block-sync/src/rpc.rs (4d46c56), lines 90-118,
+            // decodes the JSON-RPC error even on HTTP 500.
+            // Use our own clock and tip at the first verified sighting (or
+            // accepted local broadcast). Esplora supplies neither value.
+            let height = self.read_chain().tip_height();
+            let (time, height) = lock(&self.mempool_sightings).record(txid, self.now(), height);
+            let parents: BTreeSet<_> = tx.input.iter().map(|i| i.previous_output.txid).collect();
+            // Match getmempoolinfo's zero when the fee is unknown.
+            let fee = self
+                .mempool_entry_fee(i, &tx, &parents)
+                .await
+                .map_or(0.0, bitcoin::Amount::to_btc);
+            let pending = lock(&self.pending);
+            if pending.get(&txid).is_some_and(|p| p.confirmation.is_some()) {
+                return Err(missing());
+            }
+            // Only the local broadcast watch cheaply tells us which parents
+            // are in our mempool view. No remote ancestry walk.
+            let depends: Vec<_> = parents
+                .iter()
+                .filter(|&id| pending.get(id).is_some_and(|p| p.confirmation.is_none()))
+                .map(Txid::to_string)
+                .collect();
+            // The txid commits to non-witness bytes. Size and weight include
+            // the witness supplied by the explorer, which the txid can't prove.
+            // NBitcoin's RPCClient.GetMempoolEntryAsync requires wtxid and
+            // ancestor/descendant totals. Those totals cover this tx alone:
+            // we don't have the explorer's mempool graph or priority deltas.
+            let vsize = tx.vsize();
+            return Ok(json!({
+                "vsize": vsize,
+                "weight": tx.weight().to_wu(),
+                "time": time,
+                "height": height,
+                "wtxid": tx.compute_wtxid().to_string(),
+                "ancestorcount": 1,
+                "ancestorsize": vsize,
+                "descendantcount": 1,
+                "descendantsize": vsize,
+                "fees": {"base": fee, "modified": fee, "ancestor": fee, "descendant": fee},
+                "depends": depends,
+                "spentby": [],
+                "bip125-replaceable": tx.is_explicitly_rbf(),
+                "unbroadcast": false,
+            }));
+        }
+        Err(missing())
+    }
+
+    async fn mempool_entry_fee(
+        &self,
+        i: usize,
+        tx: &Transaction,
+        parents: &BTreeSet<Txid>,
+    ) -> Option<bitcoin::Amount> {
+        // At most four distinct parent fetches from the source that holds
+        // the child. Values are committed by the parent txids.
+        if parents.len() > 4 {
+            return None;
+        }
+        let mut verified = BTreeMap::new();
+        for &id in parents {
+            verified.insert(id, self.verified_source_tx(i, id).await?);
+        }
+        let mut spent = BTreeSet::new();
+        let input = tx.input.iter().try_fold(0u64, |sum, input| {
+            let prev = input.previous_output;
+            if !spent.insert(prev) {
+                return None;
+            }
+            sum.checked_add(
+                verified[&prev.txid]
+                    .output
+                    .get(prev.vout as usize)?
+                    .value
+                    .to_sat(),
+            )
+            .filter(|&value| value <= bitcoin::Amount::MAX_MONEY.to_sat())
+        })?;
+        let output = tx
+            .output
+            .iter()
+            .try_fold(0u64, |sum, out| sum.checked_add(out.value.to_sat()))?;
+        Some(bitcoin::Amount::from_sat(input.checked_sub(output)?))
+    }
+
     async fn check_spend(&self, i: usize, spender: Txid, outpoint: OutPoint) -> SpendCheck {
         match self.call(i, |s| source_raw_tx(s, spender)).await {
             Ok(raw) => match verify_tx(&raw, spender) {
@@ -4140,9 +4461,12 @@ impl Node {
         )
         .await;
         let outpoint = OutPoint { txid, vout };
-        let mut unspent_votes = 0;
+        let mut unspent_voters = Vec::new();
         let mut unsure = false;
         for (&i, answer) in list.iter().zip(answers) {
+            if self.paused(i, self.now()) {
+                continue;
+            }
             match answer {
                 Ok(o) if o.spent => match o.txid {
                     Some(spender) => match self.check_spend(i, spender, outpoint).await {
@@ -4157,11 +4481,11 @@ impl Node {
                     },
                     None => unsure = true,
                 },
-                Ok(_) => unspent_votes += 1,
+                Ok(_) => unspent_voters.push(i),
                 Err(_) => {}
             }
         }
-        if unsure || unspent_votes < MIN_AGREEING {
+        if unsure || unspent_voters.len() < MIN_AGREEING {
             return Ok(None);
         }
         let Ok((tx, Some((_, height)))) = self.get_tx(txid).await else {
@@ -4170,6 +4494,14 @@ impl Node {
         let Some(out) = tx.output.get(vout as usize) else {
             return Ok(None);
         };
+        if unspent_voters
+            .iter()
+            .filter(|&&i| !self.paused(i, self.now()))
+            .count()
+            < MIN_AGREEING
+        {
+            return Ok(None);
+        }
         let (tip_hash, tip_height) = {
             let c = self.read_chain();
             (c.tip_hash(), c.tip_height())
@@ -4275,7 +4607,7 @@ impl Node {
         }
     }
 
-    /// Send to every usable source at once. Success if any accepts.
+    /// Send to every relay-eligible source at once. Success if any accepts.
     pub async fn broadcast(&self, hex: &str) -> Result<Txid, RpcError> {
         #[cfg(feature = "server")]
         let cutoff = Instant::now() + Duration::from_secs(BROADCAST_EARLY_ANSWER_SECS);
@@ -4307,7 +4639,7 @@ impl Node {
                 (posts, false)
             }
         };
-        let list = self.usable_list();
+        let list = self.broadcast_sources();
         if list.is_empty() {
             return Err(RpcError::new(
                 RPC_MISC_ERROR,
@@ -4356,6 +4688,7 @@ impl Node {
         submission: u64,
         watched: bool,
     ) -> Result<Txid, RpcError> {
+        let height = self.read_chain().tip_height();
         let mut pending = lock(&self.pending);
         let now = self.now();
         let mut next_check = now.saturating_add(BROADCAST_FIRST_CHECK_SECS);
@@ -4427,6 +4760,7 @@ impl Node {
                 last_seen,
                 missed,
                 confirmation: None,
+                unconfirmed_at_tip: None,
                 hex,
                 posts,
                 first_sent: now,
@@ -4435,6 +4769,7 @@ impl Node {
                 checks: 0,
             },
         );
+        lock(&self.mempool_sightings).record(txid, now, height);
         if !renewed {
             self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
             self.clear_alarm(&format!("broadcast-forgotten:{txid}"));
@@ -4462,6 +4797,7 @@ impl Node {
         let mut sends = BroadcastSends {
             answered: Default::default(),
             accepted: 0,
+            accepted_while_usable: 0,
             already_confirmed: 0,
             errors: Vec::new(),
         };
@@ -4473,8 +4809,13 @@ impl Node {
                 sends.answered.insert(i);
             }
             match answer {
-                PostAnswer::Accepted if self.usable(i, self.now()) => sends.accepted += 1,
-                PostAnswer::AlreadyConfirmed if self.usable(i, self.now()) => {
+                PostAnswer::Accepted => {
+                    let now = self.now();
+                    let st = lock(&self.sources[i].state);
+                    sends.accepted += usize::from(st.allows_request(now, RequestKind::Broadcast));
+                    sends.accepted_while_usable += usize::from(st.usable(now));
+                }
+                PostAnswer::AlreadyConfirmed if self.can_broadcast(i, self.now()) => {
                     sends.already_confirmed += 1;
                 }
                 PostAnswer::Refused(e) | PostAnswer::Unavailable(e) => sends.errors.push(e),
@@ -4522,7 +4863,7 @@ impl Node {
 
     async fn post_once(&self, i: usize, txid: Txid, hex: &str) -> PostAnswer {
         let result = self
-            .call(i, |s| async move {
+            .call_source(i, None, RequestKind::Broadcast, |s| async move {
                 let answer = post_raw(s, hex).await;
                 if already_known(&answer) {
                     info!(%txid, source = %self.name(i), "explorer already had it");
@@ -4650,9 +4991,11 @@ impl Node {
     }
 
     async fn check_broadcast(&self, txid: Txid, generation: u64) {
-        let list = self.usable_list();
+        let list = self.broadcast_sources();
         let started = self.now();
-        let (hex, posts, resend, status_sources) = {
+        let ready = self.is_ready();
+        let tip = self.read_chain().tip_hash();
+        let (hex, posts, resend, check_sources, raw_only) = {
             let pending = lock(&self.pending);
             let Some(p) = pending.get(&txid).filter(|p| p.generation == generation) else {
                 return;
@@ -4662,19 +5005,26 @@ impl Node {
                 .copied()
                 .partition(|i| p.resend.as_ref().is_some_and(|r| !r.answered.contains(i)));
             // A peer that already got its disconnect POST still needs regular
-            // status checks while another peer's POST keeps failing.
+            // presence checks while another peer's POST keeps failing.
             if p.resend.as_ref().is_some_and(|r| r.final_send) {
                 check.clear();
+            } else {
+                check.retain(|&i| self.usable(i, started));
             }
-            (p.hex.clone(), p.posts.clone(), post, check)
+            // With no new best-chain block, a fresh unconfirmed sighting can
+            // skip one status read. Probe again on the next check in case the
+            // explorer was slow to index a block we already know.
+            let raw_only = p
+                .unconfirmed_at_tip
+                .as_ref()
+                .filter(|(checked_tip, _)| ready && *checked_tip == tip)
+                .map(|(_, sources)| sources.clone())
+                .unwrap_or_default();
+            (p.hex.clone(), p.posts.clone(), post, check, raw_only)
         };
-        let ready = self.is_ready();
-        let checks = join_all(
-            status_sources
-                .iter()
-                .copied()
-                .map(|i| self.check_broadcast_source(i, txid, generation, &hex, &posts, ready)),
-        );
+        let checks = join_all(check_sources.iter().copied().map(|i| {
+            self.check_broadcast_source(i, txid, generation, &hex, &posts, raw_only.contains(&i))
+        }));
         let resends = self.send_broadcast(txid, &hex, &posts, &resend);
         let (sends, sightings) = futures::join!(resends, checks);
         let mut pending = lock(&self.pending);
@@ -4684,13 +5034,22 @@ impl Node {
         else {
             return;
         };
-        let checked = sightings.iter().any(Option::is_some);
-        let mut seen = sends.accepted;
-        for (i, sighting) in status_sources.into_iter().zip(sightings) {
+        let mut checked = false;
+        let mut seen = sends.accepted_while_usable;
+        let mut unconfirmed = BTreeSet::new();
+        for (i, sighting) in check_sources.into_iter().zip(sightings) {
+            // A source paused while its check was in flight doesn't count.
+            if !self.usable(i, self.now()) {
+                continue;
+            }
+            checked |= sighting.is_some();
             match sighting {
-                Some(BroadcastSighting::Held) => {
+                Some(BroadcastSighting::Held { status_unconfirmed }) => {
                     p.missed.remove(&i);
                     seen += 1;
+                    if status_unconfirmed {
+                        unconfirmed.insert(i);
+                    }
                 }
                 Some(BroadcastSighting::Missing {
                     accepted,
@@ -4709,6 +5068,7 @@ impl Node {
                 Some(BroadcastSighting::Unverified) | None => {}
             }
         }
+        p.unconfirmed_at_tip = (ready && !unconfirmed.is_empty()).then_some((tip, unconfirmed));
         if checked {
             self.broadcast_forgotten_alarm(txid, &p.missed);
         }
@@ -4857,11 +5217,17 @@ impl Node {
         generation: u64,
         hex: &Arc<str>,
         posts: &BroadcastPosts,
-        ready: bool,
+        raw_only: bool,
     ) -> Option<BroadcastSighting> {
-        let presence = match self.tx_status(i, txid).await {
-            Ok(st) if st.confirmed => {
-                if ready
+        let status = if raw_only {
+            None
+        } else {
+            Some(self.tx_status(i, txid).await)
+        };
+        let status_unconfirmed = matches!(&status, Some(Ok(st)) if !st.confirmed);
+        let presence = match status {
+            Some(Ok(st)) if st.confirmed => {
+                if self.is_ready()
                     && let Some(block) = st.block_hash
                     && self.read_chain().is_best(&block)
                     && let Ok(raw) = Vec::<u8>::from_hex(hex)
@@ -4869,7 +5235,9 @@ impl Node {
                     && let Some(tx) = self.transaction_in_block(i, txid, block).await
                 {
                     self.record_confirmation(txid, generation, block, tx);
-                    return Some(BroadcastSighting::Held);
+                    return Some(BroadcastSighting::Held {
+                        status_unconfirmed: false,
+                    });
                 }
                 // A "confirmed" we couldn't prove (not ready yet, a block off
                 // our best chain, no valid proof) is only a claim: two lying
@@ -4878,25 +5246,24 @@ impl Node {
                 self.call(i, |s| source_raw_tx(s, txid)).await
             }
             // Esplora can report an unknown transaction as unconfirmed.
-            Ok(_) => self.call(i, |s| source_raw_tx(s, txid)).await,
-            Err(SourceError::NotFound) => Err(SourceError::NotFound),
+            Some(Ok(_)) | None => self.call(i, |s| source_raw_tx(s, txid)).await,
+            Some(Err(SourceError::NotFound)) => Err(SourceError::NotFound),
             // Unreachable for now (including a 5xx): unknown, not a "no".
-            Err(
+            Some(Err(
                 SourceError::Cooling
                 | SourceError::RateLimited { .. }
                 | SourceError::Transport(_)
                 | SourceError::Http {
                     status: 500..=599, ..
                 },
-            ) => return None,
-            Err(_) => return Some(BroadcastSighting::Unverified),
+            )) => return None,
+            Some(Err(_)) => return Some(BroadcastSighting::Unverified),
         };
         match presence {
             Ok(raw) => {
-                if verify_tx(&raw, txid).is_ok() {
-                    Some(BroadcastSighting::Held)
+                if self.check_source_tx(i, txid, &raw, false).is_some() {
+                    Some(BroadcastSighting::Held { status_unconfirmed })
                 } else {
-                    warn!(%txid, source = %self.name(i), "broadcast follow-up received unverifiable transaction bytes");
                     Some(BroadcastSighting::Unverified)
                 }
             }
@@ -4921,8 +5288,7 @@ impl Node {
             // A garbled body is an answer, and not our transaction: it doesn't
             // count as holding it (and can't stall the follow-up forever).
             Err(SourceError::Invalid(_)) => Some(BroadcastSighting::Unverified),
-            // The status read answered; a failed second read (a 5xx, a cut
-            // connection) says nothing either way.
+            // A failed raw read (a timeout, a 5xx) says nothing either way.
             Err(_) => None,
         }
     }
@@ -4980,10 +5346,10 @@ impl Node {
 
     /// Login failures belong only on authenticated status, outside the chain
     /// warnings returned by bitcoind-compatible RPC methods.
-    fn status_alarms(&self, fees: &FeeDiagnostics) -> BTreeMap<String, Alarm> {
+    fn status_alarms(&self) -> BTreeMap<String, Alarm> {
         #[cfg(feature = "server")]
         {
-            let mut alarms = self.alarms_with_fees(fees);
+            let mut alarms = self.alarms();
             if let Some(since) = lock(&self.rpc_login_failures).active_since(Instant::now()) {
                 alarms.insert(
                     "rpc-login-failures".into(),
@@ -4997,7 +5363,7 @@ impl Node {
             alarms
         }
         #[cfg(not(feature = "server"))]
-        self.alarms_with_fees(fees)
+        self.alarms()
     }
 
     pub fn status(&self) -> Value {
@@ -5018,12 +5384,15 @@ impl Node {
             .map(|i| {
                 let healthy = self.healthy(i, now);
                 let st = lock(&self.sources[i].state);
+                let paused = st.paused_until > now;
                 json!({
                     "name": self.sources[i].source.name(),
                     "healthy": healthy,
                     "network_ok": st.genesis_ok,
                     "bad": st.bad_until > now,
                     "bad_reason": st.bad_reason,
+                    "paused_until": paused.then_some(st.paused_until),
+                    "paused_reason": paused.then_some("Paused by operator"),
                     "lagging": st.lagging,
                     "tip_height": st.tip_height,
                     "last_ok_secs_ago": st.last_ok.map(|t| now.saturating_sub(t)),
@@ -5033,14 +5402,17 @@ impl Node {
             })
             .collect();
         let (_, maps) = self.fee_maps(now);
-        let diagnostics = self.fee_diagnostics(&maps, &band);
+        let decisions: BTreeMap<_, _> = [1, 2, 3, 6, 12, 144]
+            .into_iter()
+            .map(|t| (t, self.fee_decision(&maps, t, band.p75)))
+            .collect();
         let targets: BTreeMap<_, _> = [1, 2, 3, 6, 12]
             .into_iter()
-            .map(|t| (t, &diagnostics.targets[&t]))
+            .map(|t| (t, &decisions[&t]))
             .collect();
-        let counts = json!({"positive":band.positive,"zero":band.zero,"empty":band.empty,"missing":band.missing});
+        let counts = json!({"positive":band.positive,"zero":band.zero,"empty":band.empty,"missing":band.missing,"unsummarized":band.unsummarized});
         let alarms: Vec<Value> = self
-            .status_alarms(&diagnostics)
+            .status_alarms()
             .into_iter()
             .map(|(code, a)| json!({"code": code, "level": format!("{:?}", a.level).to_lowercase(), "message": a.message, "since": a.since}))
             .collect();
@@ -5062,10 +5434,10 @@ impl Node {
             "fee_band_counts":counts,
             "fee_targets":targets,
             "fee_estimates_sat_vb": {
-                "2": diagnostics.targets[&2].served,
-                "6": diagnostics.targets[&6].served,
-                "12": diagnostics.targets[&12].served,
-                "144": diagnostics.targets[&144].served,
+                "2": decisions[&2].served,
+                "6": decisions[&6].served,
+                "12": decisions[&12].served,
+                "144": decisions[&144].served,
             },
         })
     }
@@ -5237,6 +5609,36 @@ pub fn header_hex(h: &Header) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn historical_fee_summaries_cannot_evict_the_tip_window() {
+        let blocks = crate::demo::fakes::build_chain(12, 1);
+        let headers: Vec<_> = blocks[1..].iter().map(|block| block.header).collect();
+        let mut chain = HeaderChain::new(Network::Regtest, 0, blocks[0].header);
+        chain
+            .connect(&headers, u64::from(headers.last().unwrap().time))
+            .unwrap();
+        let mut cache = FeeSummaries::default();
+        for block in &blocks[1..] {
+            cache.insert(
+                block.block_hash(),
+                fees::BlockSummary::from_block(block),
+                &chain,
+            );
+        }
+        for nonce in 0..4096 {
+            let mut old = blocks[0].header;
+            old.nonce = nonce;
+            cache.insert(old.block_hash(), None, &chain);
+        }
+        assert_eq!(cache.map.len(), 4096);
+        assert!(
+            blocks[1..]
+                .iter()
+                .all(|block| cache.map.contains_key(&block.block_hash()))
+        );
+        assert_eq!(chain.tip_height(), fees::BAND_HEIGHTS);
+    }
+
     use super::*;
     use crate::proof::verify_block_for;
 

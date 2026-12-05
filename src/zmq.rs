@@ -11,7 +11,9 @@ use std::{
 };
 use tokio::sync::mpsc;
 use tracing::debug;
-use zeromq::{Endpoint, PubSocket, Socket, SocketSend, ZmqMessage};
+
+mod pub_socket;
+use pub_socket::PubSocket;
 
 const HWM: usize = 1000;
 /// After a long catch-up only the newest blocks are announced (bitcoind skips
@@ -88,16 +90,11 @@ impl Sockets {
         let mut sockets = Vec::new();
         let shared = block == tx;
         let mut bind = async |addr: SocketAddr| -> Result<SocketAddr> {
-            let mut socket = PubSocket::new();
-            let endpoint = socket
-                .bind(&format!("tcp://{addr}"))
+            let (socket, endpoint) = PubSocket::bind(addr)
                 .await
                 .with_context(|| format!("binding ZMQ publisher at {addr}"))?;
-            let Endpoint::Tcp(_, port) = endpoint else {
-                anyhow::bail!("expected bound TCP endpoint")
-            };
             sockets.push(socket);
-            Ok(SocketAddr::new(addr.ip(), port))
+            Ok(endpoint)
         };
         let block = match block {
             Some(addr) => Some(bind(addr).await?),
@@ -124,7 +121,7 @@ impl Sockets {
         Ok(())
     }
 
-    async fn run(mut self, node: Weak<Node>, mut rx: mpsc::Receiver<Event>) {
+    async fn run(self, node: Weak<Node>, mut rx: mpsc::Receiver<Event>) {
         let mut block_seq = 0u32;
         let mut tx_seq = 0u32;
         while let Some(event) = rx.recv().await {
@@ -170,7 +167,7 @@ impl Sockets {
                         match transactions {
                             Ok(Ok(txs)) => {
                                 for tx in txs {
-                                    self.send_tx(tx, &mut tx_seq).await;
+                                    self.send_tx(tx, &mut tx_seq);
                                 }
                             }
                             _ => {
@@ -182,44 +179,35 @@ impl Sockets {
                     }
                     if self.block.is_some() {
                         send(
-                            &mut self.sockets[0],
+                            &self.sockets[0],
                             "rawblock",
                             Bytes::copy_from_slice(&raw),
                             &mut block_seq,
-                        )
-                        .await;
+                        );
                     }
                 }
                 Event::Transaction(hex) => {
                     // The node validated these exact bytes before accepting the broadcast.
                     if let Ok(raw) = Vec::from_hex(&hex) {
-                        self.send_tx(raw, &mut tx_seq).await;
+                        self.send_tx(raw, &mut tx_seq);
                     }
                 }
             }
         }
     }
 
-    async fn send_tx(&mut self, raw: Vec<u8>, seq: &mut u32) {
+    fn send_tx(&self, raw: Vec<u8>, seq: &mut u32) {
         send(
-            self.sockets.last_mut().expect("rawtx enabled"),
+            self.sockets.last().expect("rawtx enabled"),
             "rawtx",
             raw.into(),
             seq,
-        )
-        .await;
+        );
     }
 }
 
-async fn send(socket: &mut PubSocket, topic: &'static str, body: Bytes, seq: &mut u32) {
-    let mut msg = ZmqMessage::from(Bytes::from_static(topic.as_bytes()));
-    msg.push_back(body);
-    msg.push_back(Bytes::copy_from_slice(&seq.to_le_bytes()));
-    // Like bitcoind, the sequence only moves on a message that went out.
-    if socket.send(msg).await.is_err() {
-        debug!(topic, "ZMQ send failed");
-        return;
-    }
+fn send(socket: &PubSocket, topic: &'static str, body: Bytes, seq: &mut u32) {
+    socket.publish(topic.as_bytes(), body, *seq);
     *seq = seq.wrapping_add(1);
 }
 

@@ -82,6 +82,11 @@ The browser version is the same five scenes, run by the real Rust code compiled 
   You can read them at `GET /status`, which needs the same login as the RPC.
 - **No wallet calls, no keys, no funds.** The supported RPC list is in `src/rpc.rs` (`SUPPORTED`).
 
+### Trust Issues RPC extensions
+
+- `pausesource <name> [minutes]` pauses lookups and votes for the exact configured explorer name for 60 minutes by default, up to 24 hours. Transaction broadcasts still go to it. The pause clears on restart.
+- `resumesource <name>` ends the explorer's pause early.
+
 ## What has run on it so far
 
 All of this was on signet, with my own test wallets and no real money. Don't take my word for any of it: the transactions are on [mempool.space/signet](https://mempool.space/signet).
@@ -122,6 +127,8 @@ docker compose --profile lnd up    # LND
 ```
 
 For ZMQ, set `zmq_pub_raw_block = "tcp://127.0.0.1:23332"` and `zmq_pub_raw_tx = "tcp://127.0.0.1:23333"` in the Trust Issues TOML. These are the RaspiBlitz signet endpoints. Point LND’s `bitcoind.zmqpubrawblock` and `bitcoind.zmqpubrawtx` at the corresponding addresses and LND can run without `bitcoind.rpcpolling`. Wildcard binds (`0.0.0.0`, `[::]`) are refused: bind a loopback or private address. For separate Docker containers, give Trust Issues a fixed private address on its network (for example `ipv4_address` in a compose override) and bind to that. With `bitcoind.rpcpolling=true`, both publishers can stay off.
+
+Each ZMQ endpoint allows 16 TCP peers, including handshakes, which time out after five seconds. Each peer may register 64 subscriptions with prefixes up to 256 bytes. Peer frames are limited to 266 bytes of content. Each subscriber can have up to 1,000 notifications and 64 MiB of wire data outstanding in the publisher, including the notification being written. A shared endpoint uses one queue per subscriber for both topics. When either limit would be exceeded, the publisher drops the new notification for that subscriber, which sees a gap in the topic sequence.
 
 LND logs a warning that the chain backend has fewer than 6 outbound peers. That is expected and never fatal: each "peer" Trust Issues reports is one healthy explorer, and I report the real count rather than inflate it. Trust Issues raises its own alarm on `/status` when too few explorers answer.
 

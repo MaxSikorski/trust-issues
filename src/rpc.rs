@@ -25,7 +25,8 @@ use tracing::{debug, warn};
 
 use crate::fees;
 use crate::node::{
-    Node, RPC_IN_WARMUP, RPC_INVALID_PARAMETER, RPC_MISC_ERROR, RPC_NOT_FOUND, RpcError, header_hex,
+    DEFAULT_PAUSE_MINUTES, Node, RPC_IN_WARMUP, RPC_INVALID_PARAMETER, RPC_MISC_ERROR,
+    RPC_NOT_FOUND, RpcError, header_hex,
 };
 
 pub const RPC_METHOD_NOT_FOUND: i32 = -32601;
@@ -400,6 +401,8 @@ fn chain_name(n: Network) -> &'static str {
 /// Calls that work before the node has a checkpoint.
 const WARMUP_OK: &[&str] = &[
     "help",
+    "pausesource",
+    "resumesource",
     "stop",
     "uptime",
     "validateaddress",
@@ -427,9 +430,28 @@ async fn dispatch_request(
     }
     match method {
         "help" => Ok(json!(format!(
-            "trust-issues: a bitcoind stand-in. Supported: {}",
+            "trust-issues: a bitcoind stand-in. Supported: {}\n\
+             Trust Issues extensions\n\
+             pausesource <name> [minutes]  Pause lookups and votes for a configured explorer. \
+             The pause expires automatically (1–1440 minutes, default 60) and is cleared on restart. \
+             Transaction broadcast POSTs still go to paused explorers.\n\
+             resumesource <name>  End an explorer's pause early.",
             SUPPORTED.join(", ")
         ))),
+        "pausesource" => {
+            let name = req_str(params, 0, "name")?;
+            let minutes = param(params, 1, "minutes")
+                .map(|v| v.as_u64().ok_or_else(|| bad_param("minutes")))
+                .transpose()?
+                .unwrap_or(DEFAULT_PAUSE_MINUTES);
+            let paused_until = node.pause_source(name, minutes)?;
+            Ok(json!({"name": name, "paused_until": paused_until}))
+        }
+        "resumesource" => {
+            let name = req_str(params, 0, "name")?;
+            node.resume_source(name)?;
+            Ok(json!({"name": name, "paused_until": null}))
+        }
         "stop" => {
             // Only the authenticated HTTP server can stop us, after its reply.
             // Library callers of dispatch/process_body get an error, so a future
@@ -679,6 +701,8 @@ async fn dispatch_request(
 
 pub const SUPPORTED: &[&str] = &[
     "help",
+    "pausesource",
+    "resumesource",
     "stop",
     "uptime",
     "validateaddress",

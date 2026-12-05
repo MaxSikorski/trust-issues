@@ -11,7 +11,8 @@ use common::*;
 use serde_json::{Value, json};
 use trust_issues::node::{
     BROADCAST_ALARM_SECS, BROADCAST_FIRST_CHECK_SECS, BROADCAST_GIVE_UP_SECS,
-    BROADCAST_RECHECK_SECS, MAX_WALK, ManualClock, Node, TIP_WARN_SECS, header_hex,
+    BROADCAST_RECHECK_SECS, LAG_BLOCKS, LAG_SECS, MAX_WALK, ManualClock, Node,
+    RPC_VERIFY_ALREADY_IN_CHAIN, TIP_WARN_SECS, header_hex,
 };
 use trust_issues::rpc::{Auth, process_body, router, to_core_json};
 use trust_issues::source::{Source, SourceError};
@@ -58,6 +59,268 @@ impl RelayPair {
     fn posts(&self) -> [usize; 2] {
         [&self.a, &self.b].map(|s| s.with(|st| st.received.len()))
     }
+}
+
+#[tokio::test]
+async fn pausing_sources_skips_polls_and_votes_without_weakening_agreement() {
+    let blocks = build_chain(10, 1);
+    let a = FakeSource::honest("alice", &blocks);
+    let b = FakeSource::honest("bob", &blocks);
+    let c = FakeSource::honest("carol", &blocks);
+    let clock = Arc::new(ManualClock::new(u64::from(blocks[10].header.time) + 60));
+    let node = Node::new(
+        settings(Some((7, blocks[7].block_hash()))),
+        vec![a.clone(), b.clone(), c.clone()],
+        clock.clone(),
+    );
+    for source in [&a, &b, &c] {
+        source.with(|s| s.visible = 9);
+    }
+    node.tick().await;
+    assert!(node.is_synced());
+
+    let (_, pause) = rpc(&node, "pausesource", json!(["alice"])).await;
+    assert_eq!(
+        pause["result"],
+        json!({"name": "alice", "paused_until": node.now() + 3600})
+    );
+    assert_eq!(node.status()["sources"][0]["healthy"], false);
+    assert_eq!(node.status()["sources"][0]["bad"], false);
+    let a_calls = a.with(|s| s.calls);
+    let b_votes = b.with(|s| s.hash_at_calls);
+    let c_votes = c.with(|s| s.hash_at_calls);
+    b.with(|s| s.visible = 10);
+    c.with(|s| s.visible = 10);
+    node.tick().await;
+    assert_eq!(
+        node.with_chain(|chain| chain.tip_hash()),
+        blocks[10].block_hash()
+    );
+    assert!(node.is_synced());
+    assert_eq!(node.deep_hash_at(2).await.unwrap(), blocks[2].block_hash());
+    assert_eq!(b.with(|s| s.hash_at_calls), b_votes + 1);
+    assert_eq!(c.with(|s| s.hash_at_calls), c_votes + 1);
+    assert_eq!(a.with(|s| s.calls), a_calls);
+
+    let (_, pause) = rpc(&node, "pausesource", json!(["bob", 1])).await;
+    assert!(pause["error"].is_null());
+    node.tick().await;
+    assert_eq!(node.status()["synced"], false);
+    assert_eq!(node.status()["healthy_sources"], 1);
+    let (_, info) = rpc(&node, "getblockchaininfo", json!([])).await;
+    assert_eq!(info["result"]["initialblockdownload"], true);
+    assert_eq!(
+        node.deep_hash_at(3).await.unwrap_err().message,
+        "fewer than two sources are usable for old blocks right now"
+    );
+    assert!(!has_alarm(&node, "source-bad:"));
+
+    let (_, resume) = rpc(&node, "resumesource", json!(["alice"])).await;
+    assert_eq!(
+        resume["result"],
+        json!({"name": "alice", "paused_until": null})
+    );
+    a.with(|s| s.visible = 10);
+    node.tick().await;
+    assert!(a.with(|s| s.calls) > a_calls);
+    assert!(node.is_synced());
+    assert_eq!(node.deep_hash_at(3).await.unwrap(), blocks[3].block_hash());
+}
+
+#[tokio::test]
+async fn a_paused_source_starts_a_fresh_lag_timer_after_resume_or_expiry() {
+    let blocks = build_chain(10 + LAG_BLOCKS + 1, 1);
+    let a = FakeSource::honest("alice", &blocks);
+    let b = FakeSource::honest("bob", &blocks);
+    let c = FakeSource::honest("carol", &blocks);
+    for source in [&a, &b, &c] {
+        source.with(|s| s.visible = 10);
+    }
+    let (node, clock) = started_node(&[a, b.clone(), c.clone()], &blocks).await;
+    assert_eq!(node.status()["sources"][0]["tip_height"], 10);
+    let (_, pause) = rpc(&node, "pausesource", json!(["alice"])).await;
+    assert!(pause["error"].is_null());
+    let tip = blocks.len() as u32 - 1;
+    for source in [&b, &c] {
+        source.with(|s| s.visible = tip);
+    }
+    node.tick().await;
+    assert_eq!(node.status()["tip"]["height"], tip);
+
+    let assert_lagging = |expected| {
+        assert_eq!(node.status()["sources"][0]["lagging"], expected);
+        assert_eq!(has_alarm(&node, "source-lagging:alice"), expected);
+    };
+    clock.advance(LAG_SECS);
+    node.tick().await;
+    assert_lagging(false);
+
+    let (_, resume) = rpc(&node, "resumesource", json!(["alice"])).await;
+    assert!(resume["error"].is_null());
+    node.tick().await;
+    assert_lagging(false);
+    clock.advance(LAG_SECS);
+    node.tick().await;
+    assert_lagging(true);
+
+    let (_, pause) = rpc(&node, "pausesource", json!(["alice", 1])).await;
+    assert!(pause["error"].is_null());
+    assert_lagging(false);
+    clock.advance(60);
+    node.tick().await;
+    assert!(node.status()["sources"][0]["paused_until"].is_null());
+    assert_lagging(false);
+    clock.advance(LAG_SECS);
+    node.tick().await;
+    assert_lagging(true);
+}
+
+#[tokio::test]
+async fn a_source_pause_expires_at_the_minute_and_validates_duration() {
+    let pair = RelayPair::new().await;
+    for duration in [json!(0), json!(1441), json!(-1), json!(1.5), json!("1")] {
+        let (_, reply) = rpc(&pair.node, "pausesource", json!(["alice", duration])).await;
+        assert_eq!(reply["error"]["code"], -8);
+    }
+    assert!(pair.node.status()["sources"][0]["paused_until"].is_null());
+    let (_, reply) = rpc(
+        &pair.node,
+        "pausesource",
+        json!({"name": "alice", "minutes": 1440}),
+    )
+    .await;
+    assert_eq!(reply["result"]["paused_until"], pair.node.now() + 86400);
+    let (_, reply) = rpc(&pair.node, "pausesource", json!(["alice", 1])).await;
+    assert_eq!(reply["result"]["paused_until"], pair.node.now() + 60);
+
+    let restarted = Node::new(
+        settings(Some((0, genesis().block_hash()))),
+        vec![pair.a.clone(), pair.b.clone()],
+        pair.clock.clone(),
+    );
+    restarted
+        .load_state(&pair.node.save_state().unwrap())
+        .unwrap();
+    assert!(restarted.status()["sources"][0]["paused_until"].is_null());
+
+    let calls = pair.a.with(|s| s.calls);
+    pair.clock.advance(59);
+    pair.node.tick().await;
+    assert_eq!(pair.a.with(|s| s.calls), calls);
+    assert_eq!(
+        pair.node.status()["sources"][0]["paused_until"],
+        pair.node.now() + 1
+    );
+    pair.clock.advance(1);
+    assert!(pair.node.status()["sources"][0]["paused_until"].is_null());
+    pair.node.tick().await;
+    assert!(pair.a.with(|s| s.calls) > calls);
+}
+
+#[tokio::test]
+async fn pause_rpcs_require_login_and_status_distinguishes_a_pause() {
+    let pair = RelayPair::new().await;
+    let app = router(
+        pair.node.clone(),
+        Auth {
+            cookie_password: "cookie".into(),
+            user: Some("operator".into()),
+            password: Some("password".into()),
+        },
+    );
+    let pause = r#"{"id":1,"method":"pausesource","params":["alice"]}"#;
+    let resume = r#"{"id":2,"method":"resumesource","params":["alice"]}"#;
+    let cookie = http::basic(b"__cookie__:cookie");
+    let fixed = http::basic(b"operator:password");
+    assert_eq!(http::request(&app, "/", None, pause).await.0.as_u16(), 401);
+    assert!(pair.node.status()["sources"][0]["paused_until"].is_null());
+    assert_eq!(
+        http::request(&app, "/", Some(&cookie), pause)
+            .await
+            .0
+            .as_u16(),
+        200
+    );
+    assert_eq!(http::request(&app, "/", None, resume).await.0.as_u16(), 401);
+    let (status, body) = http::request(&app, "/status", Some(&fixed), "").await;
+    assert_eq!(status.as_u16(), 200);
+    assert_eq!(body["sources"][0]["paused_until"], pair.node.now() + 3600);
+    assert_eq!(body["sources"][0]["paused_reason"], "Paused by operator");
+    assert_eq!(body["sources"][0]["bad"], false);
+    assert!(body["sources"][0]["bad_reason"].is_null());
+    assert_eq!(
+        http::request(&app, "/", Some(&fixed), resume)
+            .await
+            .0
+            .as_u16(),
+        200
+    );
+    assert!(pair.node.status()["sources"][0]["paused_until"].is_null());
+    for method in ["pausesource", "resumesource"] {
+        let (_, reply) = rpc(&pair.node, method, json!(["Alice"])).await;
+        assert_eq!(reply["error"]["code"], -8);
+        assert_eq!(reply["error"]["message"], "Unknown configured source name");
+    }
+    let ambiguous = Node::new(
+        settings(None),
+        vec![pair.a.clone(), pair.a.clone()],
+        pair.clock.clone(),
+    );
+    let (_, reply) = rpc(&ambiguous, "pausesource", json!(["alice"])).await;
+    assert_eq!(reply["error"]["code"], -8);
+    assert_eq!(
+        reply["error"]["message"],
+        "Configured source name is ambiguous"
+    );
+    assert!(ambiguous.status()["sources"][0]["paused_until"].is_null());
+    let (_, help) = rpc(&pair.node, "help", json!([])).await;
+    let help = help["result"].as_str().unwrap();
+    assert!(help.contains("pausesource <name> [minutes]"));
+    assert!(help.contains("resumesource <name>"));
+    assert!(help.contains("broadcast POSTs still go to paused explorers"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_stops_a_poll_already_waiting_for_its_request_slot() {
+    let blocks = build_chain(3, 1);
+    let source = FakeSource::honest("alice", &blocks);
+    let clock = Arc::new(ManualClock::new(u64::from(blocks[3].header.time) + 60));
+    let mut limits = settings(Some((3, blocks[3].block_hash())));
+    limits.requests_per_sec = 1.0;
+    limits.burst = 2.0;
+    let node = Node::new(limits, vec![source.clone()], clock);
+    node.start().await.unwrap();
+    let calls = source.with(|s| s.calls);
+    let poll = node.poll_round();
+    tokio::pin!(poll);
+    assert!(futures::poll!(&mut poll).is_pending());
+    let (_, pause) = rpc(&node, "pausesource", json!(["alice"])).await;
+    assert!(pause["error"].is_null());
+    poll.await;
+    assert_eq!(source.with(|s| s.calls), calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_sources_get_broadcast_posts_but_no_follow_up_reads() {
+    let pair = RelayPair::new().await;
+    let (_, pause) = rpc(&pair.node, "pausesource", json!(["alice"])).await;
+    assert!(pause["error"].is_null());
+    pair.b.with(|s| s.reject_body = Some("refused".into()));
+    let a_calls = pair.a.with(|s| s.calls);
+    pair.send().await;
+    assert_eq!(pair.posts(), [1, 1]);
+    assert_eq!(pair.a.with(|s| s.calls), a_calls + 1);
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.a.with(|s| s.calls), a_calls + 1);
+    assert_eq!(pair.b.with(|s| s.status_calls), 1);
+    let txid = pair
+        .node
+        .relay_for_electrum(&tx_hex(&pair.tx))
+        .await
+        .unwrap();
+    assert_eq!(txid, pair.tx.compute_txid());
+    assert_eq!(pair.a.with(|s| s.calls), a_calls + 2);
 }
 
 #[tokio::test]
@@ -322,6 +585,32 @@ async fn two_confirmed_rejections_return_core_error_unless_a_peer_accepts() {
     c.with(|s| s.reject_body = None);
     let (_, reply) = rpc(&node, "sendrawtransaction", params).await;
     assert_eq!(reply["result"], tx.compute_txid().to_string());
+}
+
+#[tokio::test]
+async fn two_paused_confirmed_rejections_return_already_in_chain() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("alice", &blocks);
+    let b = FakeSource::honest("bob", &blocks);
+    let c = FakeSource::honest("carol", &blocks);
+    let (node, _) = started_node(&[a.clone(), b.clone(), c.clone()], &blocks).await;
+    let message = "Transaction outputs already in utxo set";
+    for source in [&a, &b] {
+        source.with(|s| s.reject_body = Some(message.into()));
+        let (_, pause) = rpc(&node, "pausesource", json!([source.name()])).await;
+        assert!(pause["error"].is_null());
+    }
+    c.with(|s| s.reject_body = Some("min relay fee not met".into()));
+
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let (_, reply) = rpc(&node, "sendrawtransaction", json!([tx_hex(&tx)])).await;
+    for source in [&a, &b, &c] {
+        assert_eq!(source.with(|s| s.received.len()), 1);
+    }
+    assert_eq!(
+        reply["error"],
+        json!({"code": RPC_VERIFY_ALREADY_IN_CHAIN, "message": message})
+    );
 }
 
 #[tokio::test]

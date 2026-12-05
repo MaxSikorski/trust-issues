@@ -2038,9 +2038,11 @@ mod tests {
             });
             // Dispatch directly to model an already in-flight session.
             let session = node.sources[0].source.clone().history_session().unwrap();
-            node.dispatched(0, Some(session), |s| async move { s.tip_height().await })
-                .await
-                .unwrap_err();
+            node.dispatched(0, Some(session), RequestKind::Lookup, |s| async move {
+                s.tip_height().await
+            })
+            .await
+            .unwrap_err();
             let (failures, until, last_ok, last_error) = health();
             assert_eq!(
                 (failures, last_ok, last_error),

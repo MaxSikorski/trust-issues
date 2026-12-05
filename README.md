@@ -106,6 +106,8 @@ docker compose --profile lnd up    # LND
 
 For ZMQ, set `zmq_pub_raw_block = "tcp://127.0.0.1:23332"` and `zmq_pub_raw_tx = "tcp://127.0.0.1:23333"` in the Trust Issues TOML. These are the RaspiBlitz signet endpoints. Point LND’s `bitcoind.zmqpubrawblock` and `bitcoind.zmqpubrawtx` at the corresponding addresses and LND can run without `bitcoind.rpcpolling`. Wildcard binds (`0.0.0.0`, `[::]`) are refused: bind a loopback or private address. For separate Docker containers, give Trust Issues a fixed private address on its network (for example `ipv4_address` in a compose override) and bind to that. With `bitcoind.rpcpolling=true`, both publishers can stay off.
 
+Each ZMQ endpoint allows 16 TCP peers, including handshakes, which time out after five seconds. Each peer may register 64 subscriptions with prefixes up to 256 bytes. Peer frames are limited to 266 bytes of content. Each subscriber can have up to 1,000 notifications and 64 MiB of wire data outstanding in the publisher, including the notification being written. A shared endpoint uses one queue per subscriber for both topics. When either limit would be exceeded, the publisher drops the new notification for that subscriber, which sees a gap in the topic sequence.
+
 The Lightning node starts only after Trust Issues says it's synced, so the first start takes a few minutes. If the Lightning node didn't start (compose gave up waiting), run the same `up` again once Trust Issues is healthy.
 
 - **LND wallet:** make it yourself. I don't turn on `--noseedbackup`.

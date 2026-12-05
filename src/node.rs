@@ -4037,14 +4037,7 @@ impl Node {
             .call(i, |s| source_merkle(s, txid))
             .await
             .map_err(|_| ())?;
-        let header = {
-            let chain = self.read_chain();
-            let Some(hash) = chain.hash_at(proof.block_height) else {
-                // Beyond our tip, or below our checkpoint: can't check it yet.
-                return Err(());
-            };
-            chain.header(&hash).ok_or(())?
-        };
+        let header = self.read_chain().header_at(proof.block_height).ok_or(())?;
         if status.block_height.is_some_and(|h| h != proof.block_height) {
             return Err(());
         }

@@ -154,6 +154,7 @@ pub struct FakeState {
     pub claim_confirmed_in: Option<BlockHash>,
     /// Only the raw-transaction read fails, with this error.
     pub raw_tx_fail: Option<SourceError>,
+    pub raw_tx_delay: Option<Duration>,
     /// Only the Merkle endpoint fails.
     pub merkle_error: Option<SourceError>,
     pub calls: usize,
@@ -443,6 +444,9 @@ impl Source for FakeSource {
     }
 
     async fn raw_tx(&self, txid: Txid) -> Result<Vec<u8>, SourceError> {
+        if let Some(delay) = self.with(|s| s.raw_tx_delay) {
+            crate::time::sleep(delay).await;
+        }
         let mut s = self.guard().await?;
         s.raw_tx_calls += 1;
         s.last_raw_tx = Some(txid);

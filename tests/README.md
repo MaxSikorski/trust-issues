@@ -520,7 +520,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (121)
+## electrum.rs: the Electrum TCP protocol (134)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -535,7 +535,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | single_headers_and_ranges_agree_during_the_consensus_walk | With no wallet floor but a consensus walk still running, a single header at a height the walk will prove gets the same "still being checked" error as a range, with no two-explorer vote. |
 | wallets_read_walked_headers_across_the_checkpoint_without_source_requests | A partially completed walk serves the exact bytes for old and crossing ranges locally, and reports how many headers an earlier range still needs. The next round makes genesis available. |
 | fees_use_btc_per_kb_and_signal_missing_estimates | No quotes give -1, 10 sat/vB gives 0.0001 BTC/kB, and the 1 versus 3,899 split serves 0.01 BTC/kB |
-| raw_transactions_and_bluewallet_verbose_fallback | Verified bytes, BlueWallet's exact verbose refusal and an unknown transaction |
+| raw_transactions_and_an_unknown_transaction | Verified bytes with verbose left out or false, a non-boolean verbose flag, and an unknown transaction, raw and verbose |
 | merkle_branches_verify_in_display_order_and_bad_sources_are_excluded | Verifies the returned sibling and position against the header, refuses a wrong height, and quarantines the source of a bad branch |
 | a_merkle_proof_requires_a_verified_transaction_leaf | An authentic 64-byte leaf cannot supply a proof. Both suppliers remain usable. |
 | broadcast_reaches_both_explorers_and_cleans_refusals | Both explorers receive the transaction, the wallet receives its txid, and a rejection returns the local reason |
@@ -644,6 +644,19 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | confirmed_accounting_caps_distinct_external_parents_at_one_hundred | A mined receipt with 100 distinct external parents credits 900 sats. At 101 the address returns “address history too long” within the parent request budget. |
 | sixty_missing_claims_cost_one_probe_per_lookup_and_expire_per_txid | With 60 invented txids and a fourth explorer offline, three answering explorers receive one raw probe each per lookup. A refresh skips the cached miss and ten-minute expiry permits probing it again. |
 | wallet_transaction_followups_use_history_evidence_or_fresh_sessions | A wallet gets mined bytes and a branch with zero requests or new sessions. On a miss, each follow-up sends all its requests through fresh isolated sessions. |
+| batches_of_100_are_served_and_101_say_batch_limit_exceeded | A 100-request balance batch gets 100 correct answers. 101 requests get one null-id error reading exactly "Batch limit exceeded", which BlueWallet's client recovers from, and the connection stays usable. |
+| verbose_transactions_match_getrawtransaction_alone_and_in_a_batch | A verbose transaction.get, alone and in a three-item batch, equals the RPC's verbose getrawtransaction: hex, inputs, outputs, block hash, 3 and 4 confirmations and block time. An unconfirmed one has no block fields. |
+| bluewallet_gets_no_fee_histogram_so_it_falls_back_to_estimatefee | After a BlueWallet handshake (any case) the fee histogram is null, so BlueWallet uses estimatefee. Sparrow and Electrum still get the empty list they require. |
+| a_request_for_a_script_being_refreshed_waits_for_the_refresh_not_the_timeout | A get_history for a script whose subscription refresh is waiting on a slow explorer answers in under 15 s instead of "busy" after 60 s. |
+| unsubscribing_or_disconnecting_cancels_a_parked_refresh | After an unsubscribe or a disconnect, a refresh stuck in a 50 s explorer call no longer holds an explorer slot: two new lookups both succeed at once. |
+| an_explorer_one_block_ahead_is_not_blamed_for_its_newest_payment | Both explorers list a payment in a block we haven't polled yet. The lookup fails without any history alarm, and after our next poll the payment shows at its height. |
+| a_failed_old_header_vote_blames_no_explorer_for_its_proof | Below the checkpoint, our own vote for a proof's header fails because the explorer that didn't supply the proof times out. The lookup fails without any history alarm. |
+| an_explorer_listing_past_the_next_block_is_still_flagged | One explorer lists and proves a made-up payment 2 or 1,000 blocks past our tip. Only the block right after our tip can be one we haven't polled yet, so it gets history-bad-proof and history-unverifiable; the other explorer gets nothing. |
+| an_explorer_that_cannot_back_up_its_own_proof_is_flagged | One explorer proves a made-up payment at a height other than its listing, has no status for it, and answers its own block-hash request with an invalid body or a 500. That's its fault, not ours: history-bad-proof and history-unverifiable. |
+| an_explorer_always_one_block_ahead_with_a_made_up_payment_is_flagged | For three rounds one explorer proves a made-up payment in its own block right after our tip, and moves that block up after each poll. Once we have that height and it isn't the block it used, it gets history-bad-proof and history-unverifiable; the other explorer gets nothing. |
+| an_explorer_that_fails_its_own_old_header_vote_is_flagged | Below the checkpoint, one explorer proves a made-up payment in its own block, names that block in its listing, then times out on our vote for the block at that height. Failing to name the block its own proof is in gets it history-bad-proof and history-unverifiable. |
+| a_bluewallet_balance_batch_over_slow_explorers_gets_every_balance | Explorers take 600 ms a request. BlueWallet's 200-address balance batch gets "Batch limit exceeded", and the same requests sent one at a time (as BlueWallet does next) all get a balance, where the batch used to end in "busy" after 120 s. |
+| a_bluewallet_verbose_batch_never_leaves_an_item_without_a_fallback | No explorer will give a transaction's status. A BlueWallet verbose batch never gets an item error BlueWallet can't recover from: it gets "Batch limit exceeded", the confirmed transaction then comes one at a time with 4 confirmations, and the unknown one is an error BlueWallet's unbatched path leaves out. |
 
 ## src/electrum.rs: unit tests (2)
 
@@ -705,4 +718,4 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 597 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 610 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

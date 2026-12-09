@@ -852,6 +852,10 @@ pub struct Node {
     history_cache: Arc<Mutex<history::Cache>>,
     #[cfg(feature = "server")]
     history_omissions: Mutex<history::OmissionAlarms>,
+    /// Per source, the blocks right after our tip that its merkle proofs
+    /// used before we had them (see `check_proof` in node/electrum.rs).
+    #[cfg(feature = "server")]
+    ahead_claims: Mutex<HashMap<usize, Vec<(u32, BlockHash)>>>,
     #[cfg(feature = "server")]
     electrum_slots: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "server")]
@@ -1254,6 +1258,8 @@ impl Node {
             subscription_refresh: Default::default(),
             #[cfg(feature = "server")]
             history_omissions: Default::default(),
+            #[cfg(feature = "server")]
+            ahead_claims: Default::default(),
             #[cfg(feature = "server")]
             history_cache: Default::default(),
             #[cfg(feature = "server")]

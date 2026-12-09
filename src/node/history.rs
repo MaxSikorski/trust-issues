@@ -1,7 +1,7 @@
 //! Address history from the union of independently paged script indexes.
 //! Index rows nominate transactions. Only verified bytes, prevouts and
 //! merkle positions enter the wallet's balance, coins and status.
-use super::electrum::Spare;
+use super::electrum::{ProofCheck, Spare};
 use super::*;
 use crate::source::HistoryItem;
 use bitcoin::hashes::{Hash, sha256};
@@ -1031,6 +1031,7 @@ impl Checker<'_> {
             return Ok(Evidence::Pending(vouchers));
         }
         let mut sources = self.node.rotated();
+        let mut unchecked = false;
         while let Some((i, reply)) = self
             .spare
             .call_next(&mut sources, |s| source_merkle(s, id))
@@ -1045,18 +1046,25 @@ impl Checker<'_> {
                         })
                         .map(|(_, row)| *row);
                     let claimed = claim.and_then(|row| row.block_hash);
-                    if let Some(hash) = self.spare.check_proof(i, id, &proof, claimed).await? {
-                        let name = self.node.name(i);
-                        self.node.clear_alarm(&format!("history-bad-proof:{name}"));
-                        // Clear the listing warning here because this proof verifies
-                        // a confirmed claim from the same source that supplied it.
-                        if claim.is_some_and(|row| row.confirmed) {
-                            self.node
-                                .clear_alarm(&format!("history-unverifiable:{name}"));
+                    match self.spare.check_proof(i, id, &proof, claimed).await? {
+                        ProofCheck::Verified(hash) => {
+                            let name = self.node.name(i);
+                            self.node.clear_alarm(&format!("history-bad-proof:{name}"));
+                            // Clear the listing warning here because this proof verifies
+                            // a confirmed claim from the same source that supplied it.
+                            if claim.is_some_and(|row| row.confirmed) {
+                                self.node
+                                    .clear_alarm(&format!("history-unverifiable:{name}"));
+                            }
+                            let c = self.confirmation(id, hash, proof.block_height, proof.pos);
+                            lock(&self.node.history_cache).keep_branch(id, c, proof.merkle);
+                            return Ok(Evidence::Mined(c));
                         }
-                        let c = self.confirmation(id, hash, proof.block_height, proof.pos);
-                        lock(&self.node.history_cache).keep_branch(id, c, proof.merkle);
-                        return Ok(Evidence::Mined(c));
+                        ProofCheck::Unknown => {
+                            unchecked = true;
+                            continue;
+                        }
+                        ProofCheck::Wrong => {}
                     }
                 }
                 Err(SourceError::Invalid(_)) => {}
@@ -1070,10 +1078,16 @@ impl Checker<'_> {
             );
         }
         if claims.iter().any(|(_, row)| row.confirmed) {
-            self.unverifiable(
-                claims.iter().copied().filter(|(_, row)| row.confirmed),
-                voters,
-            );
+            let confirmed = claims.iter().copied().filter(|(_, row)| row.confirmed);
+            if unchecked {
+                // A proof we couldn't check yet blames nobody. The listers
+                // sit this lookup out and the wallet tries again later.
+                for (i, _) in confirmed {
+                    voters.remove(&i);
+                }
+            } else {
+                self.unverifiable(confirmed, voters);
+            }
         } else if !vouchers.is_empty() {
             // With only mempool nominations a lister may retract its own report.
             // A negative status (also returned for unknown ids) never adds one.
@@ -1435,7 +1449,7 @@ impl Checker<'_> {
 type CachedBlock = (u32, BlockHash, Arc<Vec<u8>>);
 
 pub(super) enum WalletTransaction {
-    BlockBytes(Arc<Transaction>),
+    BlockBytes(Arc<Transaction>, BlockHash, u32),
     Pending(Arc<Transaction>),
     Raw(Arc<Transaction>),
     Mined(BlockHash, u32),
@@ -1453,7 +1467,7 @@ impl Node {
             && self.electrum_hash_at(c.height) == Some(c.hash)
         {
             return Some(if mined_bytes == Some(c.hash) {
-                WalletTransaction::BlockBytes(tx)
+                WalletTransaction::BlockBytes(tx, c.hash, c.height)
             } else {
                 WalletTransaction::Mined(c.hash, c.height)
             });

@@ -438,3 +438,16 @@ async fn a_split_only_at_long_targets_raises_no_disagreement_alarm() {
     node.refresh_fees().await;
     assert!(!node.alarms().contains_key("fee-disagreement"));
 }
+
+#[tokio::test]
+async fn quotes_below_the_relay_floor_dont_raise_a_disagreement() {
+    let blocks = build_chain(2, 1);
+    let sources = ["a", "b", "c"].map(|s| FakeSource::honest(s, &blocks));
+    for (s, q) in sources.iter().zip([0.25, 1., 1.]) {
+        s.with(|st| st.fees.values_mut().for_each(|v| *v = q));
+    }
+    let (node, _) = started_node(&sources, &blocks).await;
+    node.refresh_fees().await;
+    assert_eq!(node.estimate_fee(2), Some(1.0));
+    assert!(!node.alarms().contains_key("fee-disagreement"));
+}

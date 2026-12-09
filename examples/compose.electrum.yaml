@@ -11,6 +11,8 @@ services:
   trust-issues:
     environment:
       TRUST_ISSUES_ELECTRUM_BIND: 0.0.0.0:50001
+      # For Electrum desktop (its signet checkpoints end at 316511):
+      # TRUST_ISSUES_ELECTRUM_HEADERS_FROM: "316512"
     networks:
       backend: {ipv4_address: 172.31.250.243}
 

@@ -208,7 +208,27 @@ pub struct FakeState {
     /// `header` answers these by hash before looking in `blocks`: headers
     /// below the ones it shows (or, set by a test, lies about them).
     pub extra_headers: HashMap<BlockHash, Header>,
+    /// `headers_down_from` lists up to this many headers, like Esplora's
+    /// `/blocks/{height}` (10). `None`: no such endpoint ("not found").
+    pub bulk_page: Option<usize>,
+    /// How many times `headers_down_from` was asked.
+    pub bulk_calls: usize,
+    /// Changes each bulk answer before it's given (a lying or broken list).
+    pub bulk_tamper: Option<BulkTamper>,
+    /// The next bulk answer is this error instead.
+    pub bulk_error: Option<SourceError>,
+    /// Every bulk answer is this error instead (a broken `/blocks` route).
+    pub bulk_error_always: Option<SourceError>,
+    /// `headers_down_from` waits this long before answering.
+    pub bulk_delay: Option<Duration>,
+    /// `header` (except for the shown tip) and `headers_down_from` answer
+    /// `Cooling`, so nothing counts as sent: a second source that vouches
+    /// for the tip and stays out of the walk's request counts.
+    pub tip_only: bool,
 }
+
+/// Changes a bulk answer (see [`FakeState::bulk_tamper`]).
+pub type BulkTamper = fn(&mut Vec<(u32, Header)>);
 
 pub struct FakeSource {
     pub name: String,
@@ -389,6 +409,9 @@ impl Source for FakeSource {
             crate::time::sleep(d).await;
         }
         let s = self.guard().await?;
+        if s.tip_only && Self::visible_blocks(&s).last().map(|b| b.block_hash()) != Some(hash) {
+            return Err(SourceError::Cooling);
+        }
         if s.missing_header == Some(hash) {
             return Err(SourceError::NotFound);
         }
@@ -403,6 +426,57 @@ impl Source for FakeSource {
             .find(|b| b.block_hash() == hash)
             .map(|b| b.header)
             .ok_or(SourceError::NotFound)
+    }
+
+    /// Like electrs: the block at `height` on the shown chain, then down
+    /// by parent hash (`extra_headers` first), stopping after genesis.
+    async fn headers_down_from(
+        &self,
+        height: u32,
+        max: usize,
+    ) -> Result<Vec<(u32, Header)>, SourceError> {
+        let (page, delay) = {
+            let mut s = self.state.lock().unwrap();
+            s.bulk_calls += 1;
+            if s.tip_only {
+                return Err(SourceError::Cooling);
+            }
+            // No endpoint, so nothing to ask (but a down source is down).
+            let Some(page) = s.bulk_page else {
+                return Err(s.fail.clone().unwrap_or(SourceError::NotFound));
+            };
+            if let Some(e) = s.bulk_error.take().or_else(|| s.bulk_error_always.clone()) {
+                return Err(e);
+            }
+            (page.min(max), s.bulk_delay)
+        };
+        if let Some(d) = delay {
+            crate::time::sleep(d).await;
+        }
+        let s = self.guard().await?;
+        let start = height
+            .checked_sub(s.height_offset)
+            .and_then(|i| Self::visible_blocks(&s).get(i as usize))
+            .ok_or(SourceError::NotFound)?;
+        let mut list = vec![(height, start.header)];
+        while list.len() < page {
+            let &(h, child) = list.last().unwrap();
+            let Some(below) = h.checked_sub(1) else { break };
+            let parent = child.prev_blockhash;
+            let Some(header) = s.extra_headers.get(&parent).copied().or_else(|| {
+                s.blocks
+                    .iter()
+                    .find(|b| b.block_hash() == parent)
+                    .map(|b| b.header)
+            }) else {
+                break;
+            };
+            list.push((below, header));
+        }
+        if let Some(tamper) = s.bulk_tamper {
+            tamper(&mut list);
+        }
+        Ok(list)
     }
 
     async fn raw_block(&self, hash: BlockHash) -> Result<Vec<u8>, SourceError> {

@@ -2073,6 +2073,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_isolated_retry_after_cools_the_source_no_longer_than_the_backoff_cap() {
+        use crate::demo::fakes::{FakeSource, genesis, started_node};
+        let blocks = [genesis()];
+        let sources = ["a", "b"].map(|n| FakeSource::honest(n, &blocks));
+        let (node, _) = started_node(&sources, &blocks).await;
+        sources[0].with(|st| {
+            st.fail_next.push_back(SourceError::RateLimited {
+                retry_after: Some(3600),
+            })
+        });
+        // A wallet lookup on its own circuit is told to wait an hour.
+        let session = node.sources[0].source.clone().history_session().unwrap();
+        node.dispatched(0, Some(session), RequestKind::Lookup, |s| async move {
+            s.tip_height().await
+        })
+        .await
+        .unwrap_err();
+        let until = lock(&node.sources[0].state).cooling_until.unwrap();
+        assert_eq!(until - Instant::now(), BACKOFF_CAP);
+        // Our ordinary tip polls go back to that explorer after our cap.
+        tokio::time::advance(BACKOFF_CAP + Duration::from_secs(1)).await;
+        let calls = sources[0].with(|s| s.calls);
+        node.tick().await;
+        assert!(sources[0].with(|s| s.calls) > calls);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn below_base_omission_age_survives_decoded_eviction() {
         use crate::demo::fakes::{FakeSource, build_chain, extend, settings};
         let mut blocks = build_chain(1, 7);

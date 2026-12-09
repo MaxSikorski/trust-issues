@@ -77,10 +77,14 @@ pub struct Decision {
 
 impl Decision {
     pub fn disagreement(&self) -> bool {
-        self.high
-            .zip(self.low)
-            .is_some_and(|(high, low)| high / low > DISAGREEMENT_RATIO)
+        self.low.zip(self.high).is_some_and(too_far_apart)
     }
+}
+
+/// Compared after the relay floor, as served: 0.25 and 1 sat/vB both serve 1,
+/// so they don't disagree.
+fn too_far_apart((low, high): (f64, f64)) -> bool {
+    high.max(FLOOR_SAT_VB) / low.max(FLOOR_SAT_VB) > DISAGREEMENT_RATIO
 }
 
 /// Compute the wallet estimate and the status-only proposal from the same quotes.
@@ -114,8 +118,9 @@ pub fn disagree(values: &[f64]) -> bool {
     let quotes = sorted_quotes(values);
     quotes
         .first()
-        .zip(quotes.last())
-        .is_some_and(|(low, high)| high / low > DISAGREEMENT_RATIO)
+        .copied()
+        .zip(quotes.last().copied())
+        .is_some_and(too_far_apart)
 }
 
 /// The inputs retained from an already verified body. Height and time come

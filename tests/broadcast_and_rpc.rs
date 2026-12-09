@@ -178,7 +178,7 @@ async fn a_paused_source_starts_a_fresh_lag_timer_after_resume_or_expiry() {
 #[tokio::test]
 async fn a_source_pause_expires_at_the_minute_and_validates_duration() {
     let pair = RelayPair::new().await;
-    for duration in [json!(0), json!(1441), json!(-1), json!(1.5), json!("1")] {
+    for duration in [json!(0), json!(1441), json!(-1), json!(1.5), json!("one")] {
         let (_, reply) = rpc(&pair.node, "pausesource", json!(["alice", duration])).await;
         assert_eq!(reply["error"]["code"], -8);
     }
@@ -4105,4 +4105,24 @@ async fn an_empty_fixed_password_is_no_login_at_all() {
         let (status, v) = request(&app, "/", Some(&basic(b"__cookie__:c00k1e")), count).await;
         assert_eq!((status.as_u16(), &v["result"]), (200, &json!(2)));
     }
+}
+
+#[tokio::test]
+async fn pausesource_takes_minutes_as_text_the_way_bitcoin_cli_sends_them() {
+    // bitcoin-cli doesn't know our method, so it sends every argument as text.
+    let pair = RelayPair::new().await;
+    for bad in ["0", "1441", "-1", "1.5", "", " 5", "five", "18446744073709551616"] {
+        let (_, reply) = rpc(&pair.node, "pausesource", json!(["alice", bad])).await;
+        assert_eq!(reply["error"]["code"], -8, "{bad:?}");
+    }
+    assert!(pair.node.status()["sources"][0]["paused_until"].is_null());
+    let (_, reply) = rpc(&pair.node, "pausesource", json!(["alice", "1440"])).await;
+    assert_eq!(reply["result"]["paused_until"], pair.node.now() + 86400);
+    let (_, reply) = rpc(
+        &pair.node,
+        "pausesource",
+        json!({"name": "alice", "minutes": "2"}),
+    )
+    .await;
+    assert_eq!(reply["result"]["paused_until"], pair.node.now() + 120);
 }

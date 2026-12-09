@@ -441,10 +441,12 @@ async fn dispatch_request(
         ))),
         "pausesource" => {
             let name = req_str(params, 0, "name")?;
-            let minutes = param(params, 1, "minutes")
-                .map(|v| v.as_u64().ok_or_else(|| bad_param("minutes")))
-                .transpose()?
-                .unwrap_or(DEFAULT_PAUSE_MINUTES);
+            let minutes = match param(params, 1, "minutes") {
+                None => DEFAULT_PAUSE_MINUTES,
+                // bitcoin-cli sends the arguments of methods it doesn't know as text.
+                Some(Value::String(s)) => s.parse().map_err(|_| bad_param("minutes"))?,
+                Some(v) => v.as_u64().ok_or_else(|| bad_param("minutes"))?,
+            };
             let paused_until = node.pause_source(name, minutes)?;
             Ok(json!({"name": name, "paused_until": paused_until}))
         }

@@ -378,6 +378,8 @@ Signet and regtest are what it's for right now. With real money, these are unsaf
 
 Mainnet stays off until someone outside the project has reviewed it. Even then, it'll be small amounts only. Do your own research.
 
+**The cryptography it leans on.** Trust Issues holds no Bitcoin keys and signs nothing. Its header, block and merkle-proof checks use SHA-256, not elliptic curves. Two parts do use elliptic curves: on signet, the block-signature check (BIP325, secp256k1), and Tor itself (onion addresses are Ed25519 keys, circuits use X25519). So run a current Tor, and treat any "quantum upgrade" that asks for your seed or a signature as a scam.
+
 ## Checks
 
 ```bash

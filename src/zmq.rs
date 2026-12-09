@@ -13,7 +13,11 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 mod pub_socket;
-use pub_socket::PubSocket;
+use pub_socket::{PubSocket, Topics};
+
+const RAWBLOCK: Topics = &[b"rawblock"];
+const RAWTX: Topics = &[b"rawtx"];
+const BOTH: Topics = &[b"rawblock", b"rawtx"];
 
 const HWM: usize = 1000;
 /// After a long catch-up only the newest blocks are announced (bitcoind skips
@@ -89,20 +93,20 @@ impl Sockets {
     async fn bind(block: Option<SocketAddr>, tx: Option<SocketAddr>) -> Result<Self> {
         let mut sockets = Vec::new();
         let shared = block == tx;
-        let mut bind = async |addr: SocketAddr| -> Result<SocketAddr> {
-            let (socket, endpoint) = PubSocket::bind(addr)
+        let mut bind = async |addr: SocketAddr, topics| -> Result<SocketAddr> {
+            let (socket, endpoint) = PubSocket::bind(addr, topics)
                 .await
                 .with_context(|| format!("binding ZMQ publisher at {addr}"))?;
             sockets.push(socket);
             Ok(endpoint)
         };
         let block = match block {
-            Some(addr) => Some(bind(addr).await?),
+            Some(addr) => Some(bind(addr, if shared { BOTH } else { RAWBLOCK }).await?),
             None => None,
         };
         let tx = match tx {
             Some(_) if shared => block,
-            Some(addr) => Some(bind(addr).await?),
+            Some(addr) => Some(bind(addr, RAWTX).await?),
             None => None,
         };
         Ok(Self { sockets, block, tx })

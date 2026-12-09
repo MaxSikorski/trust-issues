@@ -468,3 +468,30 @@ fn a_blank_rpc_password_or_user_is_refused() {
         "a password with spaces in it is still a password, kept as written"
     );
 }
+
+#[test]
+fn two_sources_with_one_name_are_refused() {
+    // Alarms and pausesource find a source by its name, so two sources with
+    // one name would clear each other's alarms.
+    let text = two_local_sources("http://127.0.0.1:3002", "http://127.0.0.1:3003")
+        .replace("name = \"b\"", "name = \" a \"");
+    let err = parse_config(&text).unwrap_err().to_string();
+    assert!(err.contains("two sources are named \"a\""), "{err}");
+    let o = Overrides {
+        sources: Some("x=http://127.0.0.1:3002,x=http://127.0.0.1:3003".into()),
+        ..Overrides::default()
+    };
+    let err = load_config(Some("network = \"regtest\"\n"), &o).unwrap_err();
+    assert!(err.to_string().contains("two sources are named \"x\""), "{err}");
+    let o = Overrides {
+        sources: Some("x=http://127.0.0.1:3002,y=http://127.0.0.1:3003".into()),
+        ..Overrides::default()
+    };
+    assert_eq!(
+        load_config(Some("network = \"regtest\"\n"), &o)
+            .unwrap()
+            .sources
+            .len(),
+        2
+    );
+}

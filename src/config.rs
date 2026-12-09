@@ -585,6 +585,12 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
     };
     let mut sources: Vec<SourceSpec> = Vec::new();
     for (name, url) in raw_sources {
+        // Alarms and pausesource find a source by its name.
+        if sources.iter().any(|p| p.name == name) {
+            return Err(ConfigError::BadValue(format!(
+                "two sources are named {name:?}; give each source its own name"
+            )));
+        }
         let route = route_for(&url, tor_socks).map_err(|e| match e {
             // Say which source it was, since the URL itself isn't shown.
             ConfigError::UrlHasLogin(_) => ConfigError::BadValue(format!(

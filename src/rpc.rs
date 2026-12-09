@@ -318,8 +318,10 @@ async fn process_one(
     let clean_method = crate::node::rpc_method_label(method);
     debug!(method = %clean_method, "rpc call");
     // "Unsupported" is decided from our own list, before dispatch, so neither
-    // an upstream error code nor warm-up can change it.
-    let unsupported = !SUPPORTED.contains(&method);
+    // an upstream error code nor warm-up can change it. LND asks for getinfo
+    // (gone from Bitcoin Core since 0.16) at every start, and "Method not
+    // found" is what tells it this is bitcoind: expected, so not listed.
+    let unsupported = !SUPPORTED.contains(&method) && method != "getinfo";
     let result = dispatch_request(node, method, &params, defer_stop).await;
     if unsupported && node.note_unsupported_rpc(clean_method) {
         warn!(

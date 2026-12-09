@@ -4126,3 +4126,20 @@ async fn pausesource_takes_minutes_as_text_the_way_bitcoin_cli_sends_them() {
     .await;
     assert_eq!(reply["result"]["paused_until"], pair.node.now() + 120);
 }
+
+#[tokio::test]
+async fn lnds_getinfo_probe_gets_method_not_found_without_a_warning() {
+    // LND asks for getinfo (removed from Bitcoin Core in 0.16) at every start
+    // to tell btcd from bitcoind; -32601 is the answer it wants.
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let sink = LogSink::default();
+    let _g = sink.capture();
+    let (status, v) = rpc(&node, "getinfo", json!([])).await;
+    assert_eq!((status, &v["error"]["code"]), (404, &json!(-32601)));
+    assert!(!sink.text().contains("WARN"), "{}", sink.text());
+    assert!(unsupported_list(&node).is_empty());
+    rpc(&node, "nope_after_getinfo", json!([])).await;
+    assert!(sink.text().contains("WARN"), "other unknown methods still warn");
+    assert_eq!(unsupported_list(&node), vec!["nope_after_getinfo"]);
+}

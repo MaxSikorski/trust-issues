@@ -499,7 +499,8 @@ mod tests {
             let r = parse(rows, height, max);
             assert!(matches!(r, Err(SourceError::Invalid(_))), "{r:?}");
         };
-        let changes: [(&str, fn(&mut Vec<Value>)); 16] = [
+        type Change = (&'static str, fn(&mut Vec<Value>));
+        let changes: [Change; 16] = [
             ("bits as a float", |r| r[2]["bits"] = json!(1.5)),
             ("bits as hex", |r| r[2]["bits"] = json!("207fffff")),
             ("a negative version", |r| r[2]["version"] = json!(-1)),

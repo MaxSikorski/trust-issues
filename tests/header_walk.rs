@@ -11,7 +11,7 @@ use std::time::Duration;
 use bitcoin::block::Header;
 use bitcoin::{Block, Network};
 use common::*;
-use trust_issues::node::{ManualClock, Node, WALK_BACK_PER_TICK};
+use trust_issues::node::{DEEP_WALK_ROUND_LIMIT, ManualClock, Node, WALK_BACK_PER_TICK};
 use trust_issues::source::{Source, SourceError};
 
 /// A fake explorer showing `blocks` that lists `page` blocks a request,
@@ -23,7 +23,9 @@ fn source(name: &str, blocks: &[Block], page: Option<usize>) -> Arc<FakeSource> 
 }
 
 /// A started node with its checkpoint at `blocks`' tip that walks back for
-/// wallets down to `floor`, the request counters reset.
+/// wallets down to `floor`, the request counters reset. A second source
+/// that only vouches for the tip makes it synced (the wallet walk waits
+/// for that) without taking part in the walk.
 async fn node(sources: &[Arc<FakeSource>], blocks: &[Block], floor: u32) -> Node {
     node_with(sources, blocks, Some(floor), None).await
 }
@@ -37,10 +39,11 @@ async fn node_with(
     let top = blocks.len() - 1;
     let mut cfg = settings(Some((top as u32, blocks[top].block_hash())));
     cfg.electrum_headers_from = floor;
-    let dyns: Vec<Arc<dyn Source>> = sources
+    let mut dyns: Vec<Arc<dyn Source>> = sources
         .iter()
         .map(|s| s.clone() as Arc<dyn Source>)
         .collect();
+    dyns.push(witness(blocks));
     let clock = ManualClock::new(u64::from(blocks[top].header.time) + 60);
     let mut node = Node::new(cfg, dyns, Arc::new(clock));
     if let Some(p) = params {
@@ -56,6 +59,13 @@ async fn node_with(
     node
 }
 
+/// Vouches for the tip of `blocks`; never answers a walk request.
+fn witness(blocks: &[Block]) -> Arc<dyn Source> {
+    let w = FakeSource::honest("witness", blocks);
+    w.with(|st| st.tip_only = true);
+    w
+}
+
 fn walked(node: &Node) -> usize {
     node.with_chain(|c| c.walked_len())
 }
@@ -64,8 +74,13 @@ fn walked(node: &Node) -> usize {
 fn assert_walked_are_real(node: &Node, blocks: &[Block]) {
     node.with_chain(|c| {
         let top = blocks.len() - 1;
-        for h in top - c.walked_len()..top {
-            assert_eq!(c.walked_hash_at(h as u32), Some(blocks[h].block_hash()));
+        for (h, block) in blocks
+            .iter()
+            .enumerate()
+            .take(top)
+            .skip(top - c.walked_len())
+        {
+            assert_eq!(c.walked_hash_at(h as u32), Some(block.block_hash()));
         }
     });
 }
@@ -159,7 +174,7 @@ async fn a_broken_list(tamper: fn(&mut Vec<(u32, Header)>), kept: usize) {
     let n = node(std::slice::from_ref(&s), &blocks, 0).await;
     n.tick().await;
     // The first answer gives `kept` headers (if none, the same step gets
-    // one by hash); the other 63 requests are single headers.
+    // one by hash); the other 63 steps are single headers.
     let first = kept.max(1);
     assert_eq!(walked(&n), first + WALK_BACK_PER_TICK - 1, "kept {kept}");
     assert_eq!(
@@ -205,7 +220,7 @@ async fn a_list_with_a_gap_is_kept_only_up_to_it() {
 #[tokio::test(start_paused = true)]
 async fn a_list_from_another_chain_gives_nothing_and_falls_back() {
     // Its first header doesn't hash to the parent our lowest header names.
-    a_broken_list(|l| l[0].1.merkle_root = Default::default(), 0).await;
+    a_broken_list(|l| l[0].1.merkle_root = l[1].1.merkle_root, 0).await;
     // Every header valid and linked, but the run starts a block too low.
     a_broken_list(
         |l| {
@@ -248,19 +263,23 @@ async fn an_unusable_list_falls_back_without_blame() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_list_that_fails_in_transit_backs_off_like_a_single_header() {
+async fn a_list_that_fails_in_transit_means_single_headers_for_an_hour() {
     let blocks = build_chain(200, 1);
     let s = source("bulk", &blocks, Some(10));
     s.with(|st| st.bulk_error = Some(SourceError::Transport("circuit closed".into())));
     let n = node(std::slice::from_ref(&s), &blocks, 0).await;
     n.tick().await;
-    // Its only source is down for walk headers for now: nothing this round.
+    // The failure cools its only source down: nothing more this round.
     assert_eq!((walked(&n), calls(&s)), (0, (1, 0)));
-    // Not held back from lists, so after the short backoff it lists again.
+    // A minute later, single headers; a list again only after the hour.
     tokio::time::advance(Duration::from_secs(60)).await;
     n.tick().await;
+    assert_eq!(walked(&n), WALK_BACK_PER_TICK);
+    assert_eq!(calls(&s), (1, WALK_BACK_PER_TICK));
+    tokio::time::advance(Duration::from_secs(60 * 60)).await;
+    n.tick().await;
     assert_eq!(walked(&n), 200);
-    assert_eq!(calls(&s), (21, 0));
+    assert_eq!(calls(&s).0, 15);
     assert!(bad_sources(&n).is_empty());
 }
 
@@ -345,4 +364,158 @@ async fn a_linked_header_from_a_list_still_needs_valid_pow() {
     assert_eq!(walked(&n), 14);
     assert_eq!(n.with_chain(|c| c.walked_hash_at(5)), None);
     assert_walked_are_real(&n, &blocks);
+}
+
+/// One source whose `/blocks` route is broken for good, its single headers
+/// fine, polled every 11 minutes for six rounds.
+async fn a_broken_list_route(error: SourceError) -> (Node, Arc<FakeSource>) {
+    let blocks = build_chain(1300, 1);
+    let s = source("bulk", &blocks, Some(10));
+    s.with(|st| st.bulk_error_always = Some(error.clone()));
+    let n = node(std::slice::from_ref(&s), &blocks, 0).await;
+    for _ in 0..6 {
+        tokio::time::advance(Duration::from_secs(11 * 60)).await;
+        n.tick().await;
+    }
+    assert_walked_are_real(&n, &blocks);
+    assert!(bad_sources(&n).is_empty(), "{error:?}: {:?}", n.alarms());
+    (n, s)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_route_that_keeps_failing_falls_back_to_single_headers() {
+    for error in [
+        SourceError::Http {
+            status: 502,
+            body: "bad gateway".into(),
+        },
+        SourceError::Transport("circuit closed".into()),
+    ] {
+        let (n, s) = a_broken_list_route(error.clone()).await;
+        // The failed list cools the source down for the first round; then
+        // single headers, a full round each, and no list again for an hour.
+        assert_eq!(walked(&n), 5 * WALK_BACK_PER_TICK, "{error:?}");
+        assert_eq!(calls(&s), (1, 5 * WALK_BACK_PER_TICK), "{error:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_that_never_comes_falls_back_to_single_headers() {
+    let blocks = build_chain(1300, 1);
+    let s = source("bulk", &blocks, Some(10));
+    s.with(|st| st.bulk_delay = Some(DEEP_WALK_ROUND_LIMIT + Duration::from_secs(1)));
+    let n = node(std::slice::from_ref(&s), &blocks, 0).await;
+    n.tick().await;
+    assert_eq!((walked(&n), calls(&s)), (0, (1, 0)));
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        n.tick().await;
+    }
+    assert_eq!(walked(&n), 2 * WALK_BACK_PER_TICK);
+    assert_eq!(calls(&s), (1, 2 * WALK_BACK_PER_TICK));
+    assert_walked_are_real(&n, &blocks);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_list_cut_off_by_the_round_isnt_held_against_it() {
+    // 1.4 s a list: the round's 30 s run out during the 22nd request.
+    let blocks = build_chain(1300, 1);
+    let s = source("bulk", &blocks, Some(10));
+    s.with(|st| st.bulk_delay = Some(Duration::from_millis(1400)));
+    let n = node(std::slice::from_ref(&s), &blocks, 0).await;
+    n.tick().await;
+    assert_eq!(walked(&n), 210);
+    assert_eq!(calls(&s), (22, 0));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    n.tick().await;
+    assert_eq!(walked(&n), 420);
+    assert_eq!(calls(&s), (44, 0));
+    assert_walked_are_real(&n, &blocks);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_lists_come_on_top_of_the_rounds_steps_once_an_hour() {
+    let blocks = build_chain(1300, 1);
+    let plain = source("plain", &blocks, None);
+    let other_chain = source("other", &blocks, Some(10));
+    other_chain.with(|st| st.bulk_tamper = Some(|l| l[0].1.merkle_root = l[1].1.merkle_root));
+    let n = node(&[plain.clone(), other_chain.clone()], &blocks, 0).await;
+    let requests = || {
+        let (a, b) = (calls(&plain), calls(&other_chain));
+        a.0 + a.1 + b.0 + b.1
+    };
+    n.tick().await;
+    // 64 steps of one header each, plus the two lists that proved nothing.
+    assert_eq!(walked(&n), WALK_BACK_PER_TICK);
+    assert_eq!(requests(), WALK_BACK_PER_TICK + 2);
+    // Neither is asked for a list again within the hour.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    n.tick().await;
+    assert_eq!(walked(&n), 2 * WALK_BACK_PER_TICK);
+    assert_eq!(requests(), 2 * WALK_BACK_PER_TICK + 2);
+    assert_walked_are_real(&n, &blocks);
+}
+
+#[tokio::test(start_paused = true)]
+async fn saved_headers_spliced_in_partway_through_a_list_end_it_quietly() {
+    // A node bootstraps at 144 on a 150-block chain and walks down to 16
+    // one header at a time; it restarts much later at a fresh checkpoint
+    // (444), where the lists reach the saved headers partway through one
+    // (153 down to 144: they link below 151).
+    let old = build_chain(150, 1);
+    let a = source("a", &old, None);
+    let witness = FakeSource::honest("witness", &old);
+    witness.with(|st| st.tip_only = true);
+    let clock = Arc::new(ManualClock::new(old[150].header.time.into()));
+    let make_node = || {
+        let mut cfg = settings(None);
+        cfg.electrum_headers_from = Some(1);
+        Node::new(cfg, vec![a.clone(), witness.clone()], clock.clone())
+    };
+    let first = make_node();
+    first.tick().await;
+    first.tick().await;
+    assert_eq!(first.with_chain(|c| c.headers_proven_from()), 16);
+    let saved = first.save_state().unwrap();
+    let fresh = fork(&old, 150, 300, 2);
+    clock.set(fresh[450].header.time.into());
+    a.set_chain(&fresh);
+    witness.set_chain(&fresh);
+    a.with(|st| st.bulk_page = Some(10));
+    let restarted = make_node();
+    restarted.load_state(&saved).unwrap();
+    restarted.start().await.unwrap();
+    a.with(|st| {
+        st.header_hashes = Some(Vec::new());
+        st.bulk_calls = 0;
+    });
+    assert_eq!(restarted.with_chain(|c| c.base_height()), 444);
+    restarted.tick().await;
+    // One round: 30 lists down to 151, the saved headers from 150 to 16
+    // without a request, then two lists down to the floor.
+    restarted.with_chain(|c| {
+        assert!(c.deep_walk_done());
+        assert_eq!(c.walked_len(), 443);
+        for (height, block) in fresh.iter().enumerate().take(444).skip(1) {
+            assert_eq!(c.header_at(height as u32), Some(block.header), "{height}");
+        }
+    });
+    assert_eq!(a.with(|st| st.bulk_calls), 32);
+    // Headers by hash only to follow the tip (445 to 450), none for the walk.
+    let above: Vec<_> = fresh[445..].iter().map(|b| b.block_hash()).collect();
+    assert!(
+        a.with(|st| st.header_hashes.take().unwrap())
+            .iter()
+            .all(|h| above.contains(h))
+    );
+
+    // The headers walked in bulk come back unchanged from a saved state.
+    let again = make_node();
+    again.load_state(&restarted.save_state().unwrap()).unwrap();
+    again.start().await.unwrap();
+    assert_eq!(
+        again.with_chain(|c| c.walked_headers().to_vec()),
+        restarted.with_chain(|c| c.walked_headers().to_vec())
+    );
+    assert_eq!(again.with_chain(|c| c.walked_len()), 443);
 }

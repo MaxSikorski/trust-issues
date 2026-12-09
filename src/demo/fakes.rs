@@ -214,10 +214,21 @@ pub struct FakeState {
     /// How many times `headers_down_from` was asked.
     pub bulk_calls: usize,
     /// Changes each bulk answer before it's given (a lying or broken list).
-    pub bulk_tamper: Option<fn(&mut Vec<(u32, Header)>)>,
+    pub bulk_tamper: Option<BulkTamper>,
     /// The next bulk answer is this error instead.
     pub bulk_error: Option<SourceError>,
+    /// Every bulk answer is this error instead (a broken `/blocks` route).
+    pub bulk_error_always: Option<SourceError>,
+    /// `headers_down_from` waits this long before answering.
+    pub bulk_delay: Option<Duration>,
+    /// `header` (except for the shown tip) and `headers_down_from` answer
+    /// `Cooling`, so nothing counts as sent: a second source that vouches
+    /// for the tip and stays out of the walk's request counts.
+    pub tip_only: bool,
 }
+
+/// Changes a bulk answer (see [`FakeState::bulk_tamper`]).
+pub type BulkTamper = fn(&mut Vec<(u32, Header)>);
 
 pub struct FakeSource {
     pub name: String,
@@ -398,6 +409,9 @@ impl Source for FakeSource {
             crate::time::sleep(d).await;
         }
         let s = self.guard().await?;
+        if s.tip_only && Self::visible_blocks(&s).last().map(|b| b.block_hash()) != Some(hash) {
+            return Err(SourceError::Cooling);
+        }
         if s.missing_header == Some(hash) {
             return Err(SourceError::NotFound);
         }
@@ -421,18 +435,24 @@ impl Source for FakeSource {
         height: u32,
         max: usize,
     ) -> Result<Vec<(u32, Header)>, SourceError> {
-        let page = {
+        let (page, delay) = {
             let mut s = self.state.lock().unwrap();
             s.bulk_calls += 1;
+            if s.tip_only {
+                return Err(SourceError::Cooling);
+            }
             // No endpoint, so nothing to ask (but a down source is down).
             let Some(page) = s.bulk_page else {
                 return Err(s.fail.clone().unwrap_or(SourceError::NotFound));
             };
-            if let Some(e) = s.bulk_error.take() {
+            if let Some(e) = s.bulk_error.take().or_else(|| s.bulk_error_always.clone()) {
                 return Err(e);
             }
-            page.min(max)
+            (page.min(max), s.bulk_delay)
         };
+        if let Some(d) = delay {
+            crate::time::sleep(d).await;
+        }
         let s = self.guard().await?;
         let start = height
             .checked_sub(s.height_offset)

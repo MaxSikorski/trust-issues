@@ -55,10 +55,13 @@ const SHORT_WALK: usize = 6;
 /// puts the source on cooldown. Longer waits resume on the next eligible poll.
 const CATCH_UP_COOLDOWN_WAIT_MAX: Duration = Duration::from_secs(10);
 const MAX_STORED_STEPS: usize = 8;
-/// How many answered requests each round's walk back below the checkpoint
-/// makes at most (see [`Node::walk_back`]). One header per request, 2015
-/// take about 32 rounds; a source that lists 10 at a time proves up to 640
-/// a round with the same number of requests.
+/// How many steps each round's walk back below the checkpoint takes at most
+/// (see [`Node::walk_back`]). A step proves one header, or a run of them from
+/// one list, with one answered request; requests that bring nothing back (a
+/// missing list, a source without the header) come on top, each held back
+/// by its own backoff. One header per step, 2015 take about 32 rounds; a
+/// source that lists 10 at a time proves up to 640 a round with the same
+/// number of steps.
 pub const WALK_BACK_PER_TICK: usize = 64;
 /// The most headers the walk takes from one bulk answer (see
 /// [`Node::walk_bulk`]); Esplora lists 10.
@@ -71,6 +74,11 @@ const WALK_BULK_MAX: usize = 100;
 const BULK_RETRY_FIRST: Duration = Duration::from_secs(60 * 60);
 #[cfg(feature = "signet-check")]
 const BULK_RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+/// A list still not answered after this long when the round runs out counts
+/// as missing (see [`Node::walk_bulk`]), so a route that hangs can't stop
+/// the walk from that source; one cut off sooner by the round's end isn't.
+#[cfg(feature = "signet-check")]
+const BULK_TOO_SLOW: Duration = Duration::from_secs(10);
 /// How long one round's walk back from the checkpoint may take, whatever
 /// the sources do. It runs before the fee refresh in the same
 /// round, so a slow source must not hold that up. 20 s keeps a round well
@@ -3276,7 +3284,7 @@ impl Node {
         st.follows_us = false;
     }
 
-    /// Walk back from the checkpoint by up to `max` answered requests (see
+    /// Walk back from the checkpoint by up to `max` steps (see
     /// [`HeaderChain::walk_back_next_deep`]). Each header is fetched by its
     /// hash, through [`Node::call`] and so the sources' budgets, from the
     /// first usable source (rotating) that has it, and proven by hashing
@@ -3295,8 +3303,8 @@ impl Node {
     /// doesn't have a header isn't blamed (explorers can be missing old
     /// headers), but isn't asked for walk headers again until a backoff
     /// runs out (5 s, doubling to 10 minutes), so it costs a few requests
-    /// an hour at most. The required part costs at most 2015 answered
-    /// requests. Wallet history can extend it. Until it reaches the period's first
+    /// an hour at most. The required part costs 2015 successful requests
+    /// at most. Wallet history can extend it. Until it reaches the period's first
     /// header, the first retarget above the checkpoint waits (see
     /// [`Node::poll_tip`]).
     ///
@@ -3312,7 +3320,7 @@ impl Node {
         };
         let limit = *lock(&self.walk_limit);
         let deadline = Instant::now() + limit;
-        // Answered requests, not headers: one answer can prove a run.
+        // Steps, not headers: one answer can prove a run.
         let mut proved = 0;
         for _ in 0..max {
             let Some((height, hash)) = self.read_chain().walk_back_next() else {
@@ -3529,10 +3537,11 @@ impl Node {
     ///
     /// Asked by height, a list from another chain proves no lie, so nobody
     /// is blamed here: the header by hash (see [`Node::walk_header`]) is
-    /// where a lie shows. A source with no such list, or whose list doesn't
-    /// link in full, is asked for single headers only for an hour, doubling
-    /// to a day; a source that's down or slowing us down backs off as for a
-    /// single header.
+    /// where a lie shows. A source with no such list, a list that doesn't
+    /// link in full, or a list route that fails or hangs, is asked for
+    /// single headers only for an hour, doubling to a day, so a broken
+    /// route never stops the walk from that source. A source that asks us
+    /// to slow down backs off as for a single header.
     #[cfg(feature = "signet-check")]
     async fn walk_bulk(
         &self,
@@ -3552,6 +3561,9 @@ impl Node {
                 // Out of time for this round; the next one goes on.
                 None => {
                     st.walk_took = Some(took);
+                    if took >= BULK_TOO_SLOW {
+                        Self::bulk_miss(&mut st);
+                    }
                     return None;
                 }
                 Some(Ok(list)) => {
@@ -3559,18 +3571,12 @@ impl Node {
                     list
                 }
                 Some(Err(SourceError::Cooling)) => continue,
-                Some(Err(
-                    SourceError::NotFound
-                    | SourceError::Invalid(_)
-                    | SourceError::Http {
-                        status: 400..=499, ..
-                    },
-                )) => {
-                    Self::bulk_miss(&mut st);
+                Some(Err(SourceError::RateLimited { .. })) => {
+                    self.walk_miss(&mut st);
                     continue;
                 }
                 Some(Err(_)) => {
-                    self.walk_miss(&mut st);
+                    Self::bulk_miss(&mut st);
                     continue;
                 }
             };

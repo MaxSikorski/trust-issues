@@ -61,12 +61,14 @@ async fn a_raw_value_nesting_bomb_on_the_electrum_port_is_refused() {
     let request =
         format!(r#"{{"jsonrpc":"2.0","id":1,"method":"server.version","params":[{bomb}]}}"#);
     assert!(request.len() < 512 * 1024, "the bomb must reach the parser");
-    if let Some(reply) = one_exchange(node.clone(), &request).await {
-        assert!(
-            reply.get("error").is_some(),
-            "the bomb must not be accepted: {reply}"
-        );
-    }
+    // Refused with an error reply, not a dropped connection.
+    let reply = one_exchange(node.clone(), &request)
+        .await
+        .expect("an error reply to the bomb");
+    assert!(
+        reply.get("error").is_some(),
+        "the bomb must not be accepted: {reply}"
+    );
 
     // The node is still alive and answering.
     let hello =

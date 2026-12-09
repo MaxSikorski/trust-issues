@@ -143,6 +143,8 @@ pub struct FakeState {
     pub reject_body: Option<String>,
     /// Accept broadcasts but then forget them (drop their bytes).
     pub forget_broadcasts: bool,
+    /// Refuse a broadcast whose parent it doesn't have, like a real mempool.
+    pub refuse_orphans: bool,
     pub received: Vec<String>,
     /// Scripted pages can omit, add or lag entries, or fail at a specific cursor.
     pub chain_pages: ChainPages,
@@ -157,6 +159,12 @@ pub struct FakeState {
     pub raw_tx_delay: Option<Duration>,
     /// Only the Merkle endpoint fails.
     pub merkle_error: Option<SourceError>,
+    /// Lies for specific transactions' status, raw bytes and Merkle proofs.
+    pub status_lie: HashMap<Txid, TxStatus>,
+    pub raw_tx_lie: HashMap<Txid, Transaction>,
+    pub merkle_lie: HashMap<Txid, MerkleProof>,
+    /// The next this many outspend lookups fail as a broken circuit would.
+    pub outspend_failures: usize,
     pub calls: usize,
     pub request_delay: Option<Duration>,
     pub status_calls: usize,
@@ -167,6 +175,7 @@ pub struct FakeState {
     pub last_raw_tx: Option<Txid>,
     pub isolated_calls: usize,
     pub merkle_calls: usize,
+    pub outspend_calls: usize,
     pub history_isolations: usize,
     /// Delay either chain pages (true) or mempool lists (false).
     pub history_delay: Option<(bool, Duration)>,
@@ -208,7 +217,27 @@ pub struct FakeState {
     /// `header` answers these by hash before looking in `blocks`: headers
     /// below the ones it shows (or, set by a test, lies about them).
     pub extra_headers: HashMap<BlockHash, Header>,
+    /// `headers_down_from` lists up to this many headers, like Esplora's
+    /// `/blocks/{height}` (10). `None`: no such endpoint ("not found").
+    pub bulk_page: Option<usize>,
+    /// How many times `headers_down_from` was asked.
+    pub bulk_calls: usize,
+    /// Changes each bulk answer before it's given (a lying or broken list).
+    pub bulk_tamper: Option<BulkTamper>,
+    /// The next bulk answer is this error instead.
+    pub bulk_error: Option<SourceError>,
+    /// Every bulk answer is this error instead (a broken `/blocks` route).
+    pub bulk_error_always: Option<SourceError>,
+    /// `headers_down_from` waits this long before answering.
+    pub bulk_delay: Option<Duration>,
+    /// `header` (except for the shown tip) and `headers_down_from` answer
+    /// `Cooling`, so nothing counts as sent: a second source that vouches
+    /// for the tip and stays out of the walk's request counts.
+    pub tip_only: bool,
 }
+
+/// Changes a bulk answer (see [`FakeState::bulk_tamper`]).
+pub type BulkTamper = fn(&mut Vec<(u32, Header)>);
 
 pub struct FakeSource {
     pub name: String,
@@ -389,6 +418,9 @@ impl Source for FakeSource {
             crate::time::sleep(d).await;
         }
         let s = self.guard().await?;
+        if s.tip_only && Self::visible_blocks(&s).last().map(|b| b.block_hash()) != Some(hash) {
+            return Err(SourceError::Cooling);
+        }
         if s.missing_header == Some(hash) {
             return Err(SourceError::NotFound);
         }
@@ -403,6 +435,57 @@ impl Source for FakeSource {
             .find(|b| b.block_hash() == hash)
             .map(|b| b.header)
             .ok_or(SourceError::NotFound)
+    }
+
+    /// Like electrs: the block at `height` on the shown chain, then down
+    /// by parent hash (`extra_headers` first), stopping after genesis.
+    async fn headers_down_from(
+        &self,
+        height: u32,
+        max: usize,
+    ) -> Result<Vec<(u32, Header)>, SourceError> {
+        let (page, delay) = {
+            let mut s = self.state.lock().unwrap();
+            s.bulk_calls += 1;
+            if s.tip_only {
+                return Err(SourceError::Cooling);
+            }
+            // No endpoint, so nothing to ask (but a down source is down).
+            let Some(page) = s.bulk_page else {
+                return Err(s.fail.clone().unwrap_or(SourceError::NotFound));
+            };
+            if let Some(e) = s.bulk_error.take().or_else(|| s.bulk_error_always.clone()) {
+                return Err(e);
+            }
+            (page.min(max), s.bulk_delay)
+        };
+        if let Some(d) = delay {
+            crate::time::sleep(d).await;
+        }
+        let s = self.guard().await?;
+        let start = height
+            .checked_sub(s.height_offset)
+            .and_then(|i| Self::visible_blocks(&s).get(i as usize))
+            .ok_or(SourceError::NotFound)?;
+        let mut list = vec![(height, start.header)];
+        while list.len() < page {
+            let &(h, child) = list.last().unwrap();
+            let Some(below) = h.checked_sub(1) else { break };
+            let parent = child.prev_blockhash;
+            let Some(header) = s.extra_headers.get(&parent).copied().or_else(|| {
+                s.blocks
+                    .iter()
+                    .find(|b| b.block_hash() == parent)
+                    .map(|b| b.header)
+            }) else {
+                break;
+            };
+            list.push((below, header));
+        }
+        if let Some(tamper) = s.bulk_tamper {
+            tamper(&mut list);
+        }
+        Ok(list)
     }
 
     async fn raw_block(&self, hash: BlockHash) -> Result<Vec<u8>, SourceError> {
@@ -453,7 +536,7 @@ impl Source for FakeSource {
         if let Some(e) = &s.raw_tx_fail {
             return Err(e.clone());
         }
-        if let Some(tx) = &s.raw_tx_override {
+        if let Some(tx) = s.raw_tx_override.as_ref().or(s.raw_tx_lie.get(&txid)) {
             return Ok(serialize(tx));
         }
         Self::find_tx(&s, txid)
@@ -470,6 +553,9 @@ impl Source for FakeSource {
                 block_height: Some(1),
                 block_hash: Some(hash),
             });
+        }
+        if let Some(status) = s.status_lie.get(&txid) {
+            return Ok(status.clone());
         }
         if s.missing_status == Some(txid) {
             return Err(SourceError::NotFound);
@@ -495,6 +581,9 @@ impl Source for FakeSource {
         if let Some(e) = &s.merkle_error {
             return Err(e.clone());
         }
+        if let Some(proof) = s.merkle_lie.get(&txid) {
+            return Ok(proof.clone());
+        }
         match Self::find_tx(&s, txid) {
             Some((_, Some((h, pos)))) => Ok(MerkleProof {
                 block_height: h,
@@ -506,7 +595,12 @@ impl Source for FakeSource {
     }
 
     async fn outspend(&self, txid: Txid, vout: u32) -> Result<Outspend, SourceError> {
-        let s = self.guard().await?;
+        let mut s = self.guard().await?;
+        s.outspend_calls += 1;
+        if s.outspend_failures > 0 {
+            s.outspend_failures -= 1;
+            return Err(SourceError::Transport("circuit failed".into()));
+        }
         if let Some(o) = s.outspend_lie.get(&(txid, vout)) {
             return Ok(o.clone());
         }
@@ -555,6 +649,17 @@ impl Source for FakeSource {
                 status: 400,
                 body: "TX decode failed".into(),
             })?;
+        if s.refuse_orphans
+            && tx
+                .input
+                .iter()
+                .any(|i| Self::find_tx(&s, i.previous_output.txid).is_none())
+        {
+            return Err(SourceError::Http {
+                status: 400,
+                body: r#"sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}"#.into(),
+            });
+        }
         let txid = tx.compute_txid();
         if !s.forget_broadcasts {
             s.mempool.insert(txid, tx);

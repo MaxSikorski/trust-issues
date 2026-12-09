@@ -1348,7 +1348,7 @@ fn block_json(node: &Node, hash: &BlockHash, block: &Block, size: usize, level: 
     v
 }
 
-fn tx_json(tx: &Transaction, network: Network) -> Value {
+pub(crate) fn tx_json(tx: &Transaction, network: Network) -> Value {
     let vin: Vec<Value> = tx
         .input
         .iter()

@@ -62,6 +62,9 @@ services:
       - --bitcoin-rpcconnect=trust-issues
       - --bitcoin-rpcport=38332
       - --bitcoin-datadir=/bitcoin
+      # CLN's bcli retries a block for this long (default 60 s), then
+      # lightningd exits. An old block through Tor can take longer.
+      - --bitcoin-retry-timeout=300
       - --disable-dns
       - --log-level=info
     volumes:

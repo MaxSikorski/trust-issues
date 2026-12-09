@@ -157,13 +157,25 @@ pub fn check_block_solution(block: &Block, challenge: &[u8]) -> Result<(), Signe
         // witness data is an error (SCRIPT_ERR_WITNESS_UNEXPECTED).
         return Err(SignetError::BadSignature);
     }
-    let stack = push_only_stack(&to_sign.input[0].script_sig)?;
-    if check_multisig_1_of_2(
-        &stack,
-        &to_sign,
-        &to_spend.output[0].script_pubkey,
-        challenge,
-    ) {
+    let script_sig = &to_sign.input[0].script_sig;
+    let script_code = &to_spend.output[0].script_pubkey;
+    let stack = match push_only_stack(script_sig) {
+        // No opcode can build a valid signature out of other data (the
+        // splicing ones are disabled), so unless one is pushed as it is,
+        // Core refuses this solution too: a provable lie.
+        Err(SignetError::UnsupportedSolution) => {
+            let signed = pushed_data(script_sig)?
+                .iter()
+                .any(|sig| signed_by_a_key(sig, &to_sign, script_code, challenge));
+            return Err(if signed {
+                SignetError::UnsupportedSolution
+            } else {
+                SignetError::BadSignature
+            });
+        }
+        stack => stack?,
+    };
+    if check_multisig_1_of_2(&stack, &to_sign, script_code, challenge) {
         Ok(())
     } else {
         Err(SignetError::BadSignature)
@@ -402,11 +414,19 @@ fn check_multisig_1_of_2(
     if !dummy.is_empty() {
         return false;
     }
-    if sig.is_empty() {
-        // Allowed by DERSIG, but an empty signature never verifies.
-        return false;
-    }
-    if !is_valid_signature_encoding(sig) {
+    signed_by_a_key(sig, to_sign, script_code, challenge)
+}
+
+/// `sig` is a strict-DER signature by one of the challenge's two keys.
+#[cfg(feature = "signet-check")]
+fn signed_by_a_key(
+    sig: &[u8],
+    to_sign: &Transaction,
+    script_code: &Script,
+    challenge: &[u8],
+) -> bool {
+    // An empty signature is allowed by DERSIG, but never verifies.
+    if sig.is_empty() || !is_valid_signature_encoding(sig) {
         return false;
     }
     // The standard challenge: 0x51, 0x21 <33-byte key1>, 0x21 <33-byte key2>, 0x52, 0xae.
@@ -415,6 +435,22 @@ fn check_multisig_1_of_2(
     [key2, key1]
         .iter()
         .any(|key| check_ecdsa(sig, key, to_sign, script_code))
+}
+
+/// Every data push in a scriptSig, whatever other opcodes it has.
+#[cfg(feature = "signet-check")]
+fn pushed_data(script_sig: &Script) -> Result<Vec<Vec<u8>>, SignetError> {
+    let bytes = script_sig.as_bytes();
+    let mut pushes = Vec::new();
+    let mut pc = 0;
+    while pc < bytes.len() {
+        // A truncated push is a script error in Core (SCRIPT_ERR_BAD_OPCODE).
+        let (opcode, data) = get_op(bytes, &mut pc).ok_or(SignetError::BadSignature)?;
+        if opcode <= OP_PUSHDATA4 {
+            pushes.push(data);
+        }
+    }
+    Ok(pushes)
 }
 
 /// Core's `CheckECDSASignature` for input 0 with legacy (pre-segwit)

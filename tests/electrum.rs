@@ -98,12 +98,12 @@ async fn batches_preserve_request_styles_ids_and_notifications() {
             {"jsonrpc":"2.0","id":7,"result":""}
         ])
     );
-    let full = vec![old.clone(); 200];
+    let full = vec![old.clone(); 100];
     assert_eq!(
         client.send(json!(full)).await.as_array().unwrap().len(),
-        200
+        100
     );
-    assert!(client.send(json!(vec![old; 201])).await["error"].is_object());
+    assert!(client.send(json!(vec![old; 101])).await["error"].is_object());
     assert_eq!(
         client
             .send(json!({"jsonrpc": "1.0", "id": 8, "method": "unknown"}))
@@ -3996,18 +3996,18 @@ async fn single_headers_and_ranges_agree_during_the_consensus_walk() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn bluewallet_batches_of_200_are_served_and_201_say_batch_limit_exceeded() {
+async fn batches_of_100_are_served_and_101_say_batch_limit_exceeded() {
     let blocks = build_chain(1, 7);
     let (_, sources, mut client) = history_setup(&blocks).await;
     for s in &sources {
         chain_list(s, 7, &[mined(&blocks, 1, 0)]);
     }
     let balance = |id: usize, tag: u8| json!({"id":id,"method":format!("{SH_METHOD}.get_balance"),"params":[wire_hash(tag)]});
-    // BlueWallet's multiGetBalanceByAddress sends 200 addresses at once.
-    let batch: Vec<_> = (0..200).map(|i| balance(i, (i % 10) as u8)).collect();
+    // The largest batch we serve.
+    let batch: Vec<_> = (0..100).map(|i| balance(i, (i % 10) as u8)).collect();
     let replies = client.send(json!(batch)).await;
     let replies = replies.as_array().unwrap();
-    assert_eq!(replies.len(), 200);
+    assert_eq!(replies.len(), 100);
     for (i, reply) in replies.iter().enumerate() {
         let confirmed = if i % 10 == 7 { 5_000_000_000u64 } else { 0 };
         assert_eq!(
@@ -4016,7 +4016,7 @@ async fn bluewallet_batches_of_200_are_served_and_201_say_batch_limit_exceeded()
         );
     }
     // rn-electrum-client only recovers from a null-id reply with this text in it.
-    let over: Vec<_> = (0..201).map(|i| balance(i, 7)).collect();
+    let over: Vec<_> = (0..101).map(|i| balance(i, 7)).collect();
     let reply = client.send(json!(over)).await;
     assert_eq!(reply["id"], Value::Null);
     assert_eq!(reply["error"]["message"], "Batch limit exceeded");
@@ -4027,7 +4027,7 @@ async fn bluewallet_batches_of_200_are_served_and_201_say_batch_limit_exceeded()
 }
 
 #[tokio::test(start_paused = true)]
-async fn verbose_transactions_match_getrawtransaction_alone_and_in_a_bluewallet_batch() {
+async fn verbose_transactions_match_getrawtransaction_alone_and_in_a_batch() {
     let mut blocks = build_chain(1, 1);
     let pay = spend(&blocks[1].txdata[0], 0, 700, 7);
     blocks.push(mine(
@@ -4063,8 +4063,6 @@ async fn verbose_transactions_match_getrawtransaction_alone_and_in_a_bluewallet_
     assert_eq!(single["blocktime"], blocks[2].header.time);
     assert_eq!(single["vin"][0]["txid"], coinbase_id.to_string());
 
-    // BlueWallet asks for verbose transactions in batches and reads each
-    // item's result without checking its error.
     let txs = [&blocks[1].txdata[0], &pay, &pending];
     let batch: Vec<_> = txs
         .iter()
@@ -4350,5 +4348,120 @@ async fn an_explorer_that_cannot_back_up_its_own_proof_is_flagged() {
             node.alarms().keys().collect::<Vec<_>>()
         );
         assert!(node.alarms().contains_key("history-unverifiable:a"));
+    }
+}
+
+// Send a batch the way BlueWallet v8.0.4 does: after "Batch limit exceeded"
+// it turns batching off and sends the same requests one at a time.
+async fn bluewallet_batch(client: &mut Client, batch: Vec<Value>) -> Vec<Value> {
+    let frame = format!("{}\n", json!(batch));
+    client
+        .0
+        .get_mut()
+        .write_all(frame.as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(900), client.0.read_line(&mut line))
+        .await
+        .expect("batch reply")
+        .unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    if reply["error"]["message"] != "Batch limit exceeded" {
+        return reply.as_array().expect("batch reply").clone();
+    }
+    assert_eq!(reply["id"], Value::Null);
+    let mut replies = Vec::new();
+    for request in batch {
+        replies.push(client.send(request).await);
+    }
+    replies
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bluewallet_balance_batch_over_slow_explorers_gets_every_balance() {
+    let blocks = build_chain(1, 7);
+    let (_, sources, mut client) = history_setup(&blocks).await;
+    for s in &sources {
+        chain_list(s, 7, &[mined(&blocks, 1, 0)]);
+        // A Tor round trip: 200 new addresses need far more than 120 s.
+        s.with(|st| st.request_delay = Some(Duration::from_millis(600)));
+    }
+    let version = client
+        .call("server.version", json!(["bluewallet", "1.4"]))
+        .await;
+    assert!(version["result"].is_array());
+    // multiGetBalanceByAddress reads every item's result.confirmed.
+    let batch: Vec<_> = (0..200)
+        .map(|i| {
+            json!({"id":i,"method":format!("{SH_METHOD}.get_balance"),"params":[wire_hash(i as u8)]})
+        })
+        .collect();
+    let replies = bluewallet_batch(&mut client, batch).await;
+    assert_eq!(replies.len(), 200);
+    for (i, reply) in replies.iter().enumerate() {
+        let confirmed = if i == 7 { 5_000_000_000u64 } else { 0 };
+        assert_eq!(
+            reply["result"],
+            json!({"confirmed":confirmed,"unconfirmed":0}),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bluewallet_verbose_batch_never_leaves_an_item_without_a_fallback() {
+    let mut blocks = build_chain(1, 1);
+    let pay = spend(&blocks[1].txdata[0], 0, 700, 7);
+    blocks.push(mine(
+        &blocks[1].header,
+        2,
+        vec![pay.clone()],
+        1,
+        REGTEST_BITS,
+    ));
+    extend(&mut blocks, 2, 1);
+    let (_, sources, mut client) = setup(&blocks).await;
+    let version = client
+        .call("server.version", json!(["bluewallet", "1.4"]))
+        .await;
+    assert!(version["result"].is_array());
+    let pay_id = pay.compute_txid();
+    // No explorer will say where pay is, so its verbose answer is an error.
+    for s in &sources {
+        s.with(|st| st.missing_status = Some(pay_id));
+    }
+    let method = "blockchain.transaction.get";
+    let txs = [blocks[1].txdata[0].compute_txid(), pay_id];
+    let batch: Vec<_> = txs
+        .iter()
+        .enumerate()
+        .map(|(i, id)| json!({"jsonrpc":"2.0","id":i,"method":method,"params":[id.to_string(), true]}))
+        .collect();
+    let frame = format!("{}\n", json!(batch));
+    client
+        .0
+        .get_mut()
+        .write_all(frame.as_bytes())
+        .await
+        .unwrap();
+    let reply = client.line().await.unwrap();
+    // Its batched multiGetTransactionByTxid stores each item's result and
+    // re-asks only on -32600: any other error leaves an undefined
+    // transaction that fetchTransactions reads and throws on.
+    if let Some(items) = reply.as_array() {
+        for item in items {
+            assert!(
+                item["result"].is_object() || item["error"]["code"] == -32600,
+                "{item}"
+            );
+        }
+    } else {
+        assert_eq!(reply["id"], Value::Null);
+        assert_eq!(reply["error"]["message"], "Batch limit exceeded");
+        // Its unbatched path leaves out a transaction that fails.
+        let coinbase = client.send(batch[0].clone()).await;
+        assert_eq!(coinbase["result"]["confirmations"], 4, "{coinbase}");
+        assert!(client.send(batch[1].clone()).await["error"].is_object());
     }
 }

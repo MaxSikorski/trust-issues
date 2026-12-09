@@ -24,8 +24,7 @@ use crate::rpc::{RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR};
 
 const SERVER: &str = concat!("Trust Issues ", env!("CARGO_PKG_VERSION"));
 const MAX_LINE: usize = 512 * 1024;
-// BlueWallet asks for 200 balances in one batch.
-const MAX_BATCH: usize = 200;
+const MAX_BATCH: usize = 100;
 const MAX_CONNECTIONS: usize = 16;
 const MAX_HEADERS: u32 = 2016;
 pub(crate) const MAX_TOTAL_SUBSCRIPTIONS: usize = 5000;
@@ -356,7 +355,7 @@ async fn write_reply(
     .await?
 }
 
-// Retain at most the first 200 raw elements, even for a frame full of tiny numbers.
+// Retain at most the first 100 raw elements, even for a frame full of tiny numbers.
 fn raw_batch(line: &[u8]) -> serde_json::Result<Option<Vec<Box<RawValue>>>> {
     use serde::de::{IgnoredAny, SeqAccess, Visitor};
     struct Batch;
@@ -417,7 +416,7 @@ impl Session {
             let write_until = until + FRAME_TIMEOUT;
             match raw_batch(line) {
                 Err(_) => Some(parse_error()),
-                Ok(Some(batch)) if !batch.is_empty() => {
+                Ok(Some(batch)) if !batch.is_empty() && !self.bluewallet => {
                     let mut first = true;
                     for raw in batch {
                         let reply = match serde_json::from_str(raw.get()) {
@@ -448,13 +447,18 @@ impl Session {
                     }
                     None
                 }
-                Ok(Some(_)) => Some(response(
+                Ok(Some(batch)) if batch.is_empty() => Some(response(
                     true,
                     &Value::Null,
                     Err(RpcError::new(RPC_INVALID_REQUEST, "empty batch")),
                 )),
-                // BlueWallet's client only recovers from a reply containing this text.
-                Ok(None) => Some(response(
+                // BlueWallet's client only recovers from a reply containing this
+                // text. BlueWallet then sends the same requests one at a time,
+                // each with its own lookup time, so we refuse all its batches:
+                // a slow Tor round can't turn the tail of its 200 balances into
+                // errors, and a failed verbose transaction is left out instead
+                // of breaking its whole transaction list.
+                Ok(_) => Some(response(
                     true,
                     &Value::Null,
                     Err(RpcError::new(RPC_INVALID_REQUEST, "Batch limit exceeded")),

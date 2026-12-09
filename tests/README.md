@@ -476,11 +476,11 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (130)
+## electrum.rs: the Electrum TCP protocol (132)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
-| batches_preserve_request_styles_ids_and_notifications | Mixed 1.0 and 2.0 responses retain their IDs, a notification gets no reply, 200 requests succeed and 201 get an error |
+| batches_preserve_request_styles_ids_and_notifications | Mixed 1.0 and 2.0 responses retain their IDs, a notification gets no reply, 100 requests succeed and 101 get an error |
 | line_limit_accepts_512_kib_and_closes_on_the_next_byte | A full 512 KiB frame succeeds, and an overlong frame closes the stream before a newline arrives |
 | features_banner_and_static_methods_describe_this_node | Regtest genesis, protocol and server versions, source count, sync status, relay fee, fee histogram and peers |
 | header_subscriber_receives_the_new_proven_tip_on_an_idle_socket | The initial tip and the notification both match generated headers, and a partially received ping survives the tip change |
@@ -600,8 +600,8 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | confirmed_accounting_caps_distinct_external_parents_at_one_hundred | A mined receipt with 100 distinct external parents credits 900 sats. At 101 the address returns “address history too long” within the parent request budget. |
 | sixty_missing_claims_cost_one_probe_per_lookup_and_expire_per_txid | With 60 invented txids and a fourth explorer offline, three answering explorers receive one raw probe each per lookup. A refresh skips the cached miss and ten-minute expiry permits probing it again. |
 | wallet_transaction_followups_use_history_evidence_or_fresh_sessions | A wallet gets mined bytes and a branch with zero requests or new sessions. On a miss, each follow-up sends all its requests through fresh isolated sessions. |
-| bluewallet_batches_of_200_are_served_and_201_say_batch_limit_exceeded | BlueWallet's 200-address balance batch gets 200 correct answers. 201 requests get one null-id error reading exactly "Batch limit exceeded", which BlueWallet's client recovers from, and the connection stays usable. |
-| verbose_transactions_match_getrawtransaction_alone_and_in_a_bluewallet_batch | A verbose transaction.get, alone and in a three-item batch, equals the RPC's verbose getrawtransaction: hex, inputs, outputs, block hash, 3 and 4 confirmations and block time. An unconfirmed one has no block fields. |
+| batches_of_100_are_served_and_101_say_batch_limit_exceeded | A 100-request balance batch gets 100 correct answers. 101 requests get one null-id error reading exactly "Batch limit exceeded", which BlueWallet's client recovers from, and the connection stays usable. |
+| verbose_transactions_match_getrawtransaction_alone_and_in_a_batch | A verbose transaction.get, alone and in a three-item batch, equals the RPC's verbose getrawtransaction: hex, inputs, outputs, block hash, 3 and 4 confirmations and block time. An unconfirmed one has no block fields. |
 | bluewallet_gets_no_fee_histogram_so_it_falls_back_to_estimatefee | After a BlueWallet handshake (any case) the fee histogram is null, so BlueWallet uses estimatefee. Sparrow and Electrum still get the empty list they require. |
 | a_request_for_a_script_being_refreshed_waits_for_the_refresh_not_the_timeout | A get_history for a script whose subscription refresh is waiting on a slow explorer answers in under 15 s instead of "busy" after 60 s. |
 | unsubscribing_or_disconnecting_cancels_a_parked_refresh | After an unsubscribe or a disconnect, a refresh stuck in a 50 s explorer call no longer holds an explorer slot: two new lookups both succeed at once. |
@@ -609,6 +609,8 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_failed_old_header_vote_blames_no_explorer_for_its_proof | Below the checkpoint, our own vote for a proof's header fails (one explorer times out). The lookup fails without any history alarm. |
 | an_explorer_listing_past_the_next_block_is_still_flagged | One explorer lists and proves a made-up payment 2 or 1,000 blocks past our tip. Only the block right after our tip can be one we haven't polled yet, so it gets history-bad-proof and history-unverifiable; the other explorer gets nothing. |
 | an_explorer_that_cannot_back_up_its_own_proof_is_flagged | One explorer proves a made-up payment at a height other than its listing, has no status for it, and answers its own block-hash request with an invalid body or a 500. That's its fault, not ours: history-bad-proof and history-unverifiable. |
+| a_bluewallet_balance_batch_over_slow_explorers_gets_every_balance | Explorers take 600 ms a request. BlueWallet's 200-address balance batch gets "Batch limit exceeded", and the same requests sent one at a time (as BlueWallet does next) all get a balance, where the batch used to end in "busy" after 120 s. |
+| a_bluewallet_verbose_batch_never_leaves_an_item_without_a_fallback | No explorer will give a transaction's status. A BlueWallet verbose batch never gets an item error BlueWallet can't recover from: it gets "Batch limit exceeded", the confirmed transaction then comes one at a time with 4 confirmations, and the unknown one is an error BlueWallet's unbatched path leaves out. |
 
 ## src/electrum.rs: unit tests (2)
 
@@ -659,4 +661,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 562 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 564 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

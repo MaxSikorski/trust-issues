@@ -960,7 +960,7 @@ async fn flood_with_lnd(history: bool) {
     let start = Instant::now();
     assert_eq!(node.get_tx(lnd_id).await.unwrap().0, lnd_tx);
     assert_eq!(start.elapsed(), Duration::ZERO);
-    assert_eq!(calls() - before, 2, "raw transaction and status");
+    assert_eq!(calls() - before, 3, "raw transaction and both statuses");
     let mut busy = 0;
     let mut nonempty = 0;
     for task in clients {

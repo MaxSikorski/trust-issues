@@ -250,7 +250,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_url_that_cannot_be_shown_safely_is_never_echoed | Malformed source URLs with a login (env and file) never appear in the output |
 | a_tor_address_with_a_login_is_refused_and_never_printed | `tor_socks` with `user:pw@` is refused from env and file, never printed |
 
-## adversarial.rs: lying, hiding and failing sources (28)
+## adversarial.rs: lying, hiding and failing sources (34)
 | Test | Checks |
 |---|---|
 | two_honest_sources_mean_synced_at_their_tip | Synced at the shared tip, with only the two-source fee coverage warning |
@@ -281,8 +281,11 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_unicode_line_and_paragraph_separators | U+2028 and U+2029 are dropped |
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
+| sources_behind_the_spend_cannot_vote_unspent | Two explorers stuck below the block that spent an output can't vote "unspent" (their tip is more than one block below ours); with the one current explorer paused, `gettxout` answers null |
+| a_spender_that_vanished_from_the_mempool_is_not_a_lie | A spender the explorer can no longer serve (replaced or evicted) makes `gettxout` null without marking the explorer bad |
+| a_voter_caught_lying_in_the_same_call_does_not_count | An "unspent" voter marked bad while `gettxout` fetches the funding tx no longer counts toward the two votes |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (125)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (132)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -410,6 +413,10 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | raspiblitz_getnettotals_has_cores_unlimited_upload_shape | Zero byte counts, Unix milliseconds from the test clock, Core's unlimited upload fields, and all three methods in `help`. |
 | basic_auth_matches_only_complete_credential_pairs | Either complete login works, including a colon in the password. Mixed pairs, partial matches and incomplete fixed-login settings fail. |
 | repeated_login_failures_warn_privately_until_a_quiet_minute | Only failed RPC POSTs with Basic credentials count. A paused monotonic clock controls the rolling window, quiet expiry and log throttle across wall-clock jumps. Status and logs exclude credentials and request bodies. |
+| getrawtransaction_keeps_asking_until_a_confirmation_is_proven | An explorer whose index lags and still shows a mined tx as unconfirmed doesn't hide the other explorer's proof: both rotation orders give the block hash. Two explorers that don't know a txid give -5; lookups that only failed give -1 ("try again"), never -5 |
+| getrawtransaction_never_calls_an_unprovable_confirmation_unconfirmed | A tx confirmed below the checkpoint, with no walk yet, gets -1 instead of an answer without a block hash. A claim for a block that isn't on our chain doesn't block the other explorer's "unconfirmed" |
+| test_accept_ignores_one_explorers_unconfirmed_spend | One explorer showing a made-up, unconfirmed spend of the input doesn't make `testmempoolaccept` say missing inputs |
+| test_accept_allows_an_rbf_replacement_of_our_own_broadcast | A fee bump (same input, new txid) of our own unconfirmed broadcast is allowed; the explorers' mempool rules decide when we post it |
 
 ## saved_state.rs: restarts (24)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
@@ -512,7 +519,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | electrum_relays_preserve_lnd_pending_witness_and_saved_state | Relaying another witness for an LND-pending txid leaves the saved state byte-for-byte intact. Junk fails decoding |
 | concurrent_and_recent_relays_post_once_per_source | Simultaneous and recent identical requests share one POST per explorer. After expiry both receive a fresh POST and the pending list stays empty |
 | lookup_errors_never_record_echoed_txids_in_status | Ordinary raw-transaction errors retain the HTTP status. Isolated Merkle errors leave shared diagnostics alone. Neither exposes the echoed txid. |
-| an_electrum_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve wallet lookups compete for four-token buckets. An LND lookup for a transaction held only by explorers fetches raw bytes and status immediately. Excess wallet requests receive busy |
+| an_electrum_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve wallet lookups compete for four-token buckets. An LND lookup for a transaction held only by explorers fetches raw bytes and both explorers' statuses immediately. Excess wallet requests receive busy |
 | only_two_electrum_explorer_operations_run_at_once | Four duplex clients start lookups against delayed sources. Only two reach the explorers in the first interval |
 | spare_token_waits_end_at_ten_or_thirty_seconds | At 0.099 req/s even a full bucket returns busy at ten seconds for reads and thirty for relay. Explorer call counts stay fixed |
 | old_header_votes_use_only_spare_tokens | A below-checkpoint header lookup times out at ten seconds without dispatching a vote at a configured rate of 0.01 req/s |
@@ -535,7 +542,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_batch_relay_cannot_start_another_post_after_its_deadline | One source receives the relay before the batch ends. A second source exits cooldown after the deadline and receives no POST |
 | idle_time_starts_when_the_last_lookup_finishes | Slow single and batched requests start just before idle expiry and get a full 900 seconds of idle time after completion |
 | a_header_change_during_a_batch_precedes_the_next_queued_reply | A subscribed client receives the finished batch, the new proven tip, then its already queued ping reply |
-| a_history_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve clients request payments. During transaction and parent verification, LND fetches raw bytes and status with zero elapsed time. Excess clients receive busy. |
+| a_history_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve clients request payments. During transaction and parent verification, LND fetches raw bytes and both explorers' statuses with zero elapsed time. Excess clients receive busy. |
 | omission_requires_ten_minutes_and_three_confirmations_and_clears | At ten minutes an omission is quiet at two confirmations and warns at three. The lagging source stays quiet. A repeated omission renews the 24-hour warning. Clean lookups of both the same and another address preserve it until expiry. |
 | only_foreign_transactions_and_corrupt_bytes_quarantine_the_supplier | A foreign transaction and substituted bytes quarantine their suppliers. An invalid branch raises a source-specific history warning. |
 | three_chain_pages_are_unioned_and_a_failed_second_page_is_incomplete | Both sources page through 60 entries. A cache hit makes no calls, and a failed second page after expiry leaves only one complete source |
@@ -650,4 +657,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 553 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 566 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

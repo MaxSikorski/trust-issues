@@ -4083,3 +4083,201 @@ async fn a_reorg_long_after_confirmation_doesnt_raise_an_instant_alarm() {
         "the clock starts again at the reorg"
     );
 }
+
+// ---------- answers never claim more than the proofs show ----------
+
+#[tokio::test(start_paused = true)]
+async fn getrawtransaction_keeps_asking_until_a_confirmation_is_proven() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, _) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let tx = blocks[2].txdata[0].clone();
+    let txid = tx.compute_txid().to_string();
+    // A's index lags: it can't see block 2 and still has the tx in its mempool.
+    a.with(|s| {
+        s.visible = 1;
+        s.mempool.insert(tx.compute_txid(), tx.clone());
+    });
+    // Two calls, so the rotation starts at A once.
+    for _ in 0..2 {
+        let v = rpc(&node, "getrawtransaction", json!([txid, true])).await.1;
+        assert_eq!(v["result"]["blockhash"], blocks[2].block_hash().to_string());
+        assert_eq!(v["result"]["confirmations"], 2);
+    }
+    // Two explorers that don't know a transaction still mean "not found".
+    let unknown = spend(&blocks[1].txdata[0], 0, 1, 77).compute_txid();
+    let v = rpc(
+        &node,
+        "getrawtransaction",
+        json!([unknown.to_string(), true]),
+    )
+    .await
+    .1;
+    assert_eq!(v["error"]["code"], -5);
+    // LND reads -5 as final, so a lookup that merely failed must say "try again".
+    for s in [&a, &b] {
+        s.with(|s| s.fail = Some(SourceError::Transport("tor".into())));
+    }
+    let v = rpc(&node, "getrawtransaction", json!([txid, true])).await.1;
+    assert_eq!(v["error"]["code"], -1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn getrawtransaction_never_calls_an_unprovable_confirmation_unconfirmed() {
+    // Block 5 is below the checkpoint and nothing has walked down to it, so
+    // the explorers' "confirmed at 5" can't be checked against our headers.
+    let blocks = build_chain(20, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let node = node_from_block_10(&[a, b], &blocks).await;
+    let old = blocks[5].txdata[0].compute_txid().to_string();
+    let v = rpc(&node, "getrawtransaction", json!([old, true])).await.1;
+    assert_eq!(v["error"]["code"], -1, "{v}");
+
+    // A claim for a block that isn't on our chain proves nothing either way,
+    // so the other explorer's "unconfirmed" still stands.
+    let blocks = build_chain(3, 1);
+    let stale = fork(&blocks, 0, 1, 9);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let pending = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    for s in [&a, &b] {
+        s.with(|s| s.mempool.insert(pending.compute_txid(), pending.clone()));
+    }
+    a.with(|s| s.claim_confirmed_in = Some(stale[1].block_hash()));
+    let (node, _) = started_node(&[a, b], &blocks).await;
+    for _ in 0..2 {
+        let id = pending.compute_txid().to_string();
+        let v = rpc(&node, "getrawtransaction", json!([id, true])).await.1;
+        assert_eq!(v["result"]["txid"], id, "{v}");
+        assert!(v["result"].get("blockhash").is_none());
+    }
+}
+
+#[tokio::test]
+async fn test_accept_ignores_one_explorers_unconfirmed_spend() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let liar = FakeSource::honest("liar", &blocks);
+    // Unsigned, and only in the liar's mempool.
+    let fake = spend(&blocks[1].txdata[0], 0, 1, 99);
+    liar.with(|s| s.mempool.insert(fake.compute_txid(), fake.clone()));
+    let (node, _) = started_node(&[liar, a, b], &blocks).await;
+    let justice = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let v = node.test_accept(&tx_hex(&justice)).await.unwrap();
+    assert_eq!(v["allowed"], true, "{v}");
+}
+
+#[tokio::test]
+async fn test_accept_allows_an_rbf_replacement_of_our_own_broadcast() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    // LND's fee bump: same input, new txid. The explorers' mempool rules
+    // decide when we post it.
+    let mut bump = pair.tx.clone();
+    bump.output[0].value = bitcoin::Amount::from_sat(3000);
+    let v = pair.node.test_accept(&tx_hex(&bump)).await.unwrap();
+    assert_eq!(v["allowed"], true, "{v}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_explorers_unconfirmed_is_not_enough_to_call_a_tx_unconfirmed() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, _) = started_node(&[a.clone(), b], &blocks).await;
+    let tx = blocks[2].txdata[0].clone();
+    let txid = tx.compute_txid().to_string();
+    // A's index lags behind block 2 and still shows the tx as unconfirmed,
+    // and B, which would prove the block, is paused.
+    a.with(|s| {
+        s.visible = 1;
+        s.mempool.insert(tx.compute_txid(), tx.clone());
+    });
+    rpc(&node, "pausesource", json!(["b"])).await;
+    let v = rpc(&node, "getrawtransaction", json!([txid, true])).await.1;
+    assert_eq!(v["error"]["code"], -1, "{v}");
+
+    // Our own broadcast, with only one explorer left to ask.
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    rpc(&pair.node, "pausesource", json!(["bob"])).await;
+    let id = pair.tx.compute_txid().to_string();
+    let v = rpc(&pair.node, "getrawtransaction", json!([id, true]))
+        .await
+        .1;
+    assert_eq!(v["error"]["code"], -1, "{v}");
+}
+
+#[tokio::test]
+async fn test_accept_fetches_a_spender_only_once_its_confirmation_is_proven() {
+    let blocks = build_chain(4, 1);
+    let sources = ["a", "b", "c"].map(|n| FakeSource::honest(n, &blocks));
+    // An unconfirmed sweep of three outputs, in every explorer's mempool.
+    let mut sweep = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    for h in [2, 3] {
+        let mut input = sweep.input[0].clone();
+        input.previous_output.txid = blocks[h].txdata[0].compute_txid();
+        sweep.input.push(input);
+    }
+    for s in &sources {
+        s.with(|s| s.mempool.insert(sweep.compute_txid(), sweep.clone()));
+    }
+    let (node, _) = started_node(&sources, &blocks).await;
+    let lookups = || {
+        sources
+            .iter()
+            .map(|s| s.with(|s| s.raw_tx_calls + s.status_calls))
+            .sum::<usize>()
+    };
+    let before = lookups();
+    // LND's fee bump of the sweep.
+    let mut bump = sweep.clone();
+    bump.output[0].value = bitcoin::Amount::from_sat(3000);
+    let v = node.test_accept(&tx_hex(&bump)).await.unwrap();
+    assert_eq!(v["allowed"], true, "{v}");
+    assert_eq!(
+        lookups() - before,
+        3 * sources.len(),
+        "one status per input per explorer, no bytes"
+    );
+}
+
+#[tokio::test]
+async fn verified_bytes_come_back_when_every_status_lookup_fails() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    for s in [&pair.a, &pair.b] {
+        s.with(|s| s.fail = Some(SourceError::Transport("tor".into())));
+    }
+    let txid = pair.tx.compute_txid();
+    // Verbose callers need the block, so they hear "try again"...
+    let v = rpc(
+        &pair.node,
+        "getrawtransaction",
+        json!([txid.to_string(), true]),
+    )
+    .await
+    .1;
+    assert_eq!(v["error"]["code"], -1, "{v}");
+    // ...but the bytes of our own broadcast are ours to give.
+    assert_eq!(pair.node.get_raw_tx(txid).await.unwrap(), pair.tx);
+
+    // Someone else's tx: both explorers serve bytes but no status.
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, _) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let tx = blocks[2].txdata[0].clone();
+    let id = tx.compute_txid();
+    for s in [&a, &b] {
+        s.with(|s| s.missing_status = Some(id));
+    }
+    assert_eq!(node.get_tx(id).await.unwrap_err().code, -1);
+    let statuses = || a.with(|s| s.status_calls) + b.with(|s| s.status_calls);
+    let before = statuses();
+    assert_eq!(node.get_raw_tx(id).await.unwrap(), tx);
+    assert_eq!(statuses(), before, "no status lookups for bytes alone");
+}

@@ -4167,6 +4167,9 @@ impl Node {
     }
 
     /// Ask source `i` where `txid` confirmed, and check its merkle proof against our headers.
+    /// `Ok(None)`: as far as this source shows, it isn't confirmed on our chain
+    /// (unconfirmed, or in a block other than ours at that height). `Err`: it
+    /// didn't answer, or it claims a block we can't check yet.
     async fn verified_confirmation(
         &self,
         i: usize,
@@ -4174,6 +4177,14 @@ impl Node {
     ) -> Result<Option<(BlockHash, u32)>, ()> {
         let status = self.tx_status(i, txid).await.map_err(|_| ())?;
         if !status.confirmed {
+            return Ok(None);
+        }
+        if let (Some(height), Some(claimed)) = (status.block_height, status.block_hash)
+            && self
+                .read_chain()
+                .hash_at(height)
+                .is_some_and(|ours| ours != claimed)
+        {
             return Ok(None);
         }
         self.prove_tx_confirmation(i, txid, status).await.map(Some)
@@ -4261,60 +4272,96 @@ impl Node {
         }
     }
 
+    /// Our own broadcast's bytes, and its block once proven on our best chain.
+    fn pending_tx(&self, txid: Txid) -> Option<(Transaction, Option<(BlockHash, u32)>)> {
+        let (hex, proven) = {
+            let chain = self.read_chain();
+            let pending = lock(&self.pending);
+            let p = pending.get(&txid)?;
+            let proven = p.confirmation.as_ref().and_then(|c| {
+                chain
+                    .height_of(c)
+                    .filter(|_| chain.is_best(c))
+                    .map(|h| (*c, h))
+            });
+            (p.hex.clone(), proven)
+        };
+        let bytes = Vec::<u8>::from_hex(&hex).ok()?;
+        Some((verify_tx(&bytes, txid).ok()?, proven))
+    }
+
+    /// The first bytes from `order` that hash to `txid`. -5 only when two
+    /// sources say they don't know it; anything else is "try again".
+    async fn source_tx(&self, txid: Txid, order: &[usize]) -> Result<Transaction, RpcError> {
+        let mut not_found = 0;
+        for &i in order {
+            match self.call(i, |s| source_raw_tx(s, txid)).await {
+                Ok(raw) => {
+                    if let Some(tx) = self.check_source_tx(i, txid, &raw, true) {
+                        return Ok(tx);
+                    }
+                }
+                Err(SourceError::NotFound) => not_found += 1,
+                Err(_) => {}
+            }
+        }
+        Err(if not_found >= MIN_AGREEING {
+            RpcError::new(RPC_NOT_FOUND, "No such mempool or blockchain transaction")
+        } else {
+            RpcError::new(RPC_MISC_ERROR, "Transaction lookup failed; try again")
+        })
+    }
+
+    /// Verified bytes alone, for callers that don't need the block
+    /// (non-verbose `getrawtransaction`): no confirmation lookups, so a
+    /// failing status endpoint can't hide bytes we hold or can check.
+    pub async fn get_raw_tx(&self, txid: Txid) -> Result<Transaction, RpcError> {
+        if let Some((tx, _)) = self.pending_tx(txid) {
+            return Ok(tx);
+        }
+        self.source_tx(txid, &self.rotated()).await
+    }
+
     /// A verified transaction and, when proven, the best-chain block it's in.
+    /// LND takes "no block" and -5 as final, so we say unconfirmed only when
+    /// at least two sources said so and none failed, and -5 only when two
+    /// say they don't know it. Anything less answers "try again".
     pub async fn get_tx(
         &self,
         txid: Txid,
     ) -> Result<(Transaction, Option<(BlockHash, u32)>), RpcError> {
-        let ours = {
-            let chain = self.read_chain();
-            lock(&self.pending).get(&txid).map(|p| {
-                let proven = p.confirmation.as_ref().and_then(|c| {
-                    chain
-                        .height_of(c)
-                        .filter(|_| chain.is_best(c))
-                        .map(|h| (*c, h))
-                });
-                (p.hex.clone(), proven)
-            })
-        };
-        let mut tx_found = None;
+        let ours = self.pending_tx(txid);
+        if let Some((tx, Some(conf))) = ours {
+            return Ok((tx, Some(conf)));
+        }
         let our_broadcast = ours.is_some();
-        if let Some((hex, proven)) = ours
-            && let Ok(bytes) = Vec::<u8>::from_hex(&hex)
-            && let Ok(tx) = verify_tx(&bytes, txid)
-        {
-            if proven.is_some() {
-                return Ok((tx, proven));
-            }
-            tx_found = Some(tx);
-        }
-        for i in self.rotated() {
-            let tx = match &tx_found {
-                Some(tx) => tx.clone(),
-                None => match self.verified_source_tx(i, txid).await {
-                    Some(tx) => tx,
-                    None => continue,
-                },
-            };
-            tx_found = Some(tx.clone());
-            if let Ok(conf) = self.verified_confirmation(i, txid).await {
-                if our_broadcast && let Some((block, _)) = conf {
+        let order = self.rotated();
+        let tx = match ours {
+            Some((tx, _)) => tx,
+            None => self.source_tx(txid, &order).await?,
+        };
+        let mut unconfirmed = 0;
+        let mut unsure = false;
+        for i in order {
+            match self.verified_confirmation(i, txid).await {
+                Ok(Some((block, height))) if our_broadcast => {
                     if let Some(mined) = self.transaction_in_block(i, txid, block).await {
-                        return Ok((mined, conf));
+                        return Ok((mined, Some((block, height))));
                     }
-                    continue;
+                    unsure = true;
                 }
-                return Ok((tx, conf));
+                Ok(Some(conf)) => return Ok((tx, Some(conf))),
+                Ok(None) => unconfirmed += 1,
+                Err(()) => unsure = true,
             }
         }
-        match tx_found {
-            Some(tx) => Ok((tx, None)),
-            None => Err(RpcError::new(
-                RPC_NOT_FOUND,
-                "No such mempool or blockchain transaction",
-            )),
+        if unsure || unconfirmed < MIN_AGREEING {
+            return Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Transaction confirmation can't be checked yet; try again",
+            ));
         }
+        Ok((tx, None))
     }
 
     pub async fn mempool_entry(&self, txid: Txid) -> Result<Value, RpcError> {
@@ -4446,13 +4493,31 @@ impl Node {
                 Err(crate::proof::ProofError::SuspiciousSize) => SpendCheck::Unknown,
                 _ => SpendCheck::Disproven,
             },
-            Err(SourceError::NotFound) => SpendCheck::Disproven,
+            // Not found isn't a lie: a mempool spender can be replaced (RBF)
+            // or evicted between the outspend answer and this request.
             Err(_) => SpendCheck::Unknown,
         }
     }
 
+    /// Source `i` may vote "unspent" only if it has seen every block a spend
+    /// could be in: its latest tip is on our best chain, at ours or one below.
+    /// (A lagging source is always further behind than that.)
+    fn can_vote_unspent(&self, i: usize, tip: u32) -> bool {
+        let traced = {
+            let st = lock(&self.sources[i].state);
+            let current = st.usable(self.now())
+                && st.follows_us
+                && st.tip_height.is_some_and(|t| t.saturating_add(1) >= tip);
+            current.then_some(st.traced_tip).flatten()
+        };
+        // follows_us also holds for a known side branch, which may not
+        // have the block with the spend.
+        traced.is_some_and(|t| self.read_chain().is_best(&t))
+    }
+
     /// bitcoind's `gettxout`. "Spent" can be proven; "unspent" can't, so it
-    /// needs two sources agreeing and a proven confirmation, or we answer null.
+    /// needs two up-to-date sources agreeing, none of them failing to answer,
+    /// and a proven confirmation, or we answer null.
     pub async fn get_txout(&self, txid: Txid, vout: u32) -> Result<Option<Value>, RpcError> {
         let list = self.usable_list();
         let answers = join_all(
@@ -4463,6 +4528,7 @@ impl Node {
         let outpoint = OutPoint { txid, vout };
         let mut unspent_voters = Vec::new();
         let mut unsure = false;
+        let tip = self.read_chain().tip_height();
         for (&i, answer) in list.iter().zip(answers) {
             if self.paused(i, self.now()) {
                 continue;
@@ -4481,8 +4547,10 @@ impl Node {
                     },
                     None => unsure = true,
                 },
-                Ok(_) => unspent_voters.push(i),
-                Err(_) => {}
+                Ok(_) if self.can_vote_unspent(i, tip) => unspent_voters.push(i),
+                // An up-to-date source that didn't answer might know of a spend.
+                Err(_) if self.can_vote_unspent(i, tip) => unsure = true,
+                _ => {}
             }
         }
         if unsure || unspent_voters.len() < MIN_AGREEING {
@@ -4494,9 +4562,12 @@ impl Node {
         let Some(out) = tx.output.get(vout as usize) else {
             return Ok(None);
         };
+        // get_tx can catch a voter lying (marked bad), and a voter can be
+        // paused or fall behind meanwhile: count only those still eligible.
+        let tip = self.read_chain().tip_height();
         if unspent_voters
             .iter()
-            .filter(|&&i| !self.paused(i, self.now()))
+            .filter(|&&i| self.can_vote_unspent(i, tip))
             .count()
             < MIN_AGREEING
         {
@@ -4524,8 +4595,9 @@ impl Node {
     }
 
     /// bitcoind's `testmempoolaccept`, for one transaction, from local checks:
-    /// it decodes, isn't a coinbase, and none of its inputs is proven spent by
-    /// another transaction. LND needs this to answer before it will publish.
+    /// it decodes, isn't a coinbase, and none of its inputs is spent by another
+    /// transaction proven confirmed on our best chain. LND needs this to answer
+    /// before it will publish, and it never publishes after "missing inputs".
     pub async fn test_accept(&self, hex: &str) -> Result<Value, RpcError> {
         let bytes = Vec::<u8>::from_hex(hex.trim())
             .map_err(|_| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
@@ -4568,7 +4640,14 @@ impl Node {
                     if spender == txid {
                         return reject("txn-already-in-mempool");
                     }
-                    if let SpendCheck::Proven = self.check_spend(i, spender, prev).await {
+                    // A spend still in a mempool (an RBF bump, or one explorer's
+                    // made-up transaction) is for the explorers' own mempool
+                    // rules to judge when we post. Its status comes first, so
+                    // a fee bump's unconfirmed spender costs one request, not two.
+                    if let Ok(Some((block, height))) = self.verified_confirmation(i, spender).await
+                        && self.read_chain().hash_at(height) == Some(block)
+                        && let SpendCheck::Proven = self.check_spend(i, spender, prev).await
+                    {
                         return reject("bad-txns-inputs-missingorspent");
                     }
                 }

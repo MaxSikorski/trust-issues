@@ -5,8 +5,10 @@
 # sits on `backend` and on the publishing bridge, holds no secrets, and only
 # relays TCP 50001 to 172.31.250.243:50001.
 #
-# Same pinning as docker/tor/Dockerfile: the Debian base by digest, packages
-# from a dated snapshot, socat at an exact version. Bump them together.
+# The same pinning pattern as docker/tor/Dockerfile: the Debian base by digest,
+# packages from a dated snapshot, socat at an exact version. Bump them together.
+# (The Tor image moved to trixie on 2026-12-09 for OpenSSL 3.5; this one stays
+# on bookworm.)
 
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 

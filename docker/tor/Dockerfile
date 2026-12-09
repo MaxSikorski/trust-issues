@@ -36,8 +36,13 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources \
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
     tor=0.4.9.15-0+deb13u1 libssl3t64=3.5.10-1~deb13u1 \
- && dpkg-query -W -f='${Version}\n' libssl3t64 | grep -q '^3\.[5-9]' \
+ && dpkg-query -W -f='${Version}\n' libssl3t64 | grep -qE '^3\.([5-9]|[1-9][0-9]+)\.' \
  && rm -rf /var/lib/apt/lists/*
+# Existing Tor data folders are owned by debian-tor as 100:101 (the wallet setup
+# in examples/compose.override.example.yaml chowns to that). Bookworm's and trixie's
+# packages both create it so; fail the build if a later package ever doesn't,
+# instead of leaving a Linux install unable to read its onion keys.
+RUN [ "$(id -u debian-tor):$(id -g debian-tor)" = "100:101" ]
 
 COPY torrc /etc/tor/torrc
 COPY healthcheck.sh /usr/local/bin/healthcheck.sh

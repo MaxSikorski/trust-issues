@@ -3,16 +3,23 @@
 //! No wallet calls exist at all.
 
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::body::Body;
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::{IncomingStream, Listener};
 use base64::Engine;
 use bitcoin::address::AddressType;
 use bitcoin::block::Header;
@@ -21,6 +28,9 @@ use bitcoin::hashes::{Hash, cmp::fixed_time_eq, sha256};
 use bitcoin::hex::DisplayHex;
 use bitcoin::{Address, Block, BlockHash, Network, Transaction, Txid};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, Sleep};
 use tracing::{debug, warn};
 
 use crate::fees;
@@ -113,11 +123,212 @@ pub fn router_with_peer_networks(
         .route("/", post(handle_rpc))
         .route("/status", get(handle_status))
         .route("/health", get(handle_health))
+        .layer(middleware::from_fn(mark_busy))
         .with_state(AppState {
             node,
             auth: Arc::new(auth.into()),
             peer_networks: peer_networks.into(),
         })
+}
+
+/// Bitcoin Core's `-rpcservertimeout` default. A connection with no request
+/// being answered gets this long to send its next request in full, and a
+/// request body this long to arrive. An answer that takes longer (a
+/// broadcast can take a minute) is never cut.
+pub const RPC_IDLE_SECS: u64 = 30;
+
+/// Connections served at once. More wait to be accepted until one closes.
+/// LND, Core Lightning and LDK use a handful at most.
+pub const RPC_MAX_CONNECTIONS: usize = 64;
+
+/// The largest request body read (axum's own default limit).
+const MAX_BODY_BYTES: usize = 2 << 20;
+
+/// Serve the router on `listener` with the limits above, until `shutdown`.
+pub async fn serve<L>(
+    listener: L,
+    app: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()>
+where
+    L: Listener,
+    L::Addr: std::fmt::Debug,
+{
+    let listener = Limited {
+        inner: listener,
+        slots: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
+    };
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<ConnectionClock>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+}
+
+/// A listener that holds one of [`RPC_MAX_CONNECTIONS`] slots per connection.
+struct Limited<L> {
+    inner: L,
+    slots: Arc<Semaphore>,
+}
+
+impl<L: Listener> Listener for Limited<L> {
+    type Io = Connection<L::Io>;
+    type Addr = L::Addr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
+        let (io, addr) = self.inner.accept().await;
+        let clock = ConnectionClock(Arc::new(ClockState {
+            busy: AtomicBool::new(false),
+            idle_since: Mutex::new(Instant::now()),
+        }));
+        let deadline = Box::pin(tokio::time::sleep_until(clock.deadline()));
+        let io = Connection {
+            io,
+            clock,
+            deadline,
+            _slot: slot,
+        };
+        (io, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// When a connection last finished something, and whether a request on it
+/// is being answered right now. Requests see it through `ConnectInfo`.
+#[derive(Clone, Debug)]
+struct ConnectionClock(Arc<ClockState>);
+
+#[derive(Debug)]
+struct ClockState {
+    busy: AtomicBool,
+    idle_since: Mutex<Instant>,
+}
+
+impl ConnectionClock {
+    fn touch(&self) {
+        *self.0.idle_since.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn deadline(&self) -> Instant {
+        *self.0.idle_since.lock().unwrap_or_else(|e| e.into_inner())
+            + Duration::from_secs(RPC_IDLE_SECS)
+    }
+}
+
+impl<L: Listener> Connected<IncomingStream<'_, Limited<L>>> for ConnectionClock {
+    fn connect_info(stream: IncomingStream<'_, Limited<L>>) -> Self {
+        stream.io().clock.clone()
+    }
+}
+
+/// Marks the connection busy while its request is answered.
+struct Busy(ConnectionClock);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.0.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn mark_busy(request: Request, next: Next) -> Response {
+    let _busy = request
+        .extensions()
+        .get::<ConnectInfo<ConnectionClock>>()
+        .map(|ConnectInfo(clock)| {
+            clock.0.busy.store(true, Ordering::SeqCst);
+            Busy(clock.clone())
+        });
+    next.run(request).await
+}
+
+/// One connection. Reads never move its deadline, so a request head sent a
+/// byte at a time still has to finish in time. Writes do: they're our
+/// answer going out.
+struct Connection<Io> {
+    io: Io,
+    clock: ConnectionClock,
+    deadline: Pin<Box<Sleep>>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl<Io> Connection<Io> {
+    /// An error once an idle connection's time is up. Until then it arms the
+    /// timer, so the server hears about it even if the peer stays silent.
+    fn check_idle(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
+        if self.clock.0.busy.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let deadline = self.clock.deadline();
+        if self.deadline.deadline() != deadline {
+            self.deadline.as_mut().reset(deadline);
+        }
+        match self.deadline.as_mut().poll(cx) {
+            Poll::Ready(()) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "idle RPC connection",
+            )),
+            Poll::Pending => Ok(()),
+        }
+    }
+}
+
+impl<Io: AsyncRead + Unpin> AsyncRead for Connection<Io> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.io).poll_read(cx, buf) {
+            Poll::Pending => {
+                this.check_idle(cx)?;
+                Poll::Pending
+            }
+            ready => ready,
+        }
+    }
+}
+
+impl<Io: AsyncWrite + Unpin> AsyncWrite for Connection<Io> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.io).poll_write(cx, data) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    this.clock.touch();
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Pending => {
+                this.check_idle(cx)?;
+                Poll::Pending
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 fn unauthorized() -> Response {
@@ -161,7 +372,8 @@ impl Drop for StopAfterReply {
     }
 }
 
-async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+    // The login is in the headers: check it before reading any of the body.
     let Some(pair) = basic_credentials(&headers) else {
         return unauthorized();
     };
@@ -169,6 +381,12 @@ async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
         s.node.record_rpc_login_failure();
         return unauthorized();
     }
+    let read = axum::body::to_bytes(body, MAX_BODY_BYTES);
+    let body = match tokio::time::timeout(Duration::from_secs(RPC_IDLE_SECS), read).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
     let mut stop = StopAfterReply {
         node: s.node,
         requested: false,

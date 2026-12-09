@@ -482,7 +482,10 @@ fn two_sources_with_one_name_are_refused() {
         ..Overrides::default()
     };
     let err = load_config(Some("network = \"regtest\"\n"), &o).unwrap_err();
-    assert!(err.to_string().contains("two sources are named \"x\""), "{err}");
+    assert!(
+        err.to_string().contains("two sources are named \"x\""),
+        "{err}"
+    );
     let o = Overrides {
         sources: Some("x=http://127.0.0.1:3002,y=http://127.0.0.1:3003".into()),
         ..Overrides::default()
@@ -527,5 +530,9 @@ fn an_onion_is_one_explorer_whatever_its_subdomain_or_port() {
         ..Overrides::default()
     };
     let cfg = load_config(Some("network = \"signet\"\n"), &o).unwrap();
-    assert_eq!(cfg.sources.len(), 2, "two different onions are two explorers");
+    assert_eq!(
+        cfg.sources.len(),
+        2,
+        "two different onions are two explorers"
+    );
 }

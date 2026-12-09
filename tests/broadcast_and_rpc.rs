@@ -4111,7 +4111,16 @@ async fn an_empty_fixed_password_is_no_login_at_all() {
 async fn pausesource_takes_minutes_as_text_the_way_bitcoin_cli_sends_them() {
     // bitcoin-cli doesn't know our method, so it sends every argument as text.
     let pair = RelayPair::new().await;
-    for bad in ["0", "1441", "-1", "1.5", "", " 5", "five", "18446744073709551616"] {
+    for bad in [
+        "0",
+        "1441",
+        "-1",
+        "1.5",
+        "",
+        " 5",
+        "five",
+        "18446744073709551616",
+    ] {
         let (_, reply) = rpc(&pair.node, "pausesource", json!(["alice", bad])).await;
         assert_eq!(reply["error"]["code"], -8, "{bad:?}");
     }
@@ -4140,7 +4149,10 @@ async fn lnds_getinfo_probe_gets_method_not_found_without_a_warning() {
     assert!(!sink.text().contains("WARN"), "{}", sink.text());
     assert!(unsupported_list(&node).is_empty());
     rpc(&node, "nope_after_getinfo", json!([])).await;
-    assert!(sink.text().contains("WARN"), "other unknown methods still warn");
+    assert!(
+        sink.text().contains("WARN"),
+        "other unknown methods still warn"
+    );
     assert_eq!(unsupported_list(&node), vec!["nope_after_getinfo"]);
 }
 
@@ -4196,4 +4208,244 @@ async fn getpeerinfo_has_every_field_bitcoin_cores_readers_expect() {
     .await;
     assert_eq!(v["result"][0]["network"], "onion");
     assert_eq!(v["result"][1]["network"], "not_publicly_routable");
+}
+
+// ---------- the HTTP server's own limits ----------
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_login_is_refused_before_the_body_is_read() {
+    use axum::body::{Body, Bytes};
+    use axum::http::{Request, header};
+    use futures::StreamExt;
+    use tower::ServiceExt;
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let app = router(
+        node,
+        Auth {
+            cookie_password: "c00k1e".into(),
+            user: None,
+            password: None,
+        },
+    );
+    let first = futures::stream::once(async {
+        Ok::<_, std::convert::Infallible>(Bytes::from(vec![b' '; 1 << 20]))
+    });
+    let body = Body::from_stream(first.chain(futures::stream::pending()));
+    let req = Request::post("/")
+        .header(header::CONTENT_LENGTH, 2_000_000)
+        .body(body)
+        .unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), app.oneshot(req))
+        .await
+        .expect("401 without waiting for the body")
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 401);
+}
+
+/// A listener for `rpc::serve` whose connections are in-memory pipes, so the
+/// server's timers can run on tokio's paused clock.
+struct PipeListener(tokio::sync::mpsc::UnboundedReceiver<tokio::io::DuplexStream>);
+
+impl axum::serve::Listener for PipeListener {
+    type Io = tokio::io::DuplexStream;
+    type Addr = ();
+
+    async fn accept(&mut self) -> (Self::Io, ()) {
+        match self.0.recv().await {
+            Some(io) => (io, ()),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PipeServer(tokio::sync::mpsc::UnboundedSender<tokio::io::DuplexStream>);
+
+impl PipeServer {
+    fn start(node: Arc<Node>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = router(
+            node,
+            Auth {
+                cookie_password: "c00k1e".into(),
+                user: None,
+                password: None,
+            },
+        );
+        tokio::spawn(trust_issues::rpc::serve(
+            PipeListener(rx),
+            app,
+            std::future::pending(),
+        ));
+        Self(tx)
+    }
+
+    fn connect(&self) -> tokio::io::DuplexStream {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        self.0.send(server).unwrap();
+        client
+    }
+}
+
+fn http_post(body: &str, length: usize) -> String {
+    format!(
+        "POST / HTTP/1.1\r\nHost: t\r\nAuthorization: {}\r\nContent-Length: {length}\r\n\r\n{body}",
+        http::basic(b"__cookie__:c00k1e")
+    )
+}
+
+/// One HTTP reply (status line and body), or `None` if the server closed the
+/// connection first.
+async fn http_reply(conn: &mut tokio::io::DuplexStream) -> Option<(u16, String)> {
+    use tokio::io::AsyncReadExt;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&got).to_string();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length: usize = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|n| n.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            if body.len() >= length {
+                let status = head[9..12].parse().unwrap();
+                return Some((status, body.to_string()));
+            }
+        }
+        match conn.read(&mut buf).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+const COUNT_CALL: &str = r#"{"id":1,"method":"getblockcount"}"#;
+
+#[tokio::test(start_paused = true)]
+async fn idle_and_trickling_connections_are_closed_after_30_seconds() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::Instant;
+    use trust_issues::rpc::RPC_IDLE_SECS;
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let server = PipeServer::start(node);
+
+    // A request head sent one line every 10 seconds never finishes in time.
+    let start = Instant::now();
+    let (mut read, mut write) = tokio::io::split(server.connect());
+    tokio::spawn(async move {
+        write.write_all(b"POST / HTTP/1.1\r\n").await?;
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            write.write_all(b"X-Slow: 1\r\n").await?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, std::io::Error>(())
+    });
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::io::AsyncReadExt::read(&mut read, &mut buf),
+    )
+    .await
+    .expect("the server closes a trickling connection");
+    assert!(matches!(n, Ok(0) | Err(_)));
+    assert_eq!(start.elapsed().as_secs(), RPC_IDLE_SECS);
+
+    // A kept-alive connection gets 30 seconds for its next request.
+    let mut conn = server.connect();
+    conn.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    let (status, body) = http_reply(&mut conn).await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let answered = Instant::now();
+    tokio::time::sleep(Duration::from_secs(RPC_IDLE_SECS - 1)).await;
+    conn.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(http_reply(&mut conn).await.unwrap().0, 200);
+    let again = Instant::now();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(120), http_reply(&mut conn))
+            .await
+            .expect("closed when idle")
+            .is_none()
+    );
+    assert_eq!(again.duration_since(answered).as_secs(), RPC_IDLE_SECS - 1);
+    assert_eq!(again.elapsed().as_secs(), RPC_IDLE_SECS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_body_gets_408_but_a_slow_answer_is_not_cut() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::Instant;
+    let pair = RelayPair::new().await;
+    let server = PipeServer::start(pair.node.clone());
+
+    // A logged-in client that stops sending its body.
+    let start = Instant::now();
+    let mut conn = server.connect();
+    conn.write_all(http_post("{\"id\":1,", 100).as_bytes())
+        .await
+        .unwrap();
+    let (status, _) = tokio::time::timeout(Duration::from_secs(120), http_reply(&mut conn))
+        .await
+        .expect("an answer for a stalled body")
+        .unwrap();
+    assert_eq!((status, start.elapsed().as_secs()), (408, 30));
+
+    // A broadcast that takes 40 seconds still gets its answer.
+    for s in [&pair.a, &pair.b] {
+        s.with(|st| st.request_delay = Some(Duration::from_secs(40)));
+    }
+    let call =
+        json!({"id": 2, "method": "sendrawtransaction", "params": [tx_hex(&pair.tx)]}).to_string();
+    let start = Instant::now();
+    let mut conn = server.connect();
+    conn.write_all(http_post(&call, call.len()).as_bytes())
+        .await
+        .unwrap();
+    let (status, body) = http_reply(&mut conn).await.expect("not cut while working");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&pair.tx.compute_txid().to_string()), "{body}");
+    assert!(start.elapsed().as_secs() >= 40);
+}
+
+#[tokio::test(start_paused = true)]
+async fn connections_beyond_the_cap_wait_for_a_free_slot() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::Instant;
+    use trust_issues::rpc::{RPC_IDLE_SECS, RPC_MAX_CONNECTIONS};
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let server = PipeServer::start(node);
+    let start = Instant::now();
+    let idle: Vec<_> = (0..RPC_MAX_CONNECTIONS - 1)
+        .map(|_| server.connect())
+        .collect();
+    // The last free slot answers at once.
+    let mut conn = server.connect();
+    conn.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(http_reply(&mut conn).await.unwrap().0, 200);
+    assert_eq!(start.elapsed().as_secs(), 0);
+    // One more waits until the idle ones are closed.
+    let mut extra = server.connect();
+    extra
+        .write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(http_reply(&mut extra).await.unwrap().0, 200);
+    assert_eq!(start.elapsed().as_secs(), RPC_IDLE_SECS);
+    drop((idle, conn));
 }

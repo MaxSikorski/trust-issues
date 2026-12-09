@@ -822,15 +822,14 @@ async fn main() -> Result<()> {
         status_line(&node)
     ));
     let shutdown_node = node.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal(&shutdown_node).await;
-            if let Some(task) = electrum {
-                task.abort();
-                let _ = task.await;
-            }
-        })
-        .await?;
+    trust_issues::rpc::serve(listener, app, async move {
+        shutdown_signal(&shutdown_node).await;
+        if let Some(task) = electrum {
+            task.abort();
+            let _ = task.await;
+        }
+    })
+    .await?;
     drain_and_save(&node, &cfg.data_dir, &on_disk).await
 }
 

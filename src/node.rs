@@ -114,6 +114,9 @@ const BROADCAST_EARLY_ANSWER_SECS: u64 = 55;
 const MAX_BROADCAST_DRAINS: u32 = 16;
 const BROADCAST_WATCH_DEPTH: u32 = 6;
 const BROADCAST_SCAN_INTERVAL: Duration = Duration::from_secs(15);
+/// The most requests one follow-up spends on one source looking for a mined
+/// conflict (see [`Node::confirmed_conflict`]).
+const CONFLICT_LOOKUPS_PER_CHECK: usize = 8;
 #[cfg(feature = "server")]
 const RECENT_BLOCKS: u32 = 6;
 pub const BLOCK_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -553,9 +556,24 @@ struct BroadcastPosts {
     // entry's outstanding callers still agree on the newest accepted submission.
     last_submission: AtomicU64,
     sources: Mutex<HashMap<(usize, Arc<str>), InFlightPost>>,
-    // The tip at which each source last looked for a mined conflict.
-    conflict_tips: Mutex<HashMap<usize, BlockHash>>,
+    // How far each source has got looking for a mined conflict.
+    conflict_scans: Mutex<HashMap<usize, ConflictScan>>,
 }
+
+/// Source `i`'s search of our inputs for a mined conflict. One can only
+/// appear with a new block, so each tip needs every input looked at once.
+#[derive(Clone, Copy)]
+struct ConflictScan {
+    tip: BlockHash,
+    // The next input to look at, wrapping around.
+    next: usize,
+    // How many inputs got an answer at `tip`.
+    answered: usize,
+}
+
+/// A conflict lookup that got no answer (a failed circuit, a 5xx, the
+/// budget spent): look at that input again on the next check.
+struct Unanswered;
 
 #[derive(Default)]
 struct PostSlot {
@@ -583,7 +601,8 @@ struct BroadcastServer {
 
 // One explicit send's POSTs. A client that hangs up (LDK Node gives a
 // broadcast 5 s) makes the RPC server drop its call. The POSTs still
-// outstanding then carry on in a drain, which also starts the watch.
+// outstanding then carry on in a drain, which starts the watch as soon as
+// one explorer has taken it.
 #[cfg(feature = "server")]
 struct Fanout {
     node: Arc<Node>,
@@ -617,8 +636,21 @@ impl Drop for Fanout {
         let (submission, watched) = (self.submission, self.watched);
         info!(%txid, outstanding = pending.len(), "broadcast caller went away; finishing the send");
         let drain = async move {
-            while let Some(answer) = pending.next().await {
+            // Watch it as soon as one explorer has taken it, as a send past
+            // its deadline does: a shutdown while slower explorers are still
+            // answering then saves it.
+            let took = |p: &CompletedPost| {
+                matches!(p.answer, PostAnswer::Accepted) && node.can_broadcast(p.source, node.now())
+            };
+            let mut taken = answers.iter().any(took);
+            while !taken && let Some(answer) = pending.next().await {
+                taken = took(&answer);
                 answers.push(answer);
+            }
+            if taken {
+                let _ = node.watch_broadcast(txid, hex, posts, submission, watched);
+                while pending.next().await.is_some() {}
+                return;
             }
             answers.sort_unstable_by_key(|p| p.source);
             let sends = node.count_broadcast_answers(answers);
@@ -733,10 +765,29 @@ impl BroadcastPosts {
             })
     }
 
-    /// Whether source `i` hasn't looked for a mined conflict at `tip` yet.
-    /// One can only appear with a new block, so once per tip is enough.
-    fn conflict_lookup_due(&self, i: usize, tip: BlockHash) -> bool {
-        lock(&self.conflict_tips).insert(i, tip) != Some(tip)
+    /// Where source `i` picks up looking for a mined conflict at `tip`, and
+    /// how many of the transaction's `inputs` it still has to look at there.
+    fn conflict_scan(&self, i: usize, tip: BlockHash, inputs: usize) -> (usize, usize) {
+        match lock(&self.conflict_scans).get(&i) {
+            Some(scan) if scan.tip == tip => (scan.next, inputs.saturating_sub(scan.answered)),
+            Some(scan) => (scan.next, inputs),
+            None => (0, inputs),
+        }
+    }
+
+    fn conflict_scanned(&self, i: usize, tip: BlockHash, next: usize, answered: usize) {
+        let mut scans = lock(&self.conflict_scans);
+        let scan = scans.entry(i).or_insert(ConflictScan {
+            tip,
+            next,
+            answered: 0,
+        });
+        if scan.tip != tip {
+            scan.tip = tip;
+            scan.answered = 0;
+        }
+        scan.next = next;
+        scan.answered += answered;
     }
 }
 
@@ -1063,6 +1114,8 @@ enum Reprove {
 enum BlockDispatch<'a> {
     Ordinary,
     Old(&'a OldBlockDeadline),
+    // A broadcast follow-up's own circuit (see [`Node::call_on`]).
+    Isolated(&'a Arc<dyn Source>),
     #[cfg(feature = "server")]
     Electrum(Arc<dyn Source>),
 }
@@ -2354,8 +2407,18 @@ impl Node {
                 c.best_headers(),
             )
         };
-        let pending = lock(&self.pending)
+        // Retired broadcasts are saved as pending ones: after a restart the
+        // follow-up proves their conflict again, or sends them again if a
+        // reorg took it away while we were down.
+        let pending = lock(&self.pending);
+        let replaced = lock(&self.replaced_broadcasts);
+        let retired = replaced
             .iter()
+            .filter(|(txid, _)| !pending.contains_key(*txid))
+            .map(|(txid, (_, p))| (txid, p));
+        let pending = pending
+            .iter()
+            .chain(retired)
             .filter_map(|(txid, p)| {
                 Some(crate::state::SavedBroadcast {
                     txid: *txid,
@@ -2389,7 +2452,10 @@ impl Node {
             chain.walked_len().hash(&mut c);
         }
         let mut b = std::collections::hash_map::DefaultHasher::new();
-        for (txid, p) in lock(&self.pending).iter() {
+        let pending = lock(&self.pending);
+        let replaced = lock(&self.replaced_broadcasts);
+        let retired = replaced.iter().map(|(txid, (_, p))| (txid, p));
+        for (txid, p) in pending.iter().chain(retired) {
             txid.hash(&mut b);
             p.hex.hash(&mut b);
             p.first_sent.hash(&mut b);
@@ -3691,11 +3757,22 @@ impl Node {
     /// block, not the copy: the body is proven against the header first,
     /// and the solution is inside the coinbase the header commits to.
     async fn fetch_block_from(&self, i: usize, hash: BlockHash) -> Fetched {
+        self.fetch_block_via(i, hash, BlockDispatch::Ordinary).await
+    }
+
+    /// [`Node::fetch_block_from`], with the download sent as `dispatch` says.
+    async fn fetch_block_via(
+        &self,
+        i: usize,
+        hash: BlockHash,
+        dispatch: BlockDispatch<'_>,
+    ) -> Fetched {
         let entry = InFlightEntry::join(&self.in_flight, hash);
         let slot = entry.slot();
         let _turn = slot.turn(false).await;
         let attempt = lock(&slot.progress).register(slot, i);
-        self.fetch_block_once(i, hash, None, &attempt.started).await
+        self.fetch_block_once(i, hash, dispatch, &attempt.started)
+            .await
     }
 
     /// Electrum's download turn: only on a source with no download running,
@@ -3742,7 +3819,7 @@ impl Node {
         &self,
         i: usize,
         hash: BlockHash,
-        deadline: Option<&OldBlockDeadline>,
+        dispatch: BlockDispatch<'_>,
         started: &AtomicBool,
     ) -> Fetched {
         if let Some(fetched) = self.cached_block(hash) {
@@ -3752,7 +3829,6 @@ impl Node {
         if let Some(fetched) = self.cached_block(hash) {
             return fetched;
         }
-        let dispatch = deadline.map_or(BlockDispatch::Ordinary, BlockDispatch::Old);
         self.download_block(i, hash, dispatch, started).await
     }
 
@@ -3779,6 +3855,7 @@ impl Node {
         let reply = match dispatch {
             BlockDispatch::Old(deadline) => deadline.call(self, i, download).await,
             BlockDispatch::Ordinary => self.call(i, download).await,
+            BlockDispatch::Isolated(session) => self.call_on(i, session, download).await,
             #[cfg(feature = "server")]
             BlockDispatch::Electrum(session) => {
                 self.dispatched(i, Some(session), RequestKind::Lookup, download)
@@ -4229,8 +4306,13 @@ impl Node {
                     let attempt = progress.register(slot, i);
                     active.push(async move {
                         let _turn = slot.turn(overlapping).await;
-                        self.fetch_block_once(i, hash, Some(deadline), &attempt.started)
-                            .await
+                        self.fetch_block_once(
+                            i,
+                            hash,
+                            BlockDispatch::Old(deadline),
+                            &attempt.started,
+                        )
+                        .await
                     });
                     continue;
                 }
@@ -4391,7 +4473,7 @@ impl Node {
             tx_found = Some(tx.clone());
             if let Ok(conf) = self.verified_confirmation(i, txid).await {
                 if our_broadcast && let Some((block, _)) = conf {
-                    if let Some(mined) = self.transaction_in_block(i, txid, block).await {
+                    if let Some(mined) = self.transaction_in_block(i, txid, block, None).await {
                         return Ok((mined, conf));
                     }
                     continue;
@@ -4528,8 +4610,22 @@ impl Node {
         Some(bitcoin::Amount::from_sat(input.checked_sub(output)?))
     }
 
-    async fn check_spend(&self, i: usize, spender: Txid, outpoint: OutPoint) -> SpendCheck {
-        match self.call(i, |s| source_raw_tx(s, spender)).await {
+    /// On `session` when given (see [`Node::call_on`]), else on the polling circuit.
+    async fn check_spend(
+        &self,
+        i: usize,
+        spender: Txid,
+        outpoint: OutPoint,
+        session: Option<&Arc<dyn Source>>,
+    ) -> SpendCheck {
+        let raw = match session {
+            Some(session) => {
+                self.call_on(i, session, |s| source_raw_tx(s, spender))
+                    .await
+            }
+            None => self.call(i, |s| source_raw_tx(s, spender)).await,
+        };
+        match raw {
             Ok(raw) => match verify_tx(&raw, spender) {
                 Ok(tx) if tx.input.iter().any(|inp| inp.previous_output == outpoint) => {
                     SpendCheck::Proven
@@ -4560,7 +4656,7 @@ impl Node {
             }
             match answer {
                 Ok(o) if o.spent => match o.txid {
-                    Some(spender) => match self.check_spend(i, spender, outpoint).await {
+                    Some(spender) => match self.check_spend(i, spender, outpoint, None).await {
                         SpendCheck::Proven => return Ok(None),
                         SpendCheck::Disproven => self.mark_bad(
                             i,
@@ -4643,14 +4739,22 @@ impl Node {
                 "txn-already-in-mempool"
             });
         }
+        // LND asks just before it publishes: these lookups get circuits of
+        // their own, like the POSTs, so they can't tie the transaction to a
+        // source's polling.
+        let sessions: Vec<_> = self
+            .usable_list()
+            .into_iter()
+            .filter_map(|i| Some((i, self.sources[i].source.clone().history_session().ok()?)))
+            .collect();
         for inp in &tx.input {
             let prev = inp.previous_output;
-            for i in self.usable_list() {
+            for (i, session) in &sessions {
+                let i = *i;
                 let Ok(o) = self
-                    .call(
-                        i,
-                        move |s| async move { s.outspend(prev.txid, prev.vout).await },
-                    )
+                    .call_on(i, session, move |s| async move {
+                        s.outspend(prev.txid, prev.vout).await
+                    })
                     .await
                 else {
                     continue;
@@ -4659,7 +4763,9 @@ impl Node {
                     if spender == txid {
                         return reject("txn-already-in-mempool");
                     }
-                    if let SpendCheck::Proven = self.check_spend(i, spender, prev).await {
+                    if let SpendCheck::Proven =
+                        self.check_spend(i, spender, prev, Some(session)).await
+                    {
                         return reject("bad-txns-inputs-missingorspent");
                     }
                 }
@@ -4907,9 +5013,11 @@ impl Node {
 
     /// Our broadcasts that a newer one of ours replaced (RBF) or
     /// double-spent: another entry, confirmed or sent later, spends one of
-    /// their inputs. They're still followed and re-sent, because an
-    /// explorer may have refused the newer one, but their absence raises no
-    /// alarm and they aren't listed as in our mempool.
+    /// their inputs. Our broadcasts that spend their outputs go with them:
+    /// they can't confirm unless the replaced one does. They're still
+    /// followed and re-sent, because an explorer may have refused the newer
+    /// one, but their absence raises no alarm and they aren't listed as in
+    /// our mempool.
     fn superseded(pending: &BTreeMap<Txid, Pending>) -> BTreeSet<Txid> {
         let mut newest = HashMap::new();
         let inputs: Vec<_> = pending
@@ -4924,18 +5032,32 @@ impl Node {
                 (txid, inputs)
             })
             .collect();
-        inputs
-            .into_iter()
+        let mut superseded: BTreeSet<Txid> = inputs
+            .iter()
             .filter(|(txid, inputs)| inputs.iter().any(|o| newest[o].3 != *txid))
-            .map(|(txid, _)| txid)
-            .collect()
+            .map(|(txid, _)| *txid)
+            .collect();
+        loop {
+            let children: Vec<Txid> = inputs
+                .iter()
+                .filter(|(txid, inputs)| {
+                    !superseded.contains(txid)
+                        && inputs.iter().any(|o| superseded.contains(&o.txid))
+                })
+                .map(|(txid, _)| *txid)
+                .collect();
+            if children.is_empty() {
+                return superseded;
+            }
+            superseded.extend(children);
+        }
     }
 
     /// Stop following a broadcast that `by` replaced or double-spent in
     /// best-chain block `block`, and our broadcasts that spend its outputs:
     /// none of them can confirm while that block stands. No more re-sends
-    /// and no not-seen alarm. They're kept aside until the block is
-    /// [`BROADCAST_WATCH_DEPTH`] deep: a reorg that drops it brings them
+    /// and no not-seen alarm. They're kept aside (and saved) until the block
+    /// is [`BROADCAST_WATCH_DEPTH`] deep: a reorg that drops it brings them
     /// back (see [`Node::restore_replaced_broadcasts`]).
     fn retire_broadcast(
         &self,
@@ -5397,14 +5519,17 @@ impl Node {
     }
 
     /// A txid proof alone cannot identify the mined witness. Take the bytes
-    /// we will report and resend from the witness-verified block.
+    /// we will report and resend from the witness-verified block, fetched on
+    /// `session` when given (a follow-up's own circuit).
     async fn transaction_in_block(
         &self,
         i: usize,
         txid: Txid,
         block: BlockHash,
+        session: Option<&Arc<dyn Source>>,
     ) -> Option<Transaction> {
-        let Fetched::Verified(raw) = self.fetch_block_from(i, block).await else {
+        let dispatch = session.map_or(BlockDispatch::Ordinary, BlockDispatch::Isolated);
+        let Fetched::Verified(raw) = self.fetch_block_via(i, block, dispatch).await else {
             return None;
         };
         deserialize::<bitcoin::Block>(&raw)
@@ -5523,7 +5648,9 @@ impl Node {
                     && self.read_chain().is_best(&block)
                     && let Ok(raw) = Vec::<u8>::from_hex(hex)
                     && verify_tx(&raw, txid).is_ok()
-                    && let Some(tx) = self.transaction_in_block(i, txid, block).await
+                    && let Some(tx) = self
+                        .transaction_in_block(i, txid, block, Some(&session))
+                        .await
                 {
                     self.record_confirmation(txid, generation, block, tx);
                     return Some(BroadcastSighting::Held {
@@ -5572,10 +5699,8 @@ impl Node {
                     && sends.answered.contains(&i)
                     // Only "missing or spent inputs" can mean a mined conflict.
                     && sends.errors.iter().any(|e| e.code == RPC_VERIFY_ERROR)
-                    && self.is_ready()
-                    && posts.conflict_lookup_due(i, self.read_chain().tip_hash())
                     && let Some((spender, block)) =
-                        self.confirmed_conflict(i, &session, txid, hex).await
+                        self.confirmed_conflict(i, &session, txid, hex, posts).await
                 {
                     return Some(BroadcastSighting::Replaced { spender, block });
                 }
@@ -5614,68 +5739,138 @@ impl Node {
 
     /// After source `i` refused to take our transaction back: a different
     /// transaction spending one of its inputs, proven in a best-chain block.
+    /// At most [`CONFLICT_LOOKUPS_PER_CHECK`] requests a check, so a sweep
+    /// of hundreds of inputs can't take the source's polling budget: the
+    /// rest wait for later checks, once per input per tip. An input whose
+    /// lookup got no answer is looked at again on the next check.
     async fn confirmed_conflict(
         &self,
         i: usize,
         session: &Arc<dyn Source>,
         txid: Txid,
         hex: &str,
+        posts: &BroadcastPosts,
     ) -> Option<(Txid, BlockHash)> {
         if !self.is_ready() {
             return None;
         }
-        for prev in Self::inputs_of(hex) {
-            let Ok(spent) = self
-                .call_on(i, session, move |s| async move {
-                    s.outspend(prev.txid, prev.vout).await
-                })
+        let tip = self.read_chain().tip_hash();
+        let inputs = Self::inputs_of(hex);
+        let (mut next, left) = posts.conflict_scan(i, tip, inputs.len());
+        let mut budget = CONFLICT_LOOKUPS_PER_CHECK;
+        let mut answered = 0;
+        let mut found = None;
+        while answered < left {
+            next %= inputs.len();
+            match self
+                .input_conflict(i, session, txid, inputs[next], &mut budget)
                 .await
-            else {
-                continue;
-            };
-            let Some(spender) = spent.txid.filter(|&t| spent.spent && t != txid) else {
-                continue;
-            };
-            let Ok(status) = self
-                .call_on(i, session, |s| source_tx_status(s, spender))
-                .await
-            else {
-                continue;
-            };
-            let Some(claimed) = status.block_hash.filter(|_| status.confirmed) else {
-                continue;
-            };
-            // The txid commits to the inputs, and the merkle proof to our headers.
-            let Ok(raw) = self
-                .call_on(i, session, |s| source_raw_tx(s, spender))
-                .await
-            else {
-                continue;
-            };
-            if !verify_tx(&raw, spender)
-                .is_ok_and(|tx| tx.input.iter().any(|inp| inp.previous_output == prev))
             {
-                continue;
-            }
-            let Ok(proof) = self
-                .call_on(i, session, |s| source_merkle(s, spender))
-                .await
-            else {
-                continue;
-            };
-            if status.block_height.is_some_and(|h| h != proof.block_height) {
-                continue;
-            }
-            let Some(header) = self.read_chain().header_at(proof.block_height) else {
-                continue;
-            };
-            if let Some(block) = self.confirmation_in(i, spender, &proof, &header, claimed)
-                && self.read_chain().is_best(&block)
-            {
-                return Some((spender, block));
+                Ok(Some(conflict)) => {
+                    found = Some(conflict);
+                    break;
+                }
+                Ok(None) => {
+                    answered += 1;
+                    next += 1;
+                }
+                Err(Unanswered) => break,
             }
         }
-        None
+        posts.conflict_scanned(i, tip, next, answered);
+        found
+    }
+
+    /// Whether `prev` is spent by a transaction other than `txid` that is
+    /// proven in a best-chain block. A lie or a "no" from the source is an
+    /// answer (`None`); a request that failed for now isn't.
+    async fn input_conflict(
+        &self,
+        i: usize,
+        session: &Arc<dyn Source>,
+        txid: Txid,
+        prev: OutPoint,
+        budget: &mut usize,
+    ) -> Result<Option<(Txid, BlockHash)>, Unanswered> {
+        let Some(spent) = self
+            .conflict_lookup(i, session, budget, move |s| async move {
+                s.outspend(prev.txid, prev.vout).await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(spender) = spent.txid.filter(|&t| spent.spent && t != txid) else {
+            return Ok(None);
+        };
+        let Some(status) = self
+            .conflict_lookup(i, session, budget, |s| source_tx_status(s, spender))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(claimed) = status.block_hash.filter(|_| status.confirmed) else {
+            return Ok(None);
+        };
+        // The txid commits to the inputs, and the merkle proof to our headers.
+        let Some(raw) = self
+            .conflict_lookup(i, session, budget, |s| source_raw_tx(s, spender))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !verify_tx(&raw, spender)
+            .is_ok_and(|tx| tx.input.iter().any(|inp| inp.previous_output == prev))
+        {
+            return Ok(None);
+        }
+        let Some(proof) = self
+            .conflict_lookup(i, session, budget, |s| source_merkle(s, spender))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if status.block_height.is_some_and(|h| h != proof.block_height) {
+            return Ok(None);
+        }
+        let Some(header) = self.read_chain().header_at(proof.block_height) else {
+            return Ok(None);
+        };
+        Ok(self
+            .confirmation_in(i, spender, &proof, &header, claimed)
+            .filter(|block| self.read_chain().is_best(block))
+            .map(|block| (spender, block)))
+    }
+
+    /// One conflict lookup from `budget`. `None` is a "no" (not found, a
+    /// refusal); a failure that says nothing either way is [`Unanswered`].
+    async fn conflict_lookup<T, F, Fut>(
+        &self,
+        i: usize,
+        session: &Arc<dyn Source>,
+        budget: &mut usize,
+        f: F,
+    ) -> Result<Option<T>, Unanswered>
+    where
+        F: FnOnce(Arc<dyn Source>) -> Fut,
+        Fut: Future<Output = Result<T, SourceError>>,
+    {
+        let Some(left) = budget.checked_sub(1) else {
+            return Err(Unanswered);
+        };
+        *budget = left;
+        match self.call_on(i, session, f).await {
+            Ok(v) => Ok(Some(v)),
+            Err(
+                SourceError::Cooling
+                | SourceError::RateLimited { .. }
+                | SourceError::Transport(_)
+                | SourceError::Http {
+                    status: 500..=599, ..
+                },
+            ) => Err(Unanswered),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Which of our own unconfirmed broadcasts spends this output, if any.

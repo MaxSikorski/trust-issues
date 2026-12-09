@@ -21,8 +21,6 @@ pub(super) const MAX_SUBSCRIPTIONS: usize = 64;
 pub(super) const MAX_PREFIX: usize = 256;
 const MAX_INBOUND: usize = MAX_PREFIX + 1 + b"SUBSCRIBE".len();
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// A full endpoint is logged at most this often.
-const FULL_WARNING_EVERY: Duration = Duration::from_secs(60);
 
 /// The topics one endpoint publishes.
 pub(super) type Topics = &'static [&'static [u8]];
@@ -39,6 +37,8 @@ pub(super) struct Timeouts {
     /// is only noticed once those fill. A peer whose host vanished is left to
     /// TCP keepalive (see `listen`).
     pub(super) stalled_write: Duration,
+    /// A full endpoint is logged at most this often.
+    pub(super) full_warning: Duration,
 }
 
 impl Default for Timeouts {
@@ -46,6 +46,7 @@ impl Default for Timeouts {
         Self {
             unsubscribed: Duration::from_secs(30),
             stalled_write: Duration::from_secs(300),
+            full_warning: Duration::from_secs(60),
         }
     }
 }
@@ -72,6 +73,8 @@ struct Peer {
     pong: Option<Vec<u8>>,
     ready: Arc<Notify>,
     #[cfg(test)]
+    keepalive: bool,
+    #[cfg(test)]
     write_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
@@ -81,6 +84,7 @@ pub(super) struct PeerSnapshot {
     pub(super) outstanding: usize,
     pub(super) queued: usize,
     pub(super) bytes: usize,
+    pub(super) keepalive: bool,
 }
 
 #[derive(Clone)]
@@ -159,6 +163,7 @@ impl PubSocket {
             outstanding: peer.outstanding,
             queued: peer.queue.len(),
             bytes: peer.bytes,
+            keepalive: peer.keepalive,
         })
     }
 
@@ -193,7 +198,7 @@ impl PubSocket {
 /// inherit it, so the OS drops a subscriber whose host vanished without a FIN
 /// or reset, which may never make a write block. It uses the OS's timing
 /// (about two hours of silence on Linux and macOS by default).
-pub(super) fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
@@ -205,6 +210,23 @@ pub(super) fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
     socket.set_keepalive(true)?;
     socket.bind(addr)?;
     socket.listen(128)
+}
+
+/// Whether the OS has TCP keepalive on for this accepted connection.
+#[cfg(test)]
+fn keepalive(stream: &TcpStream) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        // A duplicate of the descriptor, closed again when it's dropped.
+        let fd = stream.as_fd().try_clone_to_owned().unwrap();
+        TcpSocket::from_std_stream(fd.into()).keepalive().unwrap()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        false
+    }
 }
 
 impl Drop for PubSocket {
@@ -240,7 +262,7 @@ async fn accept(
                 // say so: LND's client retries quietly and would just stop
                 // getting blocks.
                 Ok(_) => {
-                    if warned.is_none_or(|at| at.elapsed() >= FULL_WARNING_EVERY) {
+                    if warned.is_none_or(|at| at.elapsed() >= timeouts.full_warning) {
                         warned = Some(tokio::time::Instant::now());
                         tracing::warn!(
                             "ZMQ endpoint {endpoint} is full ({MAX_PEERS} connections): \
@@ -283,7 +305,11 @@ async fn serve(
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let commands = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut stream)).await??;
-    let peer = Peer::default();
+    let peer = Peer {
+        #[cfg(test)]
+        keepalive: keepalive(&stream),
+        ..Peer::default()
+    };
     let ready = peer.ready.clone();
     peers.lock().unwrap().insert(addr, peer);
     let entry = PeerEntry { peers, addr };

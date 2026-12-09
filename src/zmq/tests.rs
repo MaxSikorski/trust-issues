@@ -561,10 +561,16 @@ async fn zmq_full_endpoint_is_logged_once_a_minute() {
             .with_writer(move || writer.clone())
             .finish(),
     );
+    // The real interval is a minute; two seconds keeps the test short and
+    // still leaves a loaded machine plenty of time for the suppressed retry.
+    let timeouts = Timeouts {
+        full_warning: Duration::from_secs(2),
+        ..Timeouts::default()
+    };
     let mut peers = Vec::new();
     let mut full = Vec::new();
     for (topics, newcomers) in [(RAWBLOCK, 2), (RAWTX, 1)] {
-        let (socket, addr) = PubSocket::bind("127.0.0.1:0".parse().unwrap(), topics)
+        let (socket, addr) = PubSocket::bind_with("127.0.0.1:0".parse().unwrap(), timeouts, topics)
             .await
             .unwrap();
         for _ in 0..MAX_PEERS {
@@ -579,15 +585,32 @@ async fn zmq_full_endpoint_is_logged_once_a_minute() {
         }
         full.push((socket, addr));
     }
-    let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-    assert_eq!(log.matches("is full").count(), 2, "{log}");
-    for ((_, addr), missing) in full.iter().zip(["blocks", "transactions"]) {
-        assert!(log.contains(&format!(
+    let log = || String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    let warning = |addr: SocketAddr, missing: &str| {
+        format!(
             "ZMQ endpoint {addr} is full ({MAX_PEERS} connections): refusing a new \
              subscriber, so LND may not be getting new {missing}"
-        )));
+        )
+    };
+    let first = log();
+    assert_eq!(first.matches("is full").count(), 2, "{first}");
+    for ((_, addr), missing) in full.iter().zip(["blocks", "transactions"]) {
+        assert!(first.contains(&warning(*addr, missing)), "{first}");
     }
-    assert!(log.contains("WARN"));
+    assert!(first.contains("WARN"));
+
+    // Still full after the interval: the next refusal is logged again, so an
+    // endpoint that stays full keeps saying so instead of going quiet.
+    tokio::time::sleep(timeouts.full_warning).await;
+    let blocks = full[0].1;
+    closed(&mut TcpStream::connect(blocks).await.unwrap()).await;
+    let second = log();
+    assert_eq!(second.matches("is full").count(), 3, "{second}");
+    assert_eq!(
+        second.matches(&warning(blocks, "blocks")).count(),
+        2,
+        "{second}"
+    );
 }
 
 #[tokio::test]
@@ -595,6 +618,7 @@ async fn zmq_peers_that_want_nothing_or_stop_reading_lose_their_slot() {
     let timeouts = Timeouts {
         unsubscribed: Duration::from_secs(2),
         stalled_write: Duration::from_millis(500),
+        ..Timeouts::default()
     };
     let (socket, addr) = PubSocket::bind_with("127.0.0.1:0".parse().unwrap(), timeouts, BOTH)
         .await
@@ -642,6 +666,7 @@ async fn zmq_separate_endpoints_keep_only_peers_of_their_own_topic() {
     let timeouts = Timeouts {
         unsubscribed: Duration::from_secs(2),
         stalled_write: Duration::from_millis(500),
+        ..Timeouts::default()
     };
     let any = "127.0.0.1:0".parse().unwrap();
     let (blocks, block_addr) = PubSocket::bind_with(any, timeouts, RAWBLOCK).await.unwrap();
@@ -665,14 +690,17 @@ async fn zmq_separate_endpoints_keep_only_peers_of_their_own_topic() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn zmq_connections_use_tcp_keepalive() {
     // A subscriber whose host vanishes without a FIN or reset may never make a
-    // write block, so only TCP keepalive notices it and frees the slot.
-    let listener = pub_socket::listen("127.0.0.1:0".parse().unwrap()).unwrap();
-    let _client = TcpStream::connect(listener.local_addr().unwrap())
+    // write block, so only TCP keepalive notices it and frees the slot. This
+    // goes through PubSocket::bind, so it checks the socket the publisher
+    // really accepted, not just the listener helper.
+    let (socket, addr) = PubSocket::bind("127.0.0.1:0".parse().unwrap(), BOTH)
         .await
         .unwrap();
-    let (accepted, _) = listener.accept().await.unwrap();
-    let accepted = tokio::net::TcpSocket::from_std_stream(accepted.into_std().unwrap());
-    assert!(accepted.keepalive().unwrap());
+    let sub = raw_sub(addr, 0, b"SUB").await;
+    let local = sub.local_addr().unwrap();
+    until(|| socket.peer_snapshot(local).is_some()).await;
+    assert!(socket.peer_snapshot(local).unwrap().keepalive);
 }

@@ -143,6 +143,8 @@ pub struct FakeState {
     pub reject_body: Option<String>,
     /// Accept broadcasts but then forget them (drop their bytes).
     pub forget_broadcasts: bool,
+    /// Refuse a broadcast whose parent it doesn't have, like a real mempool.
+    pub refuse_orphans: bool,
     pub received: Vec<String>,
     /// Scripted pages can omit, add or lag entries, or fail at a specific cursor.
     pub chain_pages: ChainPages,
@@ -157,6 +159,12 @@ pub struct FakeState {
     pub raw_tx_delay: Option<Duration>,
     /// Only the Merkle endpoint fails.
     pub merkle_error: Option<SourceError>,
+    /// Lies for specific transactions' status, raw bytes and Merkle proofs.
+    pub status_lie: HashMap<Txid, TxStatus>,
+    pub raw_tx_lie: HashMap<Txid, Transaction>,
+    pub merkle_lie: HashMap<Txid, MerkleProof>,
+    /// The next this many outspend lookups fail as a broken circuit would.
+    pub outspend_failures: usize,
     pub calls: usize,
     pub request_delay: Option<Duration>,
     pub status_calls: usize,
@@ -167,6 +175,7 @@ pub struct FakeState {
     pub last_raw_tx: Option<Txid>,
     pub isolated_calls: usize,
     pub merkle_calls: usize,
+    pub outspend_calls: usize,
     pub history_isolations: usize,
     /// Delay either chain pages (true) or mempool lists (false).
     pub history_delay: Option<(bool, Duration)>,
@@ -527,7 +536,7 @@ impl Source for FakeSource {
         if let Some(e) = &s.raw_tx_fail {
             return Err(e.clone());
         }
-        if let Some(tx) = &s.raw_tx_override {
+        if let Some(tx) = s.raw_tx_override.as_ref().or(s.raw_tx_lie.get(&txid)) {
             return Ok(serialize(tx));
         }
         Self::find_tx(&s, txid)
@@ -544,6 +553,9 @@ impl Source for FakeSource {
                 block_height: Some(1),
                 block_hash: Some(hash),
             });
+        }
+        if let Some(status) = s.status_lie.get(&txid) {
+            return Ok(status.clone());
         }
         if s.missing_status == Some(txid) {
             return Err(SourceError::NotFound);
@@ -569,6 +581,9 @@ impl Source for FakeSource {
         if let Some(e) = &s.merkle_error {
             return Err(e.clone());
         }
+        if let Some(proof) = s.merkle_lie.get(&txid) {
+            return Ok(proof.clone());
+        }
         match Self::find_tx(&s, txid) {
             Some((_, Some((h, pos)))) => Ok(MerkleProof {
                 block_height: h,
@@ -580,7 +595,12 @@ impl Source for FakeSource {
     }
 
     async fn outspend(&self, txid: Txid, vout: u32) -> Result<Outspend, SourceError> {
-        let s = self.guard().await?;
+        let mut s = self.guard().await?;
+        s.outspend_calls += 1;
+        if s.outspend_failures > 0 {
+            s.outspend_failures -= 1;
+            return Err(SourceError::Transport("circuit failed".into()));
+        }
         if let Some(o) = s.outspend_lie.get(&(txid, vout)) {
             return Ok(o.clone());
         }
@@ -629,6 +649,17 @@ impl Source for FakeSource {
                 status: 400,
                 body: "TX decode failed".into(),
             })?;
+        if s.refuse_orphans
+            && tx
+                .input
+                .iter()
+                .any(|i| Self::find_tx(&s, i.previous_output.txid).is_none())
+        {
+            return Err(SourceError::Http {
+                status: 400,
+                body: r#"sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}"#.into(),
+            });
+        }
         let txid = tx.compute_txid();
         if !s.forget_broadcasts {
             s.mempool.insert(txid, tx);

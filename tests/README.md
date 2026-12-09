@@ -296,7 +296,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_source_that_leaves_our_chain_is_flagged_as_off_it | An explorer that followed us to 12 and switches to a tip it can't serve is flagged after 30 min with "hasn't been on our chain" (on 4d7ea63 its old height hid it) |
 | the_clock_behind_warning_goes_when_the_sources_that_raised_it_stop_answering | Three explorers raise `clock-behind`; NTP fixes the clock as two of them stop answering, and the warning goes (on 4d7ea63 their stale flags kept it up) |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (125)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (145)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -334,7 +334,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | two_confirmed_rejections_return_core_error_unless_a_peer_accepts | Two explorers report confirmation using different messages. The RPC returns −27 with Core’s exact UTXO message when the third explorer refuses, and the txid when it accepts. |
 | one_confirmed_rejection_returns_missing_inputs | One HTTP 400 chain claim yields −25 missing inputs when the other explorer supplies −27 with unrelated text or a confirmation message on HTTP 404 or 500. |
 | only_http_400_duplicate_replies_count_as_already_known | Each of the four duplicate messages succeeds on HTTP 400 and logs at info. HTTP 404 and 500 with the same messages fail. |
-| a_status_failure_records_only_a_local_description | A failed transaction-status GET records the HTTP status and a fixed local description in the source’s last error. |
+| a_status_failure_records_only_a_local_description | A failed transaction-status GET (from `getmempoolentry`, on the polling circuit) records the HTTP status and a fixed local description in the source’s last error. |
 | header_mismatch_diagnostics_omit_the_unverified_candidate_hash | A false tip and mismatched header produce a warning and a source alarm. Both omit the explorer’s candidate hash. |
 | refusal_diagnostics_only_expose_locally_chosen_reasons | Each refusal warns with the txid, configured source, code and local reason. Logs, status and the RPC response keep the explorer's text and witness-sized secret private. |
 | only_a_synced_best_chain_watch_answers_already_in_chain | A synced watch answers −27 locally. A stale node relays, and both explorers receive the transaction after a reorg. |
@@ -424,8 +424,28 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | raspiblitz_getnettotals_has_cores_unlimited_upload_shape | Zero byte counts, Unix milliseconds from the test clock, Core's unlimited upload fields, and all three methods in `help`. |
 | basic_auth_matches_only_complete_credential_pairs | Either complete login works, including a colon in the password. Mixed pairs, partial matches and incomplete fixed-login settings fail. |
 | repeated_login_failures_warn_privately_until_a_quiet_minute | Only failed RPC POSTs with Basic credentials count. A paused monotonic clock controls the rolling window, quiet expiry and log throttle across wall-clock jumps. Status and logs exclude credentials and request bodies. |
+| a_client_hanging_up_doesnt_stop_the_broadcast_or_its_watch | The client gives `sendrawtransaction` 5 seconds (like LDK Node) and hangs up while one explorer is still slow. That explorer still gets the POST, and the transaction is still watched. |
+| a_broadcast_spent_by_a_confirmed_conflict_is_retired_quietly | Another spend of the same output is mined and proven on our best chain. One refused re-send later the broadcast is retired: no alarm, out of our mempool and gettxspendingprevout, no more POSTs, a log line naming the spender, and none of the lookups use the polling circuit. |
+| a_conflict_that_is_only_in_a_mempool_doesnt_retire_a_broadcast | An unconfirmed conflict could still lose, so the broadcast stays watched and the not-seen alarm still fires. |
+| our_own_replacement_quiets_the_original_until_it_confirms | An RBF replacement sent through the RPC takes the original's place: one entry in our mempool, and the replacement is the spender. The original is still offered to explorers that dropped it (one may have refused the replacement) but raises no alarm, and it's let go once the replacement confirms. |
+| broadcast_follow_ups_use_isolated_circuits | A follow-up check opens one isolated session per explorer and makes zero calls on the polling circuit. |
+| a_parent_and_child_sent_one_by_one_are_both_resent_to_a_source_that_dropped_them | The Zeus and Core Lightning CPFP path: a parent then a child through `sendrawtransaction`. One explorer drops both and refuses orphans; within five minutes it holds both again, with no alarm. The child's txid sorts first, so that explorer refuses it once as an orphan, and the test checks it did (three POSTs of the child). |
+| a_follow_up_circuit_doesnt_count_toward_the_polling_circuits_health | A follow-up's fresh circuit failing to build doesn't cool the source or set its last error, and a follow-up that works doesn't refresh its last good answer. |
+| a_newer_send_only_one_explorer_took_doesnt_drop_the_older_one | Only bob took the first version and only alice took the bump. When bob drops the first version, it is re-sent to him. |
+| conflict_lookups_need_a_missing_inputs_refusal_and_run_once_per_block | A 20-input sweep refused with "txn-mempool-conflict" costs no outspend lookups. Refused with "missing or spent inputs", it looks at a few inputs a check until all 20 have had one lookup, then none again on the same tip. |
+| a_reorg_that_drops_the_conflict_brings_the_broadcast_back | After retiring a broadcast for a mined conflict, a longer branch without the conflict puts it back in our mempool and re-sends it. |
+| shutdown_waits_for_a_hung_up_send_past_the_drain_cap | Sixteen hung-up sends fill every drain, and a seventeenth hangs up too. Shutdown still waits until the slow explorer has the seventeenth and it's watched. |
+| conflict_lookups_are_capped_per_check | A 500-input sweep whose parent was evicted is refused for missing inputs on every re-send. One check costs at most 8 outspend lookups per explorer and finishes in seconds, so the explorer's polling keeps its budget. |
+| a_liar_cant_retire_a_broadcast_with_a_proof_that_doesnt_check_out | One explorer holds our transaction; the other refuses it for missing inputs and names a real spend of our input "confirmed" in our tip block, with another transaction's Merkle proof. The broadcast stays in our mempool and the not-seen alarm is raised. |
+| a_liar_cant_retire_a_broadcast_with_a_mined_transaction_that_doesnt_spend_its_input | The same, but the named spender is really mined in our tip block, with a valid proof, and spends nothing of ours. |
+| a_liar_cant_retire_a_broadcast_with_a_block_off_our_chain | The same, but the spender is real and its proof valid, in a block at our tip's height that isn't on our chain. |
+| a_hung_up_send_is_watched_as_soon_as_one_explorer_takes_it | Alice takes a send at 1 s, bob would answer at 90 s, and the client hangs up at 5 s. At 7 s it's already in our mempool and in the saved state, so a shutdown then doesn't lose it. |
+| a_replaced_parents_child_is_quiet_too | We send a parent, its child and a replacement of the parent. The explorers drop the parent and the child: only the replacement is listed, nothing spends the parent's output in our view, and no not-seen alarm is raised for either. |
+| a_failed_conflict_lookup_is_retried_on_the_same_tip | A conflict is mined but the first lookup's circuit fails on both explorers. The next check, with no new block, looks again and retires the broadcast quietly. |
+| testmempoolaccept_uses_an_isolated_circuit | `testmempoolaccept` looks up its inputs on one fresh circuit per explorer, never the polling one. |
+| a_follow_up_fetches_the_confirming_block_off_the_polling_circuit | When a follow-up proves our transaction mined in a block polling couldn't fetch, it fetches that block on its own circuit. |
 
-## saved_state.rs: restarts (24)
+## saved_state.rs: restarts (25)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
 
 | Test | Checks |
@@ -454,6 +474,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | the_saved_tip_is_proven_by_another_source_when_one_lies | The first explorer serves a tampered tip block; the second one's copy proves it and the saved chain is kept (427a364 dropped it) |
 | restored_follow_work_fetches_each_recent_body_once_before_wallet_reads | Restoring the tip and warming its five predecessors costs six raw-block requests in total. A second poll and the first wallet lookup use the cached bodies. |
 | fresh_follow_work_warms_six_bodies_across_the_checkpoint | Starting with a checkpoint and no walked headers, the worker follows verified parent hashes to warm all six bodies. A wallet lookup finds all six coinbase payments. |
+| a_retired_broadcast_survives_a_restart_and_comes_back_after_a_reorg | A broadcast retired for a conflict mined at 31 is saved. After a restart it's proven retired again with no alarm, and once a longer branch drops the conflict it's back in our mempool and re-sent. |
 
 ## src/main.rs: the program itself (13)
 | Test | Checks |
@@ -718,4 +739,4 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 610 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 631 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

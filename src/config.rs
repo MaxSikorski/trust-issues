@@ -495,10 +495,12 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
             t.parse::<u32>()
                 .map_err(|_| number_error("electrum_headers_from"))?,
         ),
-        // Sparrow keeps its own signet headers from this height and asks for them when a payment confirms.
+        // Wallets keep their own signet headers up to a height and ask us for
+        // the rest: Electrum desktop 4.8.4 from 316512 (its checkpoints end at
+        // 316511), Sparrow from 318528. 316512 is 157 x 2016, a whole chunk.
         None => file
             .electrum_headers_from
-            .or((network == Network::Signet && electrum_bind.is_some()).then_some(318_528)),
+            .or((network == Network::Signet && electrum_bind.is_some()).then_some(316_512)),
     };
 
     if file.rpc_user.as_deref().is_some_and(|u| u.contains(':')) {

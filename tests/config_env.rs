@@ -778,7 +778,7 @@ fn electrum_is_opt_in_and_uses_flag_env_file_precedence() {
 #[test]
 fn electrum_header_floor_defaults_only_for_a_signet_listener() {
     for (network, listen, expected) in [
-        ("signet", true, "318528"),
+        ("signet", true, "316512"),
         ("signet", false, "none"),
         ("regtest", true, "none"),
         ("regtest", false, "none"),

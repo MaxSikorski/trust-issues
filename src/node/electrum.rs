@@ -13,6 +13,26 @@ pub(crate) fn busy() -> RpcError {
     RpcError::new(RPC_MISC_ERROR, "explorers are busy, try again shortly")
 }
 
+/// Where a wallet transaction is, as far as we know.
+enum TxPosition {
+    /// Proven: the block's header is ours and its merkle proof or body checked out.
+    Mined(BlockHash, u32),
+    /// An explorer said it isn't confirmed and none proved otherwise.
+    Unconfirmed,
+    /// No explorer told us either way.
+    Unknown,
+}
+
+/// What a merkle proof told us.
+pub(super) enum ProofCheck {
+    Verified(BlockHash),
+    /// The proof, or the explorer's own answers about it, are wrong.
+    Wrong,
+    /// We couldn't check it yet: our chain doesn't have that block, or our own
+    /// vote for an old header failed. That says nothing about the explorer.
+    Unknown,
+}
+
 pub(super) struct Spare<'a> {
     node: &'a Node,
     until: Instant,
@@ -240,7 +260,7 @@ impl<'a> Spare<'a> {
         txid: Txid,
         proof: &MerkleProof,
         expected_hash: Option<BlockHash>,
-    ) -> Result<Option<BlockHash>, RpcError> {
+    ) -> Result<ProofCheck, RpcError> {
         let height = proof.block_height;
         let claimed = match expected_hash {
             Some(hash) => hash,
@@ -251,7 +271,7 @@ impl<'a> Spare<'a> {
                 Some((_, Ok(status)))
                     if status.confirmed && status.block_height.is_some_and(|h| h != height) =>
                 {
-                    return Ok(None);
+                    return Ok(ProofCheck::Wrong);
                 }
                 Some((
                     _,
@@ -274,7 +294,7 @@ impl<'a> Spare<'a> {
                         })
                         .await?;
                     let Some((_, Ok(hash))) = reply else {
-                        return Ok(None);
+                        return Ok(ProofCheck::Unknown);
                     };
                     hash
                 }
@@ -285,20 +305,23 @@ impl<'a> Spare<'a> {
         });
         let header = match local {
             Some(Some(header)) => header,
-            Some(None) => return Ok(None),
+            // Above our tip: the explorer may simply be a block ahead of us.
+            Some(None) => return Ok(ProofCheck::Unknown),
             None => match self.node.old_header_with_spare(height, self).await {
                 Ok(header) => header,
                 Err(e) if e.message == busy().message => return Err(e),
-                Err(_) => return Ok(None),
+                Err(_) => return Ok(ProofCheck::Unknown),
             },
         };
-        if self.address_lookup {
+        let verified = if self.address_lookup {
             // The list, status and branch can straddle a source reorg.
-            return Ok((claimed == header.block_hash()
+            (claimed == header.block_hash()
                 && verify_merkle_branch(txid, &proof.merkle, proof.pos, &header).is_ok())
-            .then_some(claimed));
-        }
-        Ok(self.node.confirmation_in(i, txid, proof, &header, claimed))
+            .then_some(claimed)
+        } else {
+            self.node.confirmation_in(i, txid, proof, &header, claimed)
+        };
+        Ok(verified.map_or(ProofCheck::Wrong, ProofCheck::Verified))
     }
 
     async fn proof(
@@ -314,7 +337,7 @@ impl<'a> Spare<'a> {
         {
             if let Ok(proof) = reply
                 && height.is_none_or(|h| h == proof.block_height)
-                && let Some(hash) = self.check_proof(i, txid, &proof, None).await?
+                && let ProofCheck::Verified(hash) = self.check_proof(i, txid, &proof, None).await?
                 && expected_hash.is_none_or(|expected| expected == hash)
             {
                 return Ok(Some((hash, proof)));
@@ -455,7 +478,7 @@ impl Node {
         txid: Txid,
         cached: Option<&history::WalletTransaction>,
         session: Option<&Spare<'_>>,
-    ) -> Result<Option<Transaction>, RpcError> {
+    ) -> Result<Option<(Transaction, BlockHash, u32)>, RpcError> {
         let pending_block = lock(&self.pending).get(&txid).and_then(|p| p.confirmation);
         let mined = pending_block.and_then(|hash| {
             self.with_chain(|c| {
@@ -465,8 +488,8 @@ impl Node {
             })
         });
         let mined = match cached {
-            Some(history::WalletTransaction::BlockBytes(tx)) if mined.is_none() => {
-                return Ok(Some((**tx).clone()));
+            Some(history::WalletTransaction::BlockBytes(tx, hash, height)) if mined.is_none() => {
+                return Ok(Some(((**tx).clone(), *hash, *height)));
             }
             Some(history::WalletTransaction::Mined(hash, height)) => {
                 mined.or(Some((*hash, *height)))
@@ -480,7 +503,7 @@ impl Node {
             .cached_mined_tx(txid, hash, height, session.is_some())
             .await?
         {
-            return Ok(Some(tx));
+            return Ok(Some((tx, hash, height)));
         }
         let fresh;
         let spare = match session {
@@ -490,19 +513,68 @@ impl Node {
                 &fresh
             }
         };
-        spare.mined_tx(txid, hash, height).await.map(Some)
+        let tx = spare.mined_tx(txid, hash, height).await?;
+        Ok(Some((tx, hash, height)))
     }
 
     pub(crate) async fn get_tx_for_electrum(&self, txid: Txid) -> Result<Transaction, RpcError> {
+        Ok(self.located_tx_for_electrum(txid).await?.0)
+    }
+
+    /// The transaction with its block hash, confirmations and block time when
+    /// we've proven where it was mined, or None when explorers say it's unconfirmed.
+    pub(crate) async fn verbose_tx_for_electrum(
+        &self,
+        txid: Txid,
+    ) -> Result<(Transaction, Option<(BlockHash, u32, u32)>), RpcError> {
+        let (tx, position) = self.located_tx_for_electrum(txid).await?;
+        let block = match position {
+            TxPosition::Unconfirmed => None,
+            TxPosition::Mined(hash, height) => Some(
+                self.electrum_confirmation(hash, height)
+                    .map(|(confirmations, time)| (hash, confirmations, time))
+                    .ok_or_else(|| {
+                        RpcError::new(RPC_MISC_ERROR, "confirmed transaction unavailable")
+                    })?,
+            ),
+            // Leaving the block fields out would tell the wallet "unconfirmed".
+            TxPosition::Unknown => {
+                return Err(RpcError::new(
+                    RPC_MISC_ERROR,
+                    "transaction status unavailable",
+                ));
+            }
+        };
+        Ok((tx, block))
+    }
+
+    /// Confirmations and block time of a block proven at this height,
+    /// including one below the checkpoint.
+    fn electrum_confirmation(&self, hash: BlockHash, height: u32) -> Option<(u32, u32)> {
+        if self.electrum_hash_at(height) != Some(hash) {
+            return None;
+        }
+        let header = match self.with_chain(|c| c.header(&hash)) {
+            Some(header) => header,
+            None => self.deep_header(&hash)?.1,
+        };
+        let confirmations = self.with_chain(|c| c.tip_height().checked_sub(height))? + 1;
+        Some((confirmations, header.time))
+    }
+
+    async fn located_tx_for_electrum(
+        &self,
+        txid: Txid,
+    ) -> Result<(Transaction, TxPosition), RpcError> {
         let cached = self.cached_wallet_transaction(txid);
-        if let Some(tx) = self
+        if let Some((tx, hash, height)) = self
             .mined_wallet_transaction(txid, cached.as_ref(), None)
             .await?
         {
-            return Ok(tx);
+            return Ok((tx, TxPosition::Mined(hash, height)));
         }
         if let Some(history::WalletTransaction::Pending(tx)) = cached {
-            return Ok((*tx).clone());
+            return Ok(((*tx).clone(), TxPosition::Unconfirmed));
         }
         let spare = Spare::for_transaction(self)?;
         let tx = match cached {
@@ -537,7 +609,8 @@ impl Node {
                     .proof(txid, status.block_hash, status.block_height)
                     .await?
                 {
-                    return spare.mined_tx(txid, hash, proof.block_height).await;
+                    let tx = spare.mined_tx(txid, hash, proof.block_height).await?;
+                    return Ok((tx, TxPosition::Mined(hash, proof.block_height)));
                 }
             } else {
                 saw_unconfirmed = true;
@@ -546,19 +619,21 @@ impl Node {
         // A concurrent history lookup may have proved the position while
         // this session was waiting for bytes or status.
         let cached = self.cached_wallet_transaction(txid);
-        if let Some(mined) = self
+        if let Some((tx, hash, height)) = self
             .mined_wallet_transaction(txid, cached.as_ref(), Some(&spare))
             .await?
         {
-            return Ok(mined);
+            return Ok((tx, TxPosition::Mined(hash, height)));
         }
         if claimed_confirmed {
             Err(RpcError::new(
                 RPC_MISC_ERROR,
                 "confirmed transaction unavailable",
             ))
+        } else if saw_unconfirmed {
+            Ok((tx, TxPosition::Unconfirmed))
         } else {
-            Ok(tx)
+            Ok((tx, TxPosition::Unknown))
         }
     }
 

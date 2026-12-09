@@ -98,12 +98,12 @@ async fn batches_preserve_request_styles_ids_and_notifications() {
             {"jsonrpc":"2.0","id":7,"result":""}
         ])
     );
-    let full = vec![old.clone(); 100];
+    let full = vec![old.clone(); 200];
     assert_eq!(
         client.send(json!(full)).await.as_array().unwrap().len(),
-        100
+        200
     );
-    assert!(client.send(json!(vec![old; 101])).await["error"].is_object());
+    assert!(client.send(json!(vec![old; 201])).await["error"].is_object());
     assert_eq!(
         client
             .send(json!({"jsonrpc": "1.0", "id": 8, "method": "unknown"}))
@@ -361,7 +361,7 @@ async fn fees_use_btc_per_kb_and_signal_missing_estimates() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn raw_transactions_and_bluewallet_verbose_fallback() {
+async fn raw_transactions_and_an_unknown_transaction() {
     let blocks = build_chain(1, 1);
     let (_, _, mut client) = setup(&blocks).await;
     let tx = &blocks[1].txdata[0];
@@ -369,10 +369,12 @@ async fn raw_transactions_and_bluewallet_verbose_fallback() {
     let method = "blockchain.transaction.get";
     assert_eq!(client.call(method, json!([id])).await["result"], tx_hex(tx));
     assert_eq!(
-        client.call(method, json!([id, true])).await["error"]["message"],
-        "verbose transactions are currently unsupported"
+        client.call(method, json!([id, false])).await["result"],
+        tx_hex(tx)
     );
+    assert!(client.call(method, json!([id, "yes"])).await["error"].is_object());
     assert!(client.call(method, json!(["00".repeat(32)])).await["error"].is_object());
+    assert!(client.call(method, json!(["00".repeat(32), true])).await["error"].is_object());
 }
 
 #[tokio::test(start_paused = true)]
@@ -564,7 +566,7 @@ async fn oversized_batch_is_rejected_before_decoding_nested_values() {
         "  [ {}0{},{}0]\n",
         "[".repeat(200),
         "]".repeat(200),
-        "0,".repeat(99)
+        "0,".repeat(199)
     );
     client.0.get_mut().write_all(line.as_bytes()).await.unwrap();
     assert_eq!(client.line().await.unwrap()["error"]["code"], -32600);
@@ -3991,4 +3993,296 @@ async fn single_headers_and_ranges_agree_during_the_consensus_walk() {
         before,
         "no two-explorer vote for a height the walk will prove"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bluewallet_batches_of_200_are_served_and_201_say_batch_limit_exceeded() {
+    let blocks = build_chain(1, 7);
+    let (_, sources, mut client) = history_setup(&blocks).await;
+    for s in &sources {
+        chain_list(s, 7, &[mined(&blocks, 1, 0)]);
+    }
+    let balance = |id: usize, tag: u8| json!({"id":id,"method":format!("{SH_METHOD}.get_balance"),"params":[wire_hash(tag)]});
+    // BlueWallet's multiGetBalanceByAddress sends 200 addresses at once.
+    let batch: Vec<_> = (0..200).map(|i| balance(i, (i % 10) as u8)).collect();
+    let replies = client.send(json!(batch)).await;
+    let replies = replies.as_array().unwrap();
+    assert_eq!(replies.len(), 200);
+    for (i, reply) in replies.iter().enumerate() {
+        let confirmed = if i % 10 == 7 { 5_000_000_000u64 } else { 0 };
+        assert_eq!(
+            reply,
+            &json!({"id":i,"result":{"confirmed":confirmed,"unconfirmed":0},"error":null})
+        );
+    }
+    // rn-electrum-client only recovers from a null-id reply with this text in it.
+    let over: Vec<_> = (0..201).map(|i| balance(i, 7)).collect();
+    let reply = client.send(json!(over)).await;
+    assert_eq!(reply["id"], Value::Null);
+    assert_eq!(reply["error"]["message"], "Batch limit exceeded");
+    assert_eq!(
+        client.call("server.ping", json!([])).await["result"],
+        Value::Null
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn verbose_transactions_match_getrawtransaction_alone_and_in_a_bluewallet_batch() {
+    let mut blocks = build_chain(1, 1);
+    let pay = spend(&blocks[1].txdata[0], 0, 700, 7);
+    blocks.push(mine(
+        &blocks[1].header,
+        2,
+        vec![pay.clone()],
+        1,
+        REGTEST_BITS,
+    ));
+    extend(&mut blocks, 2, 1);
+    let (node, sources, mut client) = setup(&blocks).await;
+    let pending = spend(&pay, 0, 600, 8);
+    for s in &sources {
+        s.with(|st| st.mempool.insert(pending.compute_txid(), pending.clone()));
+    }
+    let rpc = |id: bitcoin::Txid| {
+        let node = node.clone();
+        async move {
+            trust_issues::rpc::dispatch(&node, "getrawtransaction", &json!([id.to_string(), true]))
+                .await
+                .unwrap()
+        }
+    };
+    let method = "blockchain.transaction.get";
+    let coinbase_id = blocks[1].txdata[0].compute_txid();
+    let pay_id = pay.compute_txid();
+    let single = client.call(method, json!([pay_id.to_string(), true])).await;
+    let single = &single["result"];
+    assert_eq!(single, &rpc(pay_id).await);
+    assert_eq!(single["hex"], tx_hex(&pay));
+    assert_eq!(single["confirmations"], 3);
+    assert_eq!(single["blockhash"], blocks[2].block_hash().to_string());
+    assert_eq!(single["blocktime"], blocks[2].header.time);
+    assert_eq!(single["vin"][0]["txid"], coinbase_id.to_string());
+
+    // BlueWallet asks for verbose transactions in batches and reads each
+    // item's result without checking its error.
+    let txs = [&blocks[1].txdata[0], &pay, &pending];
+    let batch: Vec<_> = txs
+        .iter()
+        .enumerate()
+        .map(|(i, tx)| {
+            json!({"jsonrpc":"2.0","id":i,"method":method,"params":[tx.compute_txid().to_string(), true]})
+        })
+        .collect();
+    let replies = client.send(json!(batch)).await;
+    let replies = replies.as_array().unwrap();
+    assert_eq!(replies.len(), 3);
+    for (reply, tx) in replies.iter().zip(txs) {
+        let result = &reply["result"];
+        assert_eq!(result, &rpc(tx.compute_txid()).await, "{reply}");
+        assert_eq!(result["txid"], tx.compute_txid().to_string());
+        assert_eq!(result["hex"], tx_hex(tx));
+        assert!(result["vin"].is_array() && result["vout"].is_array());
+    }
+    assert_eq!(replies[0]["result"]["confirmations"], 4);
+    let unconfirmed = &replies[2]["result"];
+    assert_eq!(unconfirmed["vin"][0]["txid"], pay_id.to_string());
+    for field in ["confirmations", "blockhash", "time", "blocktime"] {
+        assert!(unconfirmed.get(field).is_none(), "{unconfirmed}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bluewallet_gets_no_fee_histogram_so_it_falls_back_to_estimatefee() {
+    let (node, _, _) = setup(&[genesis()]).await;
+    // BlueWallet uses any histogram that isn't null, and [] floors its fast
+    // fee at 2 sat/vB. Electrum and Sparrow require a list.
+    for (name, expected) in [
+        ("bluewallet", Value::Null),
+        ("BlueWallet", Value::Null),
+        ("Sparrow", json!([])),
+        ("electrum/4.8.4", json!([])),
+    ] {
+        let mut client = Client::connect(node.clone());
+        assert!(client.call("server.version", json!([name, "1.4"])).await["result"].is_array());
+        assert_eq!(
+            client.call("mempool.get_fee_histogram", json!([])).await,
+            json!({"jsonrpc":"2.0","id":1,"result":expected}),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_for_a_script_being_refreshed_waits_for_the_refresh_not_the_timeout() {
+    let mut blocks = vec![genesis()];
+    let (node, sources, mut client) = history_setup(&blocks).await;
+    let sh = wire_hash(7);
+    assert_eq!(
+        client
+            .call(&format!("{SH_METHOD}.subscribe"), json!([sh]))
+            .await["result"],
+        Value::Null
+    );
+    extend(&mut blocks, 1, 7);
+    for s in &sources {
+        s.set_chain(&blocks);
+        chain_list(s, 7, &[mined(&blocks, 1, 0)]);
+        s.with(|st| st.history_delay = Some((true, Duration::from_secs(5))));
+    }
+    node.tick().await;
+    warm_recent_blocks(&node, &blocks).await;
+    // The 1 s timer starts the refresh of tag 7, which parks in the 5 s list.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    let started = tokio::time::Instant::now();
+    let request = json!({"id":9,"method":format!("{SH_METHOD}.get_history"),"params":[sh]});
+    client
+        .0
+        .get_mut()
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let reply = loop {
+        let v = client.line().await.unwrap();
+        if v["id"] == 9 {
+            break v;
+        }
+    };
+    assert!(reply["result"].is_array(), "{reply}");
+    assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsubscribing_or_disconnecting_cancels_a_parked_refresh() {
+    for unsubscribe in [true, false] {
+        let mut blocks = vec![genesis()];
+        let (node, sources, mut client) = history_setup(&blocks).await;
+        let sh = wire_hash(7);
+        assert_eq!(
+            client
+                .call(&format!("{SH_METHOD}.subscribe"), json!([sh]))
+                .await["result"],
+            Value::Null
+        );
+        extend(&mut blocks, 1, 7);
+        for s in &sources {
+            s.set_chain(&blocks);
+            chain_list(s, 7, &[mined(&blocks, 1, 0)]);
+            s.with(|st| st.history_delay = Some((true, Duration::from_secs(50))));
+        }
+        node.tick().await;
+        warm_recent_blocks(&node, &blocks).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        if unsubscribe {
+            let reply = client
+                .call(&format!("{SH_METHOD}.unsubscribe"), json!([sh]))
+                .await;
+            assert_eq!(reply["result"], true);
+        } else {
+            drop(client);
+        }
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        for s in &sources {
+            s.with(|st| st.history_delay = None);
+        }
+        // Only two wallet lookups reach the explorers at once. A refresh that
+        // kept running would still hold one of them.
+        let (eight, nine) = tokio::join!(
+            node.scripthash_history(script_hash(8)),
+            node.scripthash_history(script_hash(9))
+        );
+        assert!(eight.is_ok() && nine.is_ok(), "unsubscribe: {unsubscribe}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explorer_one_block_ahead_is_not_blamed_for_its_newest_payment() {
+    let mut blocks = build_chain(1, 3);
+    extend(&mut blocks, 6, 3);
+    let (node, sources, _) = history_setup(&blocks).await;
+    let tip = blocks.len() - 1;
+    let pay = spend(&blocks[1].txdata[0], 0, 700, 7);
+    blocks.push(mine(
+        &blocks[tip].header,
+        tip as u32 + 1,
+        vec![pay],
+        3,
+        REGTEST_BITS,
+    ));
+    for s in &sources {
+        // The explorers have the next block and we haven't polled yet.
+        s.set_chain(&blocks);
+        chain_list(s, 7, &[mined(&blocks, tip + 1, 1)]);
+    }
+    assert!(node.scripthash_history(script_hash(7)).await.is_err());
+    for name in ["a", "b"] {
+        assert!(
+            !node
+                .alarms()
+                .contains_key(&format!("history-bad-proof:{name}"))
+        );
+        assert!(
+            !node
+                .alarms()
+                .contains_key(&format!("history-unverifiable:{name}"))
+        );
+    }
+    node.tick().await;
+    warm_recent_blocks(&node, &blocks).await;
+    let pay_id = blocks[tip + 1].txdata[1].compute_txid().to_string();
+    assert_eq!(
+        node.scripthash_history(script_hash(7))
+            .await
+            .unwrap()
+            .history(),
+        json!([{"tx_hash":pay_id,"height":tip + 1}])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_old_header_vote_blames_no_explorer_for_its_proof() {
+    let mut blocks = build_chain(2, 7);
+    extend(&mut blocks, 8, 8);
+    let sources = ["a", "b"].map(|n| FakeSource::honest(n, &blocks));
+    let node = Arc::new(Node::new(
+        settings(Some((8, blocks[8].block_hash()))),
+        vec![sources[0].clone(), sources[1].clone()],
+        Arc::new(ManualClock::new(blocks[10].header.time.into())),
+    ));
+    node.start().await.unwrap();
+    // As in old_history_requires_a_cross_checked_header_for_wallet_followups:
+    // the scan has its old headers, and the walk can't prove height 2.
+    for height in 5..8 {
+        node.deep_hash_at(height).await.unwrap();
+    }
+    for source in &sources {
+        source.with(|s| s.missing_header = Some(blocks[7].block_hash()));
+    }
+    node.tick().await;
+    warm_recent_blocks(&node, &blocks).await;
+    for s in &sources {
+        chain_list(s, 7, &[mined(&blocks, 2, 0)]);
+    }
+    // Our own vote for the old header fails: that says nothing about the proof.
+    sources[1].with(|s| s.hash_at_error = Some((2, SourceError::Transport("timeout".into()))));
+    assert!(node.scripthash_history(script_hash(7)).await.is_err());
+    for name in ["a", "b"] {
+        assert!(
+            !node
+                .alarms()
+                .contains_key(&format!("history-bad-proof:{name}"))
+        );
+        assert!(
+            !node
+                .alarms()
+                .contains_key(&format!("history-unverifiable:{name}"))
+        );
+    }
 }

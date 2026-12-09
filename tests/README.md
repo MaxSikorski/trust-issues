@@ -22,7 +22,7 @@ Run the wallet setup checks separately from Cargo.
 | the_demo_ends_not_synced_with_a_critical_tip_alarm | The last scene drops "synced" and raises the critical tip alarm |
 | the_demo_events_serialize_for_the_browser | The events become the JSON the web page reads |
 
-## service.rs: running as a service (5)
+## service.rs: running as a service (6)
 | Test | Checks |
 |---|---|
 | health_needs_no_login_and_says_only_up_and_synced | `/health` answers without a login with only up/ready/synced; `/status` still needs it; a source down 5+ minutes drops "synced" |
@@ -30,6 +30,7 @@ Run the wallet setup checks separately from Cargo.
 | the_watchdog_pings_only_while_the_node_makes_progress | No ping once progress is older than one poll interval plus 180 s |
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
+| systemd_hears_ready_only_once_the_checkpoint_is_agreed | No `READY=1` before the checkpoint is agreed. While starting and making progress, asks systemd for 90 s more every 30 s; stops asking once progress is older than the stall limit; the wait ends at the next check after the node is ready |
 
 ## chain_rules.rs: the header chain (98)
 | Test | Checks |
@@ -203,7 +204,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | only_verified_bodies_on_the_current_best_branch_contribute | A verified losing branch leaves the band intact. Tip expiry or a winning fork drops the proposal from 80 to 50, and the new branch contributes its previously cached bodies. |
 | a_split_only_at_long_targets_raises_no_disagreement_alarm | Explorers agree for the next block and differ 9x at 144 blocks: no fee-disagreement alarm (urgent targets only, as before). |
 
-## config_rules.rs: safety rails (16)
+## config_rules.rs: safety rails (19)
 | Test | Checks |
 |---|---|
 | only_signet_and_regtest_are_allowed | Mainnet, testnet and testnet4 are refused |
@@ -222,6 +223,9 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | config_debug_omits_credentials | Both Debug formats omit the configured username and password. |
 | rpc_user_cannot_contain_a_colon | Loading a username with a colon reports the field and delimiter without echoing the login. A colon in the password is accepted. |
 | zmq_settings_accept_only_private_tcp_endpoints_and_default_off | Both topics default off, accept loopback and private IPv4/IPv6 endpoints, and reject public, wildcard and malformed endpoints. |
+| a_blank_rpc_password_or_user_is_refused | A blank or whitespace-only `rpc_user` or `rpc_password` is refused by name, without echoing the other value; a password with spaces inside is kept as written |
+| two_sources_with_one_name_are_refused | Two sources with one name (after trimming) are refused, from the file and from the list; different names load |
+| an_onion_is_one_explorer_whatever_its_subdomain_or_port | `www.`, `a.b.`, another port or upper case in front of the same onion is the same explorer; two different onions are two |
 
 ## config_env.rs: settings from flags and environment variables (23)
 | Test | Checks |
@@ -229,7 +233,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | environment_variables_alone_are_enough | No file needed: network, Tor, bind and data dir from the environment, default onion sources |
 | flags_beat_environment_variables_which_beat_the_file | Precedence: flag, then environment variable, then file |
 | electrum_is_opt_in_and_uses_flag_env_file_precedence | The real binary shows Electrum off by default, accepts file, environment and flag overrides in order, and rejects an invalid address |
-| electrum_header_floor_defaults_only_for_a_signet_listener | Checks the default with the listener on and off for signet and regtest. |
+| electrum_header_floor_defaults_only_for_a_signet_listener | Checks the default (316512, where Electrum desktop's signet checkpoints end) with the listener on and off for signet and regtest. |
 | electrum_header_floor_accepts_genesis_and_requires_a_block_height | The environment overrides the TOML height. Genesis is accepted, malformed and out-of-range heights are refused. |
 | neither_a_flag_nor_an_environment_variable_can_pick_mainnet | Mainnet and testnets are refused from both routes |
 | sources_from_the_environment_follow_the_same_rules | Clearnet, a single source and malformed entries (each next to two good ones) are refused; onion plus a home machine is routed correctly |
@@ -282,7 +286,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (125)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (133)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -410,6 +414,14 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | raspiblitz_getnettotals_has_cores_unlimited_upload_shape | Zero byte counts, Unix milliseconds from the test clock, Core's unlimited upload fields, and all three methods in `help`. |
 | basic_auth_matches_only_complete_credential_pairs | Either complete login works, including a colon in the password. Mixed pairs, partial matches and incomplete fixed-login settings fail. |
 | repeated_login_failures_warn_privately_until_a_quiet_minute | Only failed RPC POSTs with Basic credentials count. A paused monotonic clock controls the rolling window, quiet expiry and log throttle across wall-clock jumps. Status and logs exclude credentials and request bodies. |
+| pausesource_takes_minutes_as_text_the_way_bitcoin_cli_sends_them | Minutes as a numeric string work (positional and named), with the same 1-1440 range; blank, padded, fractional, negative, word and overflowing strings get -8 |
+| lnds_getinfo_probe_gets_method_not_found_without_a_warning | `getinfo` gets -32601 and HTTP 404 with no WARN and no `/status` listing; other unknown methods still warn and are listed |
+| an_empty_fixed_password_is_no_login_at_all | With an empty fixed password (built directly, past the config check), `user:` and `:` get 401 and the cookie still works |
+| getpeerinfo_has_every_field_bitcoin_cores_readers_expect | Each healthy explorer has Core's full shape (services, last send/receive at its last answer, conntime at start, zero counters, empty inflight and permissions) with the old fields unchanged; `network` only when the server was given the sources' routes |
+| a_missing_login_is_refused_before_the_body_is_read | A stalled 2 MB body without a login gets 401 at once (paused clock) |
+| idle_and_trickling_connections_are_closed_after_30_seconds | Over in-memory pipes with `rpc::serve`: a head trickled one line every 10 s is closed at 30 s; a kept-alive connection can send again at 29 s and is closed 30 s after its last answer |
+| a_slow_body_gets_408_but_a_slow_answer_is_not_cut | A logged-in client that stalls its body gets 408 at 30 s; a 40-second broadcast still gets its txid |
+| connections_beyond_the_cap_wait_for_a_free_slot | With 63 idle connections the 64th answers at once; the 65th waits and is answered at 30 s, when the idle ones close |
 
 ## saved_state.rs: restarts (24)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
@@ -650,4 +662,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 553 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 565 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

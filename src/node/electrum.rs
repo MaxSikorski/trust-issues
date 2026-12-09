@@ -23,13 +23,17 @@ enum TxPosition {
     Unknown,
 }
 
+/// How many unsettled blocks-after-our-tip to remember per source.
+const AHEAD_CLAIMS_MAX: usize = 16;
+
 /// What a merkle proof told us.
 pub(super) enum ProofCheck {
     Verified(BlockHash),
     /// The proof, or the explorer's own answers about it, are wrong.
     Wrong,
-    /// We couldn't check it yet: it's in the block after our tip, or our own
-    /// vote for an old header failed. That says nothing about the explorer.
+    /// We couldn't check it yet: it's in the block after our tip, or another
+    /// explorer's vote for an old header failed. That says nothing about the
+    /// explorer that supplied it.
     Unknown,
 }
 
@@ -261,6 +265,9 @@ impl<'a> Spare<'a> {
         proof: &MerkleProof,
         expected_hash: Option<BlockHash>,
     ) -> Result<ProofCheck, RpcError> {
+        if self.node.ahead_claim_broken(i) {
+            return Ok(ProofCheck::Wrong);
+        }
         let height = proof.block_height;
         let claimed = match expected_hash {
             Some(hash) => hash,
@@ -310,14 +317,27 @@ impl<'a> Spare<'a> {
         let header = match local {
             Some((Some(header), _)) => header,
             // The explorer may simply have the next block before our next poll.
-            Some((None, true)) => return Ok(ProofCheck::Unknown),
+            // Once we have that height, the block must turn out to be ours.
+            Some((None, true)) => {
+                self.node.remember_ahead_claim(i, height, claimed);
+                return Ok(ProofCheck::Unknown);
+            }
             // No honest explorer is further ahead of us than that.
             Some((None, false)) => return Ok(ProofCheck::Wrong),
-            None => match self.node.old_header_with_spare(height, self).await {
-                Ok(header) => header,
-                Err(e) if e.message == busy().message => return Err(e),
-                Err(_) => return Ok(ProofCheck::Unknown),
-            },
+            None => {
+                let mut refused = Vec::new();
+                match self
+                    .node
+                    .old_header_with_spare(height, self, &mut refused)
+                    .await
+                {
+                    Ok(header) => header,
+                    Err(e) if e.message == busy().message => return Err(e),
+                    // It couldn't name the block its own proof is in.
+                    Err(_) if refused.contains(&i) => return Ok(ProofCheck::Wrong),
+                    Err(_) => return Ok(ProofCheck::Unknown),
+                }
+            }
         };
         let verified = if self.address_lookup {
             // The list, status and branch can straddle a source reorg.
@@ -702,7 +722,7 @@ impl Node {
         let expected = match local {
             Some(hash) => hash,
             None if height < self.read_chain().base_height() => self
-                .old_header_with_spare(height, &spare)
+                .old_header_with_spare(height, &spare, &mut Vec::new())
                 .await?
                 .block_hash(),
             None => return Err(unavailable()),
@@ -749,20 +769,64 @@ impl Node {
             return Ok(header);
         }
         let spare = Spare::new(self, Instant::now() + LOOKUP_WAIT)?;
-        self.old_header_with_spare(height, &spare).await
+        self.old_header_with_spare(height, &spare, &mut Vec::new())
+            .await
     }
 
+    /// Remember that source `i` proved a transaction in block `hash`, the
+    /// one right after our tip at `height`, before we had it.
+    fn remember_ahead_claim(&self, i: usize, height: u32, hash: BlockHash) {
+        let mut claims = lock(&self.ahead_claims);
+        let list = claims.entry(i).or_default();
+        if !list.contains(&(height, hash)) {
+            if list.len() >= AHEAD_CLAIMS_MAX {
+                list.remove(0);
+            }
+            list.push((height, hash));
+        }
+    }
+
+    /// Whether a block source `i` proved against before we had its height
+    /// turned out not to be our block there: then that proof was against a
+    /// block that never came. Settled claims are forgotten either way.
+    fn ahead_claim_broken(&self, i: usize) -> bool {
+        let pending = std::mem::take(lock(&self.ahead_claims).entry(i).or_default());
+        if pending.is_empty() {
+            return false;
+        }
+        let settled: Vec<Option<bool>> = self.with_chain(|c| {
+            pending
+                .iter()
+                .map(|&(h, hash)| (h <= c.tip_height()).then(|| c.hash_at(h) == Some(hash)))
+                .collect()
+        });
+        let mut broken = false;
+        let mut keep = Vec::new();
+        for (claim, ours) in pending.into_iter().zip(settled) {
+            match ours {
+                Some(ours) => broken |= !ours,
+                None => keep.push(claim),
+            }
+        }
+        if !keep.is_empty() {
+            lock(&self.ahead_claims).entry(i).or_default().extend(keep);
+        }
+        broken
+    }
+
+    /// `refused` collects the sources whose vote failed.
     async fn old_header_with_spare(
         &self,
         height: u32,
         spare: &Spare<'_>,
+        refused: &mut Vec<usize>,
     ) -> Result<Header, RpcError> {
         if let Some(header) = self.cached_old_header(height) {
             return Ok(header);
         }
         tokio::time::timeout(
             OLD_BLOCK_DEADLINE,
-            self.fetch_electrum_header(height, spare),
+            self.fetch_electrum_header(height, spare, refused),
         )
         .await
         .map_err(|_| old_block_timeout())?
@@ -772,6 +836,7 @@ impl Node {
         &self,
         height: u32,
         spare: &Spare<'_>,
+        refused: &mut Vec<usize>,
     ) -> Result<Header, RpcError> {
         // Keep slow wallet votes out of LND's serialized deep_lookup and proven_fetch.
         let unavailable = || RpcError::new(RPC_MISC_ERROR, "old header unavailable");
@@ -822,13 +887,15 @@ impl Node {
                 self.warn_old_block_disagreement(height, &votes);
                 return Err(unavailable());
             };
-            if let Ok(hash) = reply {
-                votes.push((i, hash));
-                if history {
-                    votes.retain(|(_, hash)| !self.impossible_below_checkpoint(height, hash));
-                } else {
-                    self.drop_impossible_votes(height, &mut votes);
-                }
+            let Ok(hash) = reply else {
+                refused.push(i);
+                continue;
+            };
+            votes.push((i, hash));
+            if history {
+                votes.retain(|(_, hash)| !self.impossible_below_checkpoint(height, hash));
+            } else {
+                self.drop_impossible_votes(height, &mut votes);
             }
         };
         let params = bitcoin::params::Params::new(self.network());

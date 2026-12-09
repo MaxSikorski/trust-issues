@@ -566,7 +566,7 @@ async fn oversized_batch_is_rejected_before_decoding_nested_values() {
         "  [ {}0{},{}0]\n",
         "[".repeat(200),
         "]".repeat(200),
-        "0,".repeat(199)
+        "0,".repeat(99)
     );
     client.0.get_mut().write_all(line.as_bytes()).await.unwrap();
     assert_eq!(client.line().await.unwrap()["error"]["code"], -32600);
@@ -4268,8 +4268,13 @@ async fn a_failed_old_header_vote_blames_no_explorer_for_its_proof() {
     for s in &sources {
         chain_list(s, 7, &[mined(&blocks, 2, 0)]);
     }
-    // Our own vote for the old header fails: that says nothing about the proof.
-    sources[1].with(|s| s.hash_at_error = Some((2, SourceError::Transport("timeout".into()))));
+    // b's vote for the old header fails: that says nothing about a's proof.
+    // (b serves no proof of its own; failing the vote on its own proof is
+    // an_explorer_that_fails_its_own_old_header_vote_is_flagged.)
+    sources[1].with(|s| {
+        s.hash_at_error = Some((2, SourceError::Transport("timeout".into())));
+        s.merkle_error = Some(SourceError::NotFound);
+    });
     assert!(node.scripthash_history(script_hash(7)).await.is_err());
     for name in ["a", "b"] {
         assert!(
@@ -4349,6 +4354,76 @@ async fn an_explorer_that_cannot_back_up_its_own_proof_is_flagged() {
         );
         assert!(node.alarms().contains_key("history-unverifiable:a"));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explorer_always_one_block_ahead_with_a_made_up_payment_is_flagged() {
+    let mut blocks = build_chain(3, 3);
+    let (node, sources, _) = history_setup(&blocks).await;
+    for _ in 0..3 {
+        // a proves a made-up payment in "the next block", which we can't check yet.
+        let tip = blocks.len() as u32 - 1;
+        let theirs = made_up_payment(&blocks, &sources[0], tip + 1);
+        chain_list(&sources[0], 7, &[mined(&theirs, tip as usize + 1, 1)]);
+        let _ = node.scripthash_history(script_hash(7)).await;
+        // The real next block arrives and we poll; a moves its block up again.
+        extend(&mut blocks, 1, 3);
+        for s in &sources {
+            s.set_chain(&blocks);
+        }
+        node.tick().await;
+        warm_recent_blocks(&node, &blocks).await;
+    }
+    let alarms = node.alarms();
+    assert!(
+        alarms.contains_key("history-bad-proof:a"),
+        "{:?}",
+        alarms.keys().collect::<Vec<_>>()
+    );
+    assert!(alarms.contains_key("history-unverifiable:a"));
+    assert!(!alarms.contains_key("history-bad-proof:b"));
+    assert!(!alarms.contains_key("history-unverifiable:b"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explorer_that_fails_its_own_old_header_vote_is_flagged() {
+    let mut blocks = build_chain(2, 7);
+    extend(&mut blocks, 8, 8);
+    let sources = ["a", "b"].map(|n| FakeSource::honest(n, &blocks));
+    let node = Arc::new(Node::new(
+        settings(Some((8, blocks[8].block_hash()))),
+        vec![sources[0].clone(), sources[1].clone()],
+        Arc::new(ManualClock::new(blocks[10].header.time.into())),
+    ));
+    node.start().await.unwrap();
+    // As in a_failed_old_header_vote_blames_no_explorer_for_its_proof.
+    for height in 5..8 {
+        node.deep_hash_at(height).await.unwrap();
+    }
+    for source in &sources {
+        source.with(|s| s.missing_header = Some(blocks[7].block_hash()));
+    }
+    node.tick().await;
+    warm_recent_blocks(&node, &blocks).await;
+    // a alone lists a made-up payment in its own block at height 2, names
+    // that block in its row and proves the payment against it...
+    let mut theirs = blocks[..2].to_vec();
+    let pay = spend(&blocks[1].txdata[0], 0, 700, 7);
+    theirs.push(mine(&blocks[1].header, 2, vec![pay], 9, REGTEST_BITS));
+    extend(&mut theirs, blocks.len() as u32 - 3, 9);
+    sources[0].set_chain(&theirs);
+    chain_list(&sources[0], 7, &[mined(&theirs, 2, 1)]);
+    // ...then fails its own answer when we vote on the block at that height.
+    sources[0].with(|s| s.hash_at_error = Some((2, SourceError::Transport("timeout".into()))));
+    let _ = node.scripthash_history(script_hash(7)).await;
+    let alarms = node.alarms();
+    assert!(
+        alarms.contains_key("history-bad-proof:a"),
+        "{:?}",
+        alarms.keys().collect::<Vec<_>>()
+    );
+    assert!(alarms.contains_key("history-unverifiable:a"));
+    assert!(!alarms.contains_key("history-bad-proof:b"));
 }
 
 // Send a batch the way BlueWallet v8.0.4 does: after "Batch limit exceeded"

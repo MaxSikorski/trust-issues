@@ -313,7 +313,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_current_source_cooling_off_makes_gettxout_null | Decided behaviour: while an explorer at our tip is inside its Retry-After, we don't ask it and `gettxout` answers null (fail closed), without sending it a request |
 | a_source_that_keeps_naming_spenders_it_does_not_have_is_marked_bad | An explorer that names a spender and then says it doesn't have it, three times in a row, is marked bad (one or two can be RBF races, and a spender it does have starts the count again); once it is quarantined, the other two agree and `gettxout` answers again |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (166)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (167)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -460,6 +460,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_replaced_parents_child_is_quiet_too | We send a parent, its child and a replacement of the parent. The explorers drop the parent and the child: only the replacement is listed, nothing spends the parent's output in our view, and no not-seen alarm is raised for either. |
 | a_failed_conflict_lookup_is_retried_on_the_same_tip | A conflict is mined but the first lookup's circuit fails on both explorers. The next check, with no new block, looks again and retires the broadcast quietly. |
 | testmempoolaccept_uses_an_isolated_circuit | `testmempoolaccept` looks up its inputs on one fresh circuit per explorer, never the polling one. |
+| testmempoolaccept_proves_a_mined_spend_off_the_polling_circuit | An input already spent in our tip block is refused for missing inputs, and the spender's status, Merkle proof and bytes all come over the lookup's own circuit. |
 | a_follow_up_fetches_the_confirming_block_off_the_polling_circuit | When a follow-up proves our transaction mined in a block polling couldn't fetch, it fetches that block on its own circuit. |
 | pausesource_takes_minutes_as_text_the_way_bitcoin_cli_sends_them | Minutes as a numeric string work (positional and named), with the same 1-1440 range; blank, padded, fractional, negative, word and overflowing strings get -8 |
 | lnds_getinfo_probe_gets_method_not_found_without_a_warning | `getinfo` gets -32601 and HTTP 404 with no WARN and no `/status` listing; other unknown methods still warn and are listed |
@@ -777,4 +778,4 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 669 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 670 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -4811,6 +4811,27 @@ async fn testmempoolaccept_uses_an_isolated_circuit() {
     );
 }
 
+#[tokio::test]
+async fn testmempoolaccept_proves_a_mined_spend_off_the_polling_circuit() {
+    let mut blocks = build_chain(3, 1);
+    let first = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let tip = blocks[3].header;
+    blocks.push(mine(&tip, 4, vec![first], 1, REGTEST_BITS));
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, _) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let polled = |s: &FakeSource| s.with(|st| st.calls - st.isolated_calls);
+    let before = [polled(&a), polled(&b)];
+    let double = spend(&blocks[1].txdata[0], 0, 3000, 9);
+    let v = node.test_accept(&tx_hex(&double)).await.unwrap();
+    assert_eq!(v["reject-reason"], "bad-txns-inputs-missingorspent", "{v}");
+    assert_eq!(
+        [polled(&a), polled(&b)],
+        before,
+        "the spender's status, proof and bytes all come over the lookup's own circuit"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_follow_up_fetches_the_confirming_block_off_the_polling_circuit() {
     let mut blocks = build_chain(3, 1);

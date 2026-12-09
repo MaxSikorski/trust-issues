@@ -4688,13 +4688,18 @@ impl Node {
     /// Ask source `i` where `txid` confirmed, and check its merkle proof against our headers.
     /// `Ok(None)`: as far as this source shows, it isn't confirmed on our chain
     /// (unconfirmed, or in a block other than ours at that height). `Err`: it
-    /// didn't answer, or it claims a block we can't check yet.
+    /// didn't answer, or it claims a block we can't check yet. On `session`
+    /// when given (see [`Node::call_on`]), else on the polling circuit.
     async fn verified_confirmation(
         &self,
         i: usize,
         txid: Txid,
+        session: Option<&Arc<dyn Source>>,
     ) -> Result<Option<(BlockHash, u32)>, ()> {
-        let status = self.tx_status(i, txid).await.map_err(|_| ())?;
+        let status = self
+            .call_via(i, session, |s| source_tx_status(s, txid))
+            .await
+            .map_err(|_| ())?;
         if !status.confirmed {
             return Ok(None);
         }
@@ -4706,7 +4711,9 @@ impl Node {
         {
             return Ok(None);
         }
-        self.prove_tx_confirmation(i, txid, status).await.map(Some)
+        self.prove_tx_confirmation(i, txid, status, session)
+            .await
+            .map(Some)
     }
 
     async fn prove_tx_confirmation(
@@ -4714,9 +4721,10 @@ impl Node {
         i: usize,
         txid: Txid,
         status: TxStatus,
+        session: Option<&Arc<dyn Source>>,
     ) -> Result<(BlockHash, u32), ()> {
         let proof = self
-            .call(i, |s| source_merkle(s, txid))
+            .call_via(i, session, |s| source_merkle(s, txid))
             .await
             .map_err(|_| ())?;
         let header = self.read_chain().header_at(proof.block_height).ok_or(())?;
@@ -4726,10 +4734,9 @@ impl Node {
         let claimed = match status.block_hash {
             Some(hash) => hash,
             None => self
-                .call(
-                    i,
-                    |s| async move { s.block_hash_at(proof.block_height).await },
-                )
+                .call_via(i, session, |s| async move {
+                    s.block_hash_at(proof.block_height).await
+                })
                 .await
                 .map_err(|_| ())?,
         };
@@ -4869,7 +4876,7 @@ impl Node {
         let mut unconfirmed = Vec::new();
         let mut unsure = false;
         for i in order {
-            match self.verified_confirmation(i, txid).await {
+            match self.verified_confirmation(i, txid, None).await {
                 Ok(Some((block, height))) if our_broadcast => {
                     if let Some(mined) = self.transaction_in_block(i, txid, block, None).await {
                         return Ok((mined, Some((block, height))));
@@ -4906,7 +4913,7 @@ impl Node {
             let Ok(status) = status else { continue };
             if !status.confirmed {
                 unconfirmed.push(i);
-            } else if let Ok((hash, _)) = self.prove_tx_confirmation(i, txid, status).await
+            } else if let Ok((hash, _)) = self.prove_tx_confirmation(i, txid, status, None).await
                 && self.read_chain().is_best(&hash)
             {
                 return Err(missing());
@@ -5018,13 +5025,9 @@ impl Node {
         outpoint: OutPoint,
         session: Option<&Arc<dyn Source>>,
     ) -> SpendCheck {
-        let fetched = match session {
-            Some(session) => {
-                self.call_on(i, session, |s| source_raw_tx(s, spender))
-                    .await
-            }
-            None => self.call(i, |s| source_raw_tx(s, spender)).await,
-        };
+        let fetched = self
+            .call_via(i, session, |s| source_raw_tx(s, spender))
+            .await;
         // One spender it doesn't have isn't a lie: a mempool spender can be
         // replaced (RBF) or evicted between the outspend answer and this
         // request. Several in a row is.
@@ -5216,7 +5219,8 @@ impl Node {
                     // made-up transaction) is for the explorers' own mempool
                     // rules to judge when we post. Its status comes first, so
                     // a fee bump's unconfirmed spender costs one request, not two.
-                    if let Ok(Some((block, height))) = self.verified_confirmation(i, spender).await
+                    if let Ok(Some((block, height))) =
+                        self.verified_confirmation(i, spender, Some(session)).await
                         && self.read_chain().hash_at(height) == Some(block)
                         && let SpendCheck::Proven =
                             self.check_spend(i, spender, prev, Some(session)).await
@@ -6190,6 +6194,24 @@ impl Node {
     {
         self.call_source(i, None, RequestKind::Lookup, Some(session.clone()), f)
             .await
+    }
+
+    /// [`Node::call_on`] on `session` when given, else [`Node::call`] on the
+    /// polling circuit.
+    async fn call_via<T, F, Fut>(
+        &self,
+        i: usize,
+        session: Option<&Arc<dyn Source>>,
+        f: F,
+    ) -> Result<T, SourceError>
+    where
+        F: FnOnce(Arc<dyn Source>) -> Fut,
+        Fut: Future<Output = Result<T, SourceError>>,
+    {
+        match session {
+            Some(session) => self.call_on(i, session, f).await,
+            None => self.call(i, f).await,
+        }
     }
 
     /// After source `i` refused to take our transaction back: a different

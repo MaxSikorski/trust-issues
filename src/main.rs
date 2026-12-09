@@ -15,7 +15,7 @@ use trust_issues::config::{Config, Overrides, Route, load_config};
 use trust_issues::esplora::EsploraSource;
 use trust_issues::limits::{DEFAULT_BURST, os_jitter};
 use trust_issues::node::{Node, Settings, SystemClock};
-use trust_issues::rpc::{Auth, router};
+use trust_issues::rpc::{Auth, router_with_peer_networks};
 use trust_issues::source::Source;
 use trust_issues::systemd;
 
@@ -778,13 +778,20 @@ async fn main() -> Result<()> {
         info!(ping_every_secs = every.as_secs(), "systemd watchdog on");
     }
 
-    let app = router(
+    let app = router_with_peer_networks(
         node.clone(),
         Auth {
             cookie_password,
             user: cfg.rpc_user.clone(),
             password: cfg.rpc_password.clone(),
         },
+        cfg.sources
+            .iter()
+            .map(|s| match s.route {
+                Route::Tor(_) => "onion",
+                Route::Direct => "not_publicly_routable",
+            })
+            .collect(),
     );
     let listener = tokio::net::TcpListener::bind(cfg.rpc_bind)
         .await
@@ -858,6 +865,8 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use trust_issues::demo::fakes::{FakeSource, build_chain, started_node};
+    #[cfg(unix)]
+    use trust_issues::rpc::router;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(

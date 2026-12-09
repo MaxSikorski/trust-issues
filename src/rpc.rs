@@ -94,9 +94,21 @@ fn basic_credentials(headers: &HeaderMap) -> Option<Vec<u8>> {
 struct AppState {
     node: Arc<Node>,
     auth: Arc<CredentialDigests>,
+    peer_networks: Arc<[&'static str]>,
 }
 
 pub fn router(node: Arc<Node>, auth: Auth) -> Router {
+    router_with_peer_networks(node, auth, Vec::new())
+}
+
+/// [`router`], also telling `getpeerinfo` each source's network the way
+/// Bitcoin Core names it ("onion" or "not_publicly_routable"), in the
+/// config's order of sources.
+pub fn router_with_peer_networks(
+    node: Arc<Node>,
+    auth: Auth,
+    peer_networks: Vec<&'static str>,
+) -> Router {
     Router::new()
         .route("/", post(handle_rpc))
         .route("/status", get(handle_status))
@@ -104,6 +116,7 @@ pub fn router(node: Arc<Node>, auth: Auth) -> Router {
         .with_state(AppState {
             node,
             auth: Arc::new(auth.into()),
+            peer_networks: peer_networks.into(),
         })
 }
 
@@ -160,7 +173,13 @@ async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
         node: s.node,
         requested: false,
     };
-    let (status, value) = process_request_body(&stop.node, &body, Some(&mut stop.requested)).await;
+    let (status, value) = process_request_body(
+        &stop.node,
+        &body,
+        Some(&mut stop.requested),
+        &s.peer_networks,
+    )
+    .await;
     let reply = to_core_json(&value);
     // The streamed stop reply still says its length, like every other reply.
     let length = stop.requested.then_some(reply.len());
@@ -254,13 +273,14 @@ pub const MAX_BATCH: usize = 256;
 /// Handle one HTTP body: a single request or a batch. Public so tests can
 /// drive it without a socket.
 pub async fn process_body(node: &Node, body: &[u8]) -> (StatusCode, Value) {
-    process_request_body(node, body, None).await
+    process_request_body(node, body, None, &[]).await
 }
 
 async fn process_request_body(
     node: &Node,
     body: &[u8],
     mut defer_stop: Option<&mut bool>,
+    peer_networks: &[&str],
 ) -> (StatusCode, Value) {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -288,11 +308,15 @@ async fn process_request_body(
         Value::Array(reqs) => {
             let mut out = Vec::with_capacity(reqs.len());
             for r in reqs {
-                out.push(process_one(node, r, defer_stop.as_deref_mut()).await.1);
+                out.push(
+                    process_one(node, r, defer_stop.as_deref_mut(), peer_networks)
+                        .await
+                        .1,
+                );
             }
             (StatusCode::OK, Value::Array(out))
         }
-        single => process_one(node, single, defer_stop).await,
+        single => process_one(node, single, defer_stop, peer_networks).await,
     }
 }
 
@@ -300,6 +324,7 @@ async fn process_one(
     node: &Node,
     req: Value,
     defer_stop: Option<&mut bool>,
+    peer_networks: &[&str],
 ) -> (StatusCode, Value) {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let Some(method) = req.get("method").and_then(Value::as_str) else {
@@ -322,7 +347,7 @@ async fn process_one(
     // (gone from Bitcoin Core since 0.16) at every start, and "Method not
     // found" is what tells it this is bitcoind: expected, so not listed.
     let unsupported = !SUPPORTED.contains(&method) && method != "getinfo";
-    let result = dispatch_request(node, method, &params, defer_stop).await;
+    let result = dispatch_request(node, method, &params, defer_stop, peer_networks).await;
     if unsupported && node.note_unsupported_rpc(clean_method) {
         warn!(
             method = %clean_method,
@@ -416,7 +441,7 @@ const WARMUP_OK: &[&str] = &[
 ];
 
 pub async fn dispatch(node: &Node, method: &str, params: &Value) -> Result<Value, RpcError> {
-    dispatch_request(node, method, params, None).await
+    dispatch_request(node, method, params, None, &[]).await
 }
 
 async fn dispatch_request(
@@ -424,6 +449,7 @@ async fn dispatch_request(
     method: &str,
     params: &Value,
     defer_stop: Option<&mut bool>,
+    peer_networks: &[&str],
 ) -> Result<Value, RpcError> {
     if !node.is_ready() && !WARMUP_OK.contains(&method) {
         return Err(RpcError::new(
@@ -508,7 +534,7 @@ async fn dispatch_request(
             "warnings": warnings(node),
         })),
         "getconnectioncount" => Ok(json!(node.healthy_count())),
-        "getpeerinfo" => Ok(peer_info(node)),
+        "getpeerinfo" => Ok(peer_info(node, peer_networks)),
         "getblockchaininfo" => Ok(blockchain_info(node)),
         "getblockcount" => Ok(json!(node.with_chain(|c| c.tip_height()))),
         "getbestblockhash" => Ok(json!(node.with_chain(|c| c.tip_hash().to_string()))),
@@ -783,8 +809,14 @@ fn warnings(node: &Node) -> String {
         .join("; ")
 }
 
-fn peer_info(node: &Node) -> Value {
+/// One healthy explorer per entry, with every field of Bitcoin Core's shape:
+/// NBitcoin (NBXplorer, BTCPay) reads them all without a fallback. Zero where
+/// we keep no count; the network only when the config told us.
+fn peer_info(node: &Node, networks: &[&str]) -> Value {
     let status = node.status();
+    let now = node.now();
+    // We talk to every explorer from the start.
+    let conntime = now.saturating_sub(node.uptime());
     let empty = vec![];
     let peers: Vec<Value> = status["sources"]
         .as_array()
@@ -793,11 +825,23 @@ fn peer_info(node: &Node) -> Value {
         .enumerate()
         .filter(|(_, s)| s["healthy"].as_bool() == Some(true))
         .map(|(i, s)| {
-            json!({
-                "id": i, "addr": s["name"], "subver": "esplora", "inbound": false,
+            // Its last answer: we asked just before and heard back then.
+            let last = s["last_ok_secs_ago"]
+                .as_u64()
+                .map_or(0, |ago| now.saturating_sub(ago));
+            let mut peer = json!({
+                "id": i, "addr": s["name"], "services": "0000000000000000",
+                "servicesnames": [], "lastsend": last, "lastrecv": last,
+                "bytessent": 0, "bytesrecv": 0, "conntime": conntime, "timeoffset": 0,
+                "version": 0, "subver": "esplora", "inbound": false,
                 "synced_headers": s["tip_height"], "synced_blocks": s["tip_height"],
+                "inflight": [], "permissions": [],
                 "connection_type": "outbound-full-relay",
-            })
+            });
+            if let Some(network) = networks.get(i) {
+                peer["network"] = json!(network);
+            }
+            peer
         })
         .collect();
     Value::Array(peers)

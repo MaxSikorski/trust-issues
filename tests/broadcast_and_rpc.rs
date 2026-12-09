@@ -4143,3 +4143,57 @@ async fn lnds_getinfo_probe_gets_method_not_found_without_a_warning() {
     assert!(sink.text().contains("WARN"), "other unknown methods still warn");
     assert_eq!(unsupported_list(&node), vec!["nope_after_getinfo"]);
 }
+
+#[tokio::test]
+async fn getpeerinfo_has_every_field_bitcoin_cores_readers_expect() {
+    // NBitcoin (NBXplorer, BTCPay) reads each of these without a fallback.
+    use trust_issues::rpc::router_with_peer_networks;
+    let blocks = build_chain(2, 1);
+    let a = FakeSource::honest("alice", &blocks);
+    let b = FakeSource::honest("bob", &blocks);
+    let (node, clock) = started_node(&[a, b], &blocks).await;
+    let polled_at = node.now();
+    clock.advance(10);
+    let (_, v) = rpc(&node, "getpeerinfo", json!([])).await;
+    let peers = v["result"].as_array().unwrap();
+    assert_eq!(peers.len(), 2);
+    for (i, p) in peers.iter().enumerate() {
+        assert_eq!(p["id"], i);
+        assert_eq!(p["addr"], ["alice", "bob"][i]);
+        assert_eq!(p["subver"], "esplora");
+        assert_eq!(p["inbound"], false);
+        assert_eq!(p["synced_headers"], 2);
+        assert_eq!(p["synced_blocks"], 2);
+        assert_eq!(p["connection_type"], "outbound-full-relay");
+        assert_eq!(p["services"], "0000000000000000");
+        assert_eq!(p["servicesnames"], json!([]));
+        assert_eq!(p["lastsend"], polled_at);
+        assert_eq!(p["lastrecv"], polled_at);
+        assert_eq!(p["conntime"], node.now() - node.uptime());
+        for zero in ["bytessent", "bytesrecv", "timeoffset", "version"] {
+            assert_eq!(p[zero], 0, "{zero}");
+        }
+        assert_eq!(p["inflight"], json!([]));
+        assert_eq!(p["permissions"], json!([]));
+        assert!(p.get("network").is_none(), "unknown without the config");
+    }
+    // The real server knows each source's route from the config.
+    let app = router_with_peer_networks(
+        node.clone(),
+        Auth {
+            cookie_password: "c00k1e".into(),
+            user: None,
+            password: None,
+        },
+        vec!["onion", "not_publicly_routable"],
+    );
+    let (_, v) = http::request(
+        &app,
+        "/",
+        Some(&http::basic(b"__cookie__:c00k1e")),
+        r#"{"id":1,"method":"getpeerinfo"}"#,
+    )
+    .await;
+    assert_eq!(v["result"][0]["network"], "onion");
+    assert_eq!(v["result"][1]["network"], "not_publicly_routable");
+}

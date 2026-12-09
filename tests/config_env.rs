@@ -805,6 +805,24 @@ fn electrum_header_floor_defaults_only_for_a_signet_listener() {
 }
 
 #[test]
+fn the_public_docs_give_the_same_electrum_header_floor() {
+    // Electrum desktop needs no setting any more. Telling people to set 0
+    // would walk about 316,000 headers back to genesis, one request each.
+    let read = |f: &str| std::fs::read_to_string(format!("{}/{f}", env!("CARGO_MANIFEST_DIR")));
+    let (readme, sample) = (
+        read("README.md").unwrap(),
+        read("examples/signet.toml").unwrap(),
+    );
+    for (name, text) in [("README.md", &readme), ("examples/signet.toml", &sample)] {
+        assert!(text.contains("316512"), "{name} names the default");
+        assert!(!text.contains("318528 by default"), "{name}");
+        assert!(!text.contains("electrum_headers_from = 0"), "{name}");
+        assert!(!text.contains("set this to 0"), "{name}");
+    }
+    assert!(sample.contains("# electrum_headers_from = 316512\n"));
+}
+
+#[test]
 fn electrum_header_floor_accepts_genesis_and_requires_a_block_height() {
     let config = file("headers-from", "electrum_headers_from = 1234\n");
     for (env, expected) in [

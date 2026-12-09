@@ -230,13 +230,14 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | two_sources_with_one_name_are_refused | Two sources with one name (after trimming) are refused, from the file and from the list; different names load |
 | an_onion_is_one_explorer_whatever_its_subdomain_or_port | `www.`, `a.b.`, another port or upper case in front of the same onion is the same explorer; two different onions are two |
 
-## config_env.rs: settings from flags and environment variables (23)
+## config_env.rs: settings from flags and environment variables (24)
 | Test | Checks |
 |---|---|
 | environment_variables_alone_are_enough | No file needed: network, Tor, bind and data dir from the environment, default onion sources |
 | flags_beat_environment_variables_which_beat_the_file | Precedence: flag, then environment variable, then file |
 | electrum_is_opt_in_and_uses_flag_env_file_precedence | The real binary shows Electrum off by default, accepts file, environment and flag overrides in order, and rejects an invalid address |
 | electrum_header_floor_defaults_only_for_a_signet_listener | Checks the default (316512, where Electrum desktop's signet checkpoints end) with the listener on and off for signet and regtest. |
+| the_public_docs_give_the_same_electrum_header_floor | README.md and examples/signet.toml both name 316512 and no longer tell Electrum desktop users to set 0 (a walk back to genesis) or call 318528 the default. |
 | electrum_header_floor_accepts_genesis_and_requires_a_block_height | The environment overrides the TOML height. Genesis is accepted, malformed and out-of-range heights are refused. |
 | neither_a_flag_nor_an_environment_variable_can_pick_mainnet | Mainnet and testnets are refused from both routes |
 | sources_from_the_environment_follow_the_same_rules | Clearnet, a single source and malformed entries (each next to two good ones) are refused; onion plus a home machine is routed correctly |
@@ -674,4 +675,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 572 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 573 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

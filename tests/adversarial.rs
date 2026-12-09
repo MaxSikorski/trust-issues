@@ -840,3 +840,99 @@ async fn while_our_clock_looks_behind_a_long_retry_after_is_cut_to_the_backoff_c
     node.tick().await;
     assert!(a.with(|s| s.calls) > calls, "asked again after 10 minutes");
 }
+
+#[tokio::test]
+async fn a_saved_chain_ahead_of_our_clock_asks_no_explorer_until_the_clock_catches_up() {
+    let blocks = build_chain(6, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (first, _) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let saved = first.save_state().expect("ready, so there's state");
+    let clock = Arc::new(ManualClock::new(clock_behind_block(&blocks[6])));
+    let dyns: Vec<Arc<dyn Source>> = vec![a.clone(), b.clone()];
+    // No pinned checkpoint: the saved one is proven again with the
+    // explorers' help, but only once our own checks pass.
+    let node = Node::new(settings(None), dyns, clock.clone());
+    node.load_state(&saved).unwrap();
+    assert!(node.start().await.is_err(), "waits for the clock");
+    assert!(has_alarm(&node, "clock-behind"));
+    let asked = |s: &FakeSource| {
+        s.with(|st| {
+            (
+                st.tip_height_calls,
+                st.hash_at_calls,
+                st.header_calls,
+                st.raw_block_calls,
+            )
+        })
+    };
+    let before = [asked(&a), asked(&b)];
+    for _ in 0..3 {
+        node.tick().await;
+    }
+    assert_eq!(
+        [asked(&a), asked(&b)],
+        before,
+        "nothing asked again while the clock is behind"
+    );
+    assert!(!node.is_ready());
+    clock.set(u64::from(blocks[6].header.time) + 60);
+    node.tick().await;
+    assert!(node.is_ready());
+    assert_eq!(node.with_chain(|c| c.tip_height()), 6, "the saved chain");
+    assert!(!has_alarm(&node, "saved-state-discarded"));
+    assert!(!has_alarm(&node, "clock-behind"));
+}
+
+#[tokio::test]
+async fn a_source_that_leaves_our_chain_is_flagged_as_off_it() {
+    let blocks = build_chain(12, 1);
+    let honest = FakeSource::honest("honest", &blocks);
+    let odd = FakeSource::honest("odd", &blocks);
+    let (node, clock) = started_node(&[honest, odd.clone()], &blocks).await;
+    assert!(node.is_synced());
+    // It followed us to 12, then switches to a tip it can't serve a header for.
+    let phantom = mine(&genesis().header, 1, vec![], 99, REGTEST_BITS).block_hash();
+    odd.with(|s| s.tip_lie = Some(phantom));
+    node.tick().await;
+    assert!(!node.is_synced());
+    clock.advance(LAG_SECS);
+    node.tick().await;
+    let alarms = node.alarms();
+    let lag = alarms
+        .get("source-lagging:odd")
+        .unwrap_or_else(|| panic!("{alarms:?}"));
+    assert!(
+        lag.message.contains("hasn't been on our chain"),
+        "{}",
+        lag.message
+    );
+}
+
+#[tokio::test]
+async fn the_clock_behind_warning_goes_when_the_sources_that_raised_it_stop_answering() {
+    let blocks = build_chain(6, 1);
+    let sources = ["a", "b", "c"].map(|n| FakeSource::honest(n, &blocks[..=5]));
+    let (node, clock) = started_node(&sources, &blocks[..=5]).await;
+    clock.set(clock_behind_block(&blocks[6]));
+    for s in &sources {
+        s.set_chain(&blocks);
+    }
+    node.tick().await;
+    assert!(has_alarm(&node, "clock-behind"));
+    // NTP fixes our clock just as a and b stop answering (Tor circuits down).
+    clock.set(u64::from(blocks[6].header.time) + 60);
+    for s in &sources[..2] {
+        s.with(|st| {
+            st.fail_next
+                .push_back(SourceError::Transport("circuit down".into()))
+        });
+    }
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 6);
+    assert!(
+        !has_alarm(&node, "clock-behind"),
+        "{:?}",
+        node.alarms().get("clock-behind")
+    );
+}

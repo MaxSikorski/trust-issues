@@ -31,7 +31,7 @@ Run the wallet setup checks separately from Cargo.
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
 
-## chain_rules.rs: the header chain (98)
+## chain_rules.rs: the header chain (99)
 | Test | Checks |
 |---|---|
 | valid_chain_extends_from_checkpoint | A valid run of headers extends the chain; heights, confirmations, next block |
@@ -53,6 +53,7 @@ Run the wallet setup checks separately from Cargo.
 | the_real_retarget_at_330624_is_exact_from_a_checkpoint_inside_its_period | Real headers 330623 to 330624: waits for 328608, then walks back through the 2015 real headers below 330623, each proven by hash (only those kept; nothing below 328608 answered); then 0x1d14fced is a difficulty violation, 0x3d14fcee is refused and the real header is followed |
 | a_checkpoint_just_below_the_first_retarget_needs_no_vote_on_genesis | Regtest with a 16-block retarget: checkpoint at 15, one of two explorers down: the walk proves 14 to 1 from the other and takes genesis from what we know, and 16 to 20 are followed (d2097ae asked two explorers to vote on genesis and stopped at 15) |
 | a_retarget_proceeds_while_the_deep_walk_is_still_in_progress | The tip crosses the held retarget at 160 while the walk for wallets continues at 64 headers per round. |
+| an_honest_source_isnt_called_off_our_chain_while_our_retarget_hold_lasts | Same rules, checkpoint at 20 and the walk to 16 stuck (header 19 missing): held at 31 while the explorers move on to 34 for 32 minutes, and neither is flagged lagging (4d7ea63 flagged both as off our chain) |
 | catching_up_more_than_2016_blocks_after_explorers_come_back | Paused time, same rules: both explorers down for a round, then back 2085 blocks ahead: the walk finishes and the chain is followed in steps of 2016 to 2100, nobody blamed (d2097ae never got past 15) |
 | the_walk_back_is_bounded_by_what_the_rules_need | Real headers: from the last block of a period 2015 are walked by default, from inside one back to its first, from a period's first only the 10 the median-time rule needs; regtest walks nothing |
 | a_linked_walk_header_still_needs_valid_pow | A child names a parent with invalid proof of work. The walk rejects it and the hash index stays empty. |
@@ -133,7 +134,7 @@ Run the wallet setup checks separately from Cargo.
 | the_median_time_rule_uses_the_headers_walked_below_the_checkpoint | A header at the median time of the 11 ending at the checkpoint passes while only the checkpoint is known and is refused once the 10 below are walked; the reported median time counts them too (c8b7481 didn't) |
 | the_median_time_at_a_real_checkpoint_counts_the_walked_headers | Real 330623 with its period walked: median time 1794546305, as getblockheader and getblockchaininfo report it (c8b7481 gave 330623's own time) |
 
-## signet_signatures.rs: signet block signatures, BIP325 (33)
+## signet_signatures.rs: signet block signatures, BIP325 (34)
 Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 330624, 331301, 331313, 331314, 331280 to 331282, and the headers 328608, 330623, 331279, 331300, 331312 and 331313; every header 328608 to 330623, read from an explorer and checked by hash and link), plus a header ground on top of the `OP_NOP` block, and two altered copies of block 331314 with their proof of work ground again: one with a signature bit flipped, one with `OP_NOP` in front of its solution.
 
 | Test | Checks |
@@ -171,6 +172,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | two_stalled_downloads_dont_hold_up_a_third_ready_source | Paused time, three explorers, two stalled on the download: the ready one has the block followed within the 10 s wait plus a second, at most 3 downloads (c8b7481 waited behind both) |
 | many_callers_across_many_explorers_make_at_most_three_downloads_of_a_block | Paused time: 20 `getblock` calls for one block across 5 slow explorers (whose own limits would allow 10) make at most 3 downloads |
 | a_non_push_solution_without_any_valid_signature_is_a_provable_lie | A solution with a non-push opcode (`OP_NOP`, `OP_NOP OP_DUP`, `OP_0 OP_DROP`) and no valid signature anywhere, none at all, or a push cut short is a provable lie (6d5393f called it unsupported and blamed nobody); with the real signature it is still refused without blame
+| a_forged_signet_header_ahead_of_our_clock_is_still_blamed | A lone explorer serving the forged 331314 ten minutes past the two-hour limit is marked bad for its signature (4d7ea63 held it back unchecked and never blamed it); the real 331314 as far ahead is downloaded once and blames nobody, with `clock-behind` up |
 
 ## proofs_fees_limits.rs: proofs, fees, politeness (14)
 | Test | Checks |
@@ -251,7 +253,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_url_that_cannot_be_shown_safely_is_never_echoed | Malformed source URLs with a login (env and file) never appear in the output |
 | a_tor_address_with_a_login_is_refused_and_never_printed | `tor_socks` with `user:pw@` is refused from env and file, never printed |
 
-## adversarial.rs: lying, hiding and failing sources (34)
+## adversarial.rs: lying, hiding and failing sources (37)
 | Test | Checks |
 |---|---|
 | two_honest_sources_mean_synced_at_their_tip | Synced at the shared tip, with only the two-source fee coverage warning |
@@ -288,6 +290,9 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_source_whose_tip_never_connects_does_not_count_towards_synced | An explorer whose tip never lands on our chain doesn't count towards "synced", not even at the start (6d5393f counted it), and is flagged lagging after 30 min; once its tip lands, it counts again |
 | a_retry_after_longer_than_the_backoff_cap_is_honoured_up_to_an_hour | Paused time: a Retry-After of an hour is honoured in full (6d5393f asked again at 10 min), and one of a week is cut to an hour |
 | while_our_clock_looks_behind_a_long_retry_after_is_cut_to_the_backoff_cap | Paused time: while `clock-behind` is up, a Retry-After that could be an HTTP date read against our clock is cut to 10 min |
+| a_saved_chain_ahead_of_our_clock_asks_no_explorer_until_the_clock_catches_up | No pinned checkpoint: while the saved chain waits for our clock, three more rounds ask no explorer for tip heights, hashes, headers or blocks (4d7ea63 re-proved the checkpoint first each round); once the clock is right it resumes at 6 |
+| a_source_that_leaves_our_chain_is_flagged_as_off_it | An explorer that followed us to 12 and switches to a tip it can't serve is flagged after 30 min with "hasn't been on our chain" (on 4d7ea63 its old height hid it) |
+| the_clock_behind_warning_goes_when_the_sources_that_raised_it_stop_answering | Three explorers raise `clock-behind`; NTP fixes the clock as two of them stop answering, and the warning goes (on 4d7ea63 their stale flags kept it up) |
 
 ## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (125)
 | Test | Checks |
@@ -615,7 +620,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | p2wpkh_scripthash_reverses_the_electrum_wire_bytes_once | Compares a fixed P2WPKH script digest with its reversed Electrum hex and rejects malformed lengths and characters |
 | large_frame_storage_is_released_before_the_next_read | Recycling a maximum-size frame leaves at most 64 KiB of buffer capacity |
 
-## src/node/history.rs: unit tests (20)
+## src/node/history.rs: unit tests (21)
 
 | Test | Checks |
 |---|---|
@@ -632,6 +637,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | ordinary_chain_following_leaves_the_block_cache_unpinned | An ordinary regtest node follows eight headers with zero block downloads and no recent-body pins. The fresh and restored worker tests cover Electrum-enabled warming. |
 | a_proven_spend_outlives_a_full_pinned_budget | Pinned scripts exhaust the budget. A mined spend survives two omitting lists and six more blocks, including when an earlier credit in the same block triggers a budget refusal. |
 | isolated_results_preserve_ordinary_health_and_synced | After an ordinary failure, isolated success, 404, transport and 503 replies preserve the health fields and leave the node unsynced. A rate limit changes only the shared cooldown. |
+| an_isolated_retry_after_cools_the_source_no_longer_than_the_backoff_cap | Paused time: a one-hour Retry-After on a wallet's isolated circuit cools the explorer for our 10-minute cap only, and the next tip poll goes out after it |
 | negative_claims_need_two_404s_and_no_conflicting_answer | With a cooling explorer, a single 404 is insufficient, two 404s suffice, and a malformed answer prevents a unanimous miss. |
 | reloading_a_mined_prevout_cannot_replace_its_block_witness | After decoded-cache eviction another script loads altered prevout bytes. With both status endpoints missing, transaction.get returns the block witness from cache and then from a single download. |
 | a_position_learned_during_transaction_get_selects_the_block_witness | A history lookup proves the position while transaction.get waits for status. The caller receives the mined witness. |
@@ -663,4 +669,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 561 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 567 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

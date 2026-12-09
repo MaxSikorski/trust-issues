@@ -2017,8 +2017,12 @@ impl Node {
                 // Honour the explorer's own wait past our backoff cap, up to an
                 // hour. An HTTP-date Retry-After is read against our clock, so
                 // while that looks behind, a long wait may be our mistake.
+                // A wait sent to an isolated (wallet) circuit still cools the
+                // whole source, but only up to our own cap, so it can't stop
+                // our tip polls for an hour (or tie that wallet lookup to our
+                // polling circuit for that long).
                 const RETRY_AFTER_CAP: Duration = Duration::from_secs(60 * 60);
-                let cap = if clock_behind {
+                let cap = if clock_behind || isolated {
                     BACKOFF_CAP
                 } else {
                     RETRY_AFTER_CAP
@@ -2384,15 +2388,19 @@ impl Node {
                 info!(height, "fresh checkpoint after a stale saved tip");
                 return Ok(());
             }
+        } else if stale {
+            s.best.clear();
+        }
+        // Our own checks first: they need no explorer, so a saved chain that
+        // waits for our clock doesn't ask every explorer again each round.
+        let mut chain = self.restore_chain(&s)?;
+        if self.settings.checkpoint.is_none() {
             match self.reprove_saved_base(&s).await {
                 Ok(()) => {}
                 Err(Reprove::TooFew(why)) => return Err(Restore::TryLater(Box::new(s), why)),
                 Err(Reprove::Refused(why)) => return Err(Restore::Discard(why)),
             }
-        } else if stale {
-            s.best.clear();
         }
-        let mut chain = self.restore_chain(&s)?;
         if !s.best.is_empty() && !self.fetch_verified_body(chain.tip_hash()).await {
             warn!(
                 "the saved tip's block couldn't be proven; keeping only the checkpoint and the walk"
@@ -2918,6 +2926,9 @@ impl Node {
 
     async fn poll_tip(&self, i: usize) {
         let Ok(tip) = self.call(i, |s| async move { s.tip_hash().await }).await else {
+            // No tip this round, so no say on our clock: only sources that
+            // answered now count towards the clock-behind warning.
+            lock(&self.sources[i].state).ahead_of_clock = false;
             return;
         };
         self.follow_tip(i, tip).await;
@@ -2949,15 +2960,13 @@ impl Node {
         // Held just below a retarget until the walk back proves its
         // period's first header: nothing past it can be followed yet, so
         // fetching headers up to it would only spend the source's budget.
-        let waiting = {
-            let chain = self.read_chain();
-            lock(&self.retarget_hold)
-                .is_some_and(|at| chain.tip_height() + 1 >= at && !chain.walk_back_done())
-        };
-        if waiting {
+        if self.held_below_retarget() {
             return;
         }
         let Some((mut headers, from_tip)) = self.headers_to_our_chain(i, tip).await else {
+            // Its tip doesn't connect to our chain (yet): it has no height
+            // on it, so the lag check reports it as off our chain.
+            lock(&self.sources[i].state).tip_height = None;
             return;
         };
         let now = self.clock.now();
@@ -2965,6 +2974,8 @@ impl Node {
         // so a bad header never costs us a block download.
         let checked = self.read_chain().check(&headers, now);
         let mut ahead_of_clock = false;
+        // Where a header too new for our clock sits, if one does.
+        let mut too_new = None;
         match checked {
             Ok(()) => {}
             Err(ChainError::NeedPeriodStart { height, at }) => {
@@ -2993,28 +3004,30 @@ impl Node {
                 // Too far ahead of *our* clock, which may be the one that's
                 // wrong (Core doesn't blame peers for this either): follow
                 // the headers before it, blame nobody, and try again next
-                // round.
+                // round. On signet its block's signature is still checked
+                // below: a forged one is a lie whatever our clock says.
                 ahead_of_clock = true;
                 lock(&self.sources[i].state).ahead_of_clock = true;
                 let at = headers.iter().position(|h| h.block_hash() == hash);
-                headers.truncate(at.unwrap_or(0));
-                if headers.is_empty() {
-                    return;
-                }
+                too_new = at;
+                headers.truncate(at.map_or(0, |at| at + 1));
             }
             Err(e) => {
                 self.mark_bad(i, e.to_string());
                 return;
             }
         }
-        if self.settings.network == Network::Signet {
+        if self.settings.network == Network::Signet && !headers.is_empty() {
             match self.signed_prefix(i, &headers).await {
                 Some(n) => headers.truncate(n),
                 None => return,
             }
-            if headers.is_empty() {
-                return;
-            }
+        }
+        if let Some(at) = too_new {
+            headers.truncate(at);
+        }
+        if headers.is_empty() {
+            return;
         }
         let (result, added_headers) = {
             let mut chain = self.chain.write().unwrap_or_else(|e| e.into_inner());
@@ -3630,6 +3643,14 @@ impl Node {
         }
     }
 
+    /// Our tip is held just below a retarget until the walk back proves its
+    /// period's first header (see [`Node::hold_retarget`]).
+    fn held_below_retarget(&self) -> bool {
+        let chain = self.read_chain();
+        lock(&self.retarget_hold)
+            .is_some_and(|at| chain.tip_height() + 1 >= at && !chain.walk_back_done())
+    }
+
     /// Hold back the retarget header at `at`, with a warning saying why.
     /// The warning is about our best chain only: once it is past `at`, a
     /// header someone offers there on another branch changes nothing.
@@ -3799,14 +3820,16 @@ impl Node {
 
     fn update_lag(&self, now: u64) {
         let best = self.read_chain().tip_height();
+        let held = self.held_below_retarget();
         for h in &self.sources {
             let mut st = lock(&h.state);
             let behind = st.allows_request(now, RequestKind::Lookup)
                 && match st.tip_height {
                     Some(t) => best > t + LAG_BLOCKS,
-                    // It answers, but its tip never lands on our chain (one
-                    // held back for our clock is reported apart).
-                    None => !st.follows_us && !st.ahead_of_clock && st.last_ok.is_some(),
+                    // It answers, but its tip never lands on our chain. One
+                    // held back for our clock is reported apart, and while
+                    // our own retarget hold stops us, no new tip can land.
+                    None => !held && !st.follows_us && !st.ahead_of_clock && st.last_ok.is_some(),
                 };
             if behind {
                 let since = *st.behind_since.get_or_insert(now);

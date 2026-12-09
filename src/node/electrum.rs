@@ -28,7 +28,7 @@ pub(super) enum ProofCheck {
     Verified(BlockHash),
     /// The proof, or the explorer's own answers about it, are wrong.
     Wrong,
-    /// We couldn't check it yet: our chain doesn't have that block, or our own
+    /// We couldn't check it yet: it's in the block after our tip, or our own
     /// vote for an old header failed. That says nothing about the explorer.
     Unknown,
 }
@@ -293,20 +293,26 @@ impl<'a> Spare<'a> {
                             })
                         })
                         .await?;
+                    // The explorer can't back up its own proof.
                     let Some((_, Ok(hash))) = reply else {
-                        return Ok(ProofCheck::Unknown);
+                        return Ok(ProofCheck::Wrong);
                     };
                     hash
                 }
             },
         };
         let local = self.node.with_chain(|c| {
-            (height >= c.base_height()).then(|| c.hash_at(height).and_then(|h| c.header(&h)))
+            (height >= c.base_height()).then(|| {
+                let header = c.hash_at(height).and_then(|h| c.header(&h));
+                (header, height <= c.tip_height().saturating_add(1))
+            })
         });
         let header = match local {
-            Some(Some(header)) => header,
-            // Above our tip: the explorer may simply be a block ahead of us.
-            Some(None) => return Ok(ProofCheck::Unknown),
+            Some((Some(header), _)) => header,
+            // The explorer may simply have the next block before our next poll.
+            Some((None, true)) => return Ok(ProofCheck::Unknown),
+            // No honest explorer is further ahead of us than that.
+            Some((None, false)) => return Ok(ProofCheck::Wrong),
             None => match self.node.old_header_with_spare(height, self).await {
                 Ok(header) => header,
                 Err(e) if e.message == busy().message => return Err(e),

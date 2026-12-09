@@ -4286,3 +4286,69 @@ async fn a_failed_old_header_vote_blames_no_explorer_for_its_proof() {
         );
     }
 }
+
+// A made-up confirmed payment on tag 7, listed and proven by `liar` alone
+// in a block at `height` of its own chain. Returns the liar's chain.
+fn made_up_payment(blocks: &[Block], liar: &FakeSource, height: u32) -> Vec<Block> {
+    let mut theirs = blocks.to_vec();
+    extend(&mut theirs, height - 1 - (blocks.len() as u32 - 1), 9);
+    let pay = spend(&blocks[1].txdata[0], 0, 700, 7);
+    let prev = theirs.last().unwrap().header;
+    theirs.push(mine(&prev, height, vec![pay], 9, REGTEST_BITS));
+    liar.set_chain(&theirs);
+    theirs
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explorer_listing_past_the_next_block_is_still_flagged() {
+    for ahead in [2, 1000] {
+        let blocks = build_chain(3, 3);
+        let (node, sources, _) = history_setup(&blocks).await;
+        let tip = blocks.len() as u32 - 1;
+        let theirs = made_up_payment(&blocks, &sources[0], tip + ahead);
+        chain_list(&sources[0], 7, &[mined(&theirs, theirs.len() - 1, 1)]);
+        assert!(node.scripthash_history(script_hash(7)).await.is_err());
+        // Only the block right after our tip may be one we haven't polled yet.
+        assert!(
+            node.alarms().contains_key("history-bad-proof:a"),
+            "{ahead} blocks ahead: {:?}",
+            node.alarms().keys().collect::<Vec<_>>()
+        );
+        assert!(node.alarms().contains_key("history-unverifiable:a"));
+        assert!(!node.alarms().contains_key("history-bad-proof:b"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explorer_that_cannot_back_up_its_own_proof_is_flagged() {
+    for error in [
+        SourceError::Invalid("not a hash".into()),
+        SourceError::Http {
+            status: 500,
+            body: String::new(),
+        },
+    ] {
+        let blocks = build_chain(3, 3);
+        let (node, sources, _) = history_setup(&blocks).await;
+        let tip = blocks.len() as u32 - 1;
+        // The proof is for the next block, but a lists the payment in a block
+        // we have, says it knows no status for it and can't name that block.
+        let theirs = made_up_payment(&blocks, &sources[0], tip + 1);
+        let pay = theirs[tip as usize + 1].txdata[1].compute_txid();
+        let mut row = mined(&theirs, tip as usize + 1, 1);
+        row.block_height = Some(1);
+        row.block_hash = Some(blocks[1].block_hash());
+        chain_list(&sources[0], 7, &[row]);
+        sources[0].with(|s| {
+            s.missing_status = Some(pay);
+            s.hash_at_error = Some((tip + 1, error.clone()));
+        });
+        assert!(node.scripthash_history(script_hash(7)).await.is_err());
+        assert!(
+            node.alarms().contains_key("history-bad-proof:a"),
+            "{error:?}: {:?}",
+            node.alarms().keys().collect::<Vec<_>>()
+        );
+        assert!(node.alarms().contains_key("history-unverifiable:a"));
+    }
+}

@@ -476,7 +476,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (128)
+## electrum.rs: the Electrum TCP protocol (130)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -607,6 +607,8 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | unsubscribing_or_disconnecting_cancels_a_parked_refresh | After an unsubscribe or a disconnect, a refresh stuck in a 50 s explorer call no longer holds an explorer slot: two new lookups both succeed at once. |
 | an_explorer_one_block_ahead_is_not_blamed_for_its_newest_payment | Both explorers list a payment in a block we haven't polled yet. The lookup fails without any history alarm, and after our next poll the payment shows at its height. |
 | a_failed_old_header_vote_blames_no_explorer_for_its_proof | Below the checkpoint, our own vote for a proof's header fails (one explorer times out). The lookup fails without any history alarm. |
+| an_explorer_listing_past_the_next_block_is_still_flagged | One explorer lists and proves a made-up payment 2 or 1,000 blocks past our tip. Only the block right after our tip can be one we haven't polled yet, so it gets history-bad-proof and history-unverifiable; the other explorer gets nothing. |
+| an_explorer_that_cannot_back_up_its_own_proof_is_flagged | One explorer proves a made-up payment at a height other than its listing, has no status for it, and answers its own block-hash request with an invalid body or a 500. That's its fault, not ours: history-bad-proof and history-unverifiable. |
 
 ## src/electrum.rs: unit tests (2)
 
@@ -657,4 +659,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 560 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 562 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -282,7 +282,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (131)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (136)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -320,7 +320,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | two_confirmed_rejections_return_core_error_unless_a_peer_accepts | Two explorers report confirmation using different messages. The RPC returns −27 with Core’s exact UTXO message when the third explorer refuses, and the txid when it accepts. |
 | one_confirmed_rejection_returns_missing_inputs | One HTTP 400 chain claim yields −25 missing inputs when the other explorer supplies −27 with unrelated text or a confirmation message on HTTP 404 or 500. |
 | only_http_400_duplicate_replies_count_as_already_known | Each of the four duplicate messages succeeds on HTTP 400 and logs at info. HTTP 404 and 500 with the same messages fail. |
-| a_status_failure_records_only_a_local_description | A failed transaction-status GET records the HTTP status and a fixed local description in the source’s last error. |
+| a_status_failure_records_only_a_local_description | A failed transaction-status GET (from `getmempoolentry`, on the polling circuit) records the HTTP status and a fixed local description in the source’s last error. |
 | header_mismatch_diagnostics_omit_the_unverified_candidate_hash | A false tip and mismatched header produce a warning and a source alarm. Both omit the explorer’s candidate hash. |
 | refusal_diagnostics_only_expose_locally_chosen_reasons | Each refusal warns with the txid, configured source, code and local reason. Logs, status and the RPC response keep the explorer's text and witness-sized secret private. |
 | only_a_synced_best_chain_watch_answers_already_in_chain | A synced watch answers −27 locally. A stale node relays, and both explorers receive the transaction after a reorg. |
@@ -413,9 +413,14 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_client_hanging_up_doesnt_stop_the_broadcast_or_its_watch | The client gives `sendrawtransaction` 5 seconds (like LDK Node) and hangs up while one explorer is still slow. That explorer still gets the POST, and the transaction is still watched. |
 | a_broadcast_spent_by_a_confirmed_conflict_is_retired_quietly | Another spend of the same output is mined and proven on our best chain. One refused re-send later the broadcast is retired: no alarm, out of our mempool and gettxspendingprevout, no more POSTs, a log line naming the spender, and none of the lookups use the polling circuit. |
 | a_conflict_that_is_only_in_a_mempool_doesnt_retire_a_broadcast | An unconfirmed conflict could still lose, so the broadcast stays watched and the not-seen alarm still fires. |
-| our_own_replacement_retires_the_transaction_it_replaced | An accepted RBF replacement sent through the RPC retires the original at once: one entry in our mempool, the replacement is the spender, and no re-sends or alarms for the original. |
+| our_own_replacement_quiets_the_original_until_it_confirms | An RBF replacement sent through the RPC takes the original's place: one entry in our mempool, and the replacement is the spender. The original is still offered to explorers that dropped it (one may have refused the replacement) but raises no alarm, and it's let go once the replacement confirms. |
 | broadcast_follow_ups_use_isolated_circuits | A follow-up check opens one isolated session per explorer and makes zero calls on the polling circuit. |
-| a_parent_and_child_sent_one_by_one_are_both_resent_to_a_source_that_dropped_them | The Zeus and Core Lightning CPFP path: a parent then a child through `sendrawtransaction`. One explorer drops both and refuses orphans; within five minutes it holds both again, with no alarm. |
+| a_parent_and_child_sent_one_by_one_are_both_resent_to_a_source_that_dropped_them | The Zeus and Core Lightning CPFP path: a parent then a child through `sendrawtransaction`. One explorer drops both and refuses orphans; within five minutes it holds both again, with no alarm. The child's txid sorts first, so that explorer refuses it once as an orphan, and the test checks it did (three POSTs of the child). |
+| a_follow_up_circuit_doesnt_count_toward_the_polling_circuits_health | A follow-up's fresh circuit failing to build doesn't cool the source or set its last error, and a follow-up that works doesn't refresh its last good answer. |
+| a_newer_send_only_one_explorer_took_doesnt_drop_the_older_one | Only bob took the first version and only alice took the bump. When bob drops the first version, it is re-sent to him. |
+| conflict_lookups_need_a_missing_inputs_refusal_and_run_once_per_block | A 20-input sweep refused with "txn-mempool-conflict" costs no outspend lookups. Refused with "missing or spent inputs", it costs 20 once, then none again on the same tip. |
+| a_reorg_that_drops_the_conflict_brings_the_broadcast_back | After retiring a broadcast for a mined conflict, a longer branch without the conflict puts it back in our mempool and re-sends it. |
+| shutdown_waits_for_a_hung_up_send_past_the_drain_cap | Sixteen hung-up sends fill every drain, and a seventeenth hangs up too. Shutdown still waits until the slow explorer has the seventeenth and it's watched. |
 
 ## saved_state.rs: restarts (24)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
@@ -656,4 +661,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 559 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 564 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

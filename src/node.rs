@@ -553,6 +553,8 @@ struct BroadcastPosts {
     // entry's outstanding callers still agree on the newest accepted submission.
     last_submission: AtomicU64,
     sources: Mutex<HashMap<(usize, Arc<str>), InFlightPost>>,
+    // The tip at which each source last looked for a mined conflict.
+    conflict_tips: Mutex<HashMap<usize, BlockHash>>,
 }
 
 #[derive(Default)]
@@ -574,6 +576,9 @@ struct BroadcastServer {
     runtime: tokio::runtime::Handle,
     node: Weak<Node>,
     drains: Arc<tokio::sync::Semaphore>,
+    // Hung-up callers' sends that found every drain busy. They can't be
+    // refused or finished inline, so shutdown waits for them separately.
+    overflow: Mutex<tokio::task::JoinSet<()>>,
 }
 
 // One explicit send's POSTs. A client that hangs up (LDK Node gives a
@@ -601,7 +606,6 @@ impl Drop for Fanout {
         let Some(server) = self.node.broadcast_server.get() else {
             return;
         };
-        let permit = server.drains.clone().try_acquire_owned().ok();
         let mut pending = std::mem::take(&mut self.pending);
         let mut answers = std::mem::take(&mut self.answers);
         let (node, txid, hex, posts) = (
@@ -612,15 +616,24 @@ impl Drop for Fanout {
         );
         let (submission, watched) = (self.submission, self.watched);
         info!(%txid, outstanding = pending.len(), "broadcast caller went away; finishing the send");
-        server.runtime.spawn(async move {
-            let _permit = permit;
+        let drain = async move {
             while let Some(answer) = pending.next().await {
                 answers.push(answer);
             }
             answers.sort_unstable_by_key(|p| p.source);
             let sends = node.count_broadcast_answers(answers);
             let _ = node.finish_broadcast(txid, hex, posts, submission, watched, sends);
-        });
+        };
+        if let Ok(permit) = server.drains.clone().try_acquire_owned() {
+            server.runtime.spawn(async move {
+                let _permit = permit;
+                drain.await;
+            });
+        } else {
+            let mut overflow = lock(&server.overflow);
+            while overflow.try_join_next().is_some() {}
+            overflow.spawn_on(drain, &server.runtime);
+        }
     }
 }
 
@@ -718,6 +731,12 @@ impl BroadcastPosts {
                 );
                 slot
             })
+    }
+
+    /// Whether source `i` hasn't looked for a mined conflict at `tip` yet.
+    /// One can only appear with a new block, so once per tip is enough.
+    fn conflict_lookup_due(&self, i: usize, tip: BlockHash) -> bool {
+        lock(&self.conflict_tips).insert(i, tip) != Some(tip)
     }
 }
 
@@ -906,6 +925,9 @@ pub struct Node {
     // Shares explicit sends while there is no pending entry (before the first
     // acceptance, or when expiry finishes before an overlapping renewal).
     starting_posts: Mutex<HashMap<Txid, Weak<BroadcastPosts>>>,
+    // Broadcasts retired for a conflict mined in this block, until it is
+    // BROADCAST_WATCH_DEPTH deep (see Node::retire_broadcast).
+    replaced_broadcasts: Mutex<BTreeMap<Txid, (BlockHash, Pending)>>,
     #[cfg(feature = "server")]
     broadcast_server: std::sync::OnceLock<BroadcastServer>,
     broadcast_slots: [futures::lock::Mutex<()>; 4],
@@ -1302,6 +1324,7 @@ impl Node {
             pending: Mutex::new(BTreeMap::new()),
             mempool_sightings: Mutex::default(),
             starting_posts: Default::default(),
+            replaced_broadcasts: Default::default(),
             #[cfg(feature = "server")]
             broadcast_server: Default::default(),
             broadcast_slots: Default::default(),
@@ -1968,14 +1991,18 @@ impl Node {
         F: FnOnce(Arc<dyn Source>) -> Fut,
         Fut: Future<Output = Result<T, SourceError>>,
     {
-        self.call_source(i, deadline, RequestKind::Lookup, f).await
+        self.call_source(i, deadline, RequestKind::Lookup, None, f)
+            .await
     }
 
+    /// One request within source `i`'s budget, on `session` when given (a
+    /// circuit of its own: see [`Node::dispatched`]) or else on the source.
     async fn call_source<T, F, Fut>(
         &self,
         i: usize,
         deadline: Option<Instant>,
         kind: RequestKind,
+        session: Option<Arc<dyn Source>>,
         f: F,
     ) -> Result<T, SourceError>
     where
@@ -2024,7 +2051,7 @@ impl Node {
         if !token.dispatch(deadline, self.clock.as_ref(), kind)? {
             return futures::future::pending().await;
         }
-        self.dispatched(i, None, kind, f).await
+        self.dispatched(i, session, kind, f).await
     }
 
     // A circuit-local failure cannot establish failure of the ordinary route.
@@ -4653,21 +4680,26 @@ impl Node {
             runtime,
             node: Arc::downgrade(self),
             drains: Arc::new(tokio::sync::Semaphore::new(MAX_BROADCAST_DRAINS as usize)),
+            overflow: Default::default(),
         });
     }
 
     #[cfg(feature = "server")]
     pub async fn wait_for_broadcast_drains(&self) {
         if let Some(server) = self.broadcast_server.get() {
-            let live = MAX_BROADCAST_DRAINS as usize - server.drains.available_permits();
+            let mut overflow = std::mem::take(&mut *lock(&server.overflow));
+            let live =
+                MAX_BROADCAST_DRAINS as usize - server.drains.available_permits() + overflow.len();
             if live > 0 {
                 info!(live, "shutdown waiting for broadcast drains");
             }
-            let _ = tokio::time::timeout(
-                Duration::from_secs(30),
-                server.drains.acquire_many(MAX_BROADCAST_DRAINS),
-            )
-            .await;
+            let all = async {
+                let _ = server.drains.acquire_many(MAX_BROADCAST_DRAINS).await;
+                while overflow.join_next().await.is_some() {}
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(30), all).await;
+            // Past the wait they carry on like the others, rather than abort.
+            overflow.detach_all();
         }
     }
 
@@ -4836,21 +4868,6 @@ impl Node {
                 publisher.accepted(&hex);
             }
         }
-        // An explorer took this one, so an earlier broadcast of ours that
-        // spends the same output was replaced (RBF) or double-spent.
-        let inputs = Self::inputs_of(&hex);
-        let replaced: Vec<Txid> = pending
-            .iter()
-            .filter(|(t, p)| {
-                **t != txid
-                    && p.confirmation.is_none()
-                    && Self::inputs_of(&p.hex).iter().any(|o| inputs.contains(o))
-            })
-            .map(|(t, _)| *t)
-            .collect();
-        for old in replaced {
-            self.retire_broadcast(&mut pending, old, txid, None);
-        }
         pending.insert(
             txid,
             Pending {
@@ -4888,31 +4905,56 @@ impl Node {
             .unwrap_or_default()
     }
 
-    /// Stop following a broadcast that `by` replaced or double-spent (proven
-    /// in `block`, when given), and our broadcasts that spend its outputs:
-    /// none of them can confirm now. No more re-sends and no not-seen alarm.
+    /// Our broadcasts that a newer one of ours replaced (RBF) or
+    /// double-spent: another entry, confirmed or sent later, spends one of
+    /// their inputs. They're still followed and re-sent, because an
+    /// explorer may have refused the newer one, but their absence raises no
+    /// alarm and they aren't listed as in our mempool.
+    fn superseded(pending: &BTreeMap<Txid, Pending>) -> BTreeSet<Txid> {
+        let mut newest = HashMap::new();
+        let inputs: Vec<_> = pending
+            .iter()
+            .map(|(&txid, p)| {
+                let rank = (p.confirmation.is_some(), p.first_sent, p.generation, txid);
+                let inputs = Self::inputs_of(&p.hex);
+                for &o in &inputs {
+                    let best = newest.entry(o).or_insert(rank);
+                    *best = rank.max(*best);
+                }
+                (txid, inputs)
+            })
+            .collect();
+        inputs
+            .into_iter()
+            .filter(|(txid, inputs)| inputs.iter().any(|o| newest[o].3 != *txid))
+            .map(|(txid, _)| txid)
+            .collect()
+    }
+
+    /// Stop following a broadcast that `by` replaced or double-spent in
+    /// best-chain block `block`, and our broadcasts that spend its outputs:
+    /// none of them can confirm while that block stands. No more re-sends
+    /// and no not-seen alarm. They're kept aside until the block is
+    /// [`BROADCAST_WATCH_DEPTH`] deep: a reorg that drops it brings them
+    /// back (see [`Node::restore_replaced_broadcasts`]).
     fn retire_broadcast(
         &self,
         pending: &mut BTreeMap<Txid, Pending>,
         txid: Txid,
         by: Txid,
-        block: Option<BlockHash>,
+        block: BlockHash,
     ) {
+        let mut replaced = lock(&self.replaced_broadcasts);
         let mut retiring = vec![txid];
         while let Some(old) = retiring.pop() {
-            if pending.remove(&old).is_none() {
+            let Some(p) = pending.remove(&old) else {
                 continue;
-            }
-            match block {
-                _ if old != txid => {
-                    info!(txid = %old, replaced = %txid, "broadcast depends on a replaced one; no longer following it");
-                }
-                Some(block) => {
-                    info!(%txid, spender = %by, %block, "broadcast replaced or double-spent by a confirmed transaction; no longer following it");
-                }
-                None => {
-                    info!(%txid, replacement = %by, "broadcast replaced or double-spent by our newer broadcast; no longer following it");
-                }
+            };
+            replaced.insert(old, (block, p));
+            if old == txid {
+                info!(%txid, spender = %by, %block, "broadcast replaced or double-spent by a confirmed transaction; no longer following it");
+            } else {
+                info!(txid = %old, replaced = %txid, "broadcast depends on a replaced one; no longer following it");
             }
             for alarm in [
                 "broadcast-not-seen",
@@ -4927,6 +4969,37 @@ impl Node {
                     .filter(|(_, p)| Self::inputs_of(&p.hex).iter().any(|o| o.txid == old))
                     .map(|(t, _)| *t),
             );
+        }
+    }
+
+    /// Follow a retired broadcast again, like one of ours disconnected,
+    /// once the block with its conflict leaves our best chain. Forget it
+    /// once that block is [`BROADCAST_WATCH_DEPTH`] deep.
+    fn restore_replaced_broadcasts(&self) {
+        if lock(&self.replaced_broadcasts).is_empty() {
+            return;
+        }
+        // The same lock order as a tip switch, as in record_confirmation.
+        let chain = self.read_chain();
+        let mut pending = lock(&self.pending);
+        let mut replaced = lock(&self.replaced_broadcasts);
+        let disconnected: Vec<Txid> = replaced
+            .iter()
+            .filter(|(_, (block, _))| chain.confirmations(block).is_none())
+            .map(|(&txid, _)| txid)
+            .collect();
+        replaced.retain(|_, (block, _)| {
+            chain
+                .confirmations(block)
+                .is_none_or(|depth| depth < BROADCAST_WATCH_DEPTH)
+        });
+        for txid in disconnected {
+            let Some((block, mut p)) = replaced.remove(&txid) else {
+                continue;
+            };
+            info!(%txid, %block, "the block that replaced our broadcast was disconnected; resending");
+            self.schedule_disconnect(&mut p);
+            pending.entry(txid).or_insert(p);
         }
     }
 
@@ -5015,7 +5088,7 @@ impl Node {
 
     async fn post_once(&self, i: usize, txid: Txid, hex: &str) -> PostAnswer {
         let result = self
-            .call_source(i, None, RequestKind::Broadcast, |s| async move {
+            .call_source(i, None, RequestKind::Broadcast, None, |s| async move {
                 let answer = post_raw(s, hex).await;
                 if already_known(&answer) {
                     info!(%txid, source = %self.name(i), "explorer already had it");
@@ -5069,17 +5142,31 @@ impl Node {
 
     /// Claim each due generation once, including while waiting for a source slot.
     pub async fn recheck_broadcasts(&self) {
+        self.restore_replaced_broadcasts();
         let now = self.now();
         let ready = self.is_ready();
         let mut due = Vec::new();
         let mut resends = Vec::new();
+        let alarming = |p: &Pending| {
+            p.confirmation.is_none()
+                && p.last_seen < MIN_AGREEING
+                && now.saturating_sub(p.unseen_since) >= BROADCAST_ALARM_SECS
+        };
+        let superseded = {
+            let pending = lock(&self.pending);
+            if pending.values().any(&alarming) {
+                Self::superseded(&pending)
+            } else {
+                BTreeSet::new()
+            }
+        };
         for (&txid, p) in lock(&self.pending).iter_mut() {
             if p.confirmation.is_some() {
                 continue;
             }
-            let unseen_age = now.saturating_sub(p.unseen_since);
-            if p.last_seen < MIN_AGREEING && unseen_age >= BROADCAST_ALARM_SECS {
-                self.broadcast_alarm(txid, p.last_seen, unseen_age);
+            if alarming(&*p) {
+                let unseen_age = now.saturating_sub(p.unseen_since);
+                self.broadcast_alarm(txid, p.last_seen, unseen_age, superseded.contains(&txid));
             }
             if ready
                 && !p.needs_restore_check
@@ -5200,7 +5287,7 @@ impl Node {
                     .get(&txid)
                     .is_some_and(|p| p.generation == generation && p.confirmation.is_none())
             {
-                self.retire_broadcast(&mut pending, txid, spender, Some(block));
+                self.retire_broadcast(&mut pending, txid, spender, block);
                 return;
             }
         }
@@ -5304,7 +5391,9 @@ impl Node {
             }
         }
         p.last_seen = seen;
-        self.broadcast_alarm(txid, seen, self.now().saturating_sub(p.unseen_since));
+        let age = self.now().saturating_sub(p.unseen_since);
+        let superseded = seen < MIN_AGREEING && Self::superseded(&pending).contains(&txid);
+        self.broadcast_alarm(txid, seen, age, superseded);
     }
 
     /// A txid proof alone cannot identify the mined witness. Take the bytes
@@ -5351,11 +5440,28 @@ impl Node {
         }
         self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
         self.clear_alarm(&format!("broadcast-forgotten:{txid}"));
+        // Our earlier broadcasts that this one replaced or double-spent.
+        let replaced: Vec<Txid> = pending
+            .iter()
+            .filter(|(t, p)| {
+                **t != txid
+                    && p.confirmation.is_none()
+                    && Self::inputs_of(&p.hex)
+                        .iter()
+                        .any(|o| tx.input.iter().any(|i| i.previous_output == *o))
+            })
+            .map(|(&t, _)| t)
+            .collect();
+        for old in replaced {
+            self.retire_broadcast(&mut pending, old, txid, block);
+        }
     }
 
-    fn broadcast_alarm(&self, txid: Txid, seen: usize, age: u64) {
+    /// A newer broadcast of ours that took this one's place (`superseded`)
+    /// explains its absence: no alarm for that.
+    fn broadcast_alarm(&self, txid: Txid, seen: usize, age: u64, superseded: bool) {
         let code = format!("broadcast-not-seen:{txid}");
-        if seen >= MIN_AGREEING {
+        if seen >= MIN_AGREEING || superseded {
             self.clear_alarm(&code);
         } else if age >= BROADCAST_ALARM_SECS {
             self.set_alarm(
@@ -5464,6 +5570,10 @@ impl Node {
                     info!(%txid, source = %self.name(i), "re-sent broadcast to a source that didn't have it");
                 } else if sends.already_confirmed == 0
                     && sends.answered.contains(&i)
+                    // Only "missing or spent inputs" can mean a mined conflict.
+                    && sends.errors.iter().any(|e| e.code == RPC_VERIFY_ERROR)
+                    && self.is_ready()
+                    && posts.conflict_lookup_due(i, self.read_chain().tip_hash())
                     && let Some((spender, block)) =
                         self.confirmed_conflict(i, &session, txid, hex).await
                 {
@@ -5484,8 +5594,10 @@ impl Node {
         }
     }
 
-    /// [`Node::call`] on a broadcast follow-up's own session: the same
-    /// budget and backoff, but never the source's polling circuit.
+    /// [`Node::call`] on a broadcast follow-up's own session: the source's
+    /// budget, but never its polling circuit, and the answer doesn't count
+    /// toward that circuit's health (a fresh circuit failing to build says
+    /// nothing about it).
     async fn call_on<T, F, Fut>(
         &self,
         i: usize,
@@ -5496,8 +5608,8 @@ impl Node {
         F: FnOnce(Arc<dyn Source>) -> Fut,
         Fut: Future<Output = Result<T, SourceError>>,
     {
-        let session = session.clone();
-        self.call(i, move |_| f(session)).await
+        self.call_source(i, None, RequestKind::Lookup, Some(session.clone()), f)
+            .await
     }
 
     /// After source `i` refused to take our transaction back: a different
@@ -5569,9 +5681,11 @@ impl Node {
     /// Which of our own unconfirmed broadcasts spends this output, if any.
     pub fn our_spender_of(&self, txid: Txid, vout: u32) -> Option<Txid> {
         let outpoint = OutPoint { txid, vout };
-        lock(&self.pending)
+        let pending = lock(&self.pending);
+        let superseded = Self::superseded(&pending);
+        pending
             .iter()
-            .filter(|(_, p)| p.confirmation.is_none())
+            .filter(|(t, p)| p.confirmation.is_none() && !superseded.contains(*t))
             .find_map(|(t, p)| {
                 let bytes = Vec::<u8>::from_hex(&p.hex).ok()?;
                 let tx: Transaction = deserialize(&bytes).ok()?;
@@ -5584,9 +5698,11 @@ impl Node {
 
     /// Our own unconfirmed broadcasts: the only "mempool" we show.
     pub fn our_mempool(&self) -> Vec<(Txid, usize)> {
-        lock(&self.pending)
+        let pending = lock(&self.pending);
+        let superseded = Self::superseded(&pending);
+        pending
             .iter()
-            .filter(|(_, p)| p.confirmation.is_none())
+            .filter(|(t, p)| p.confirmation.is_none() && !superseded.contains(*t))
             .map(|(t, p)| (*t, p.hex.len() / 2))
             .collect()
     }

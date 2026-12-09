@@ -169,6 +169,7 @@ pub struct FakeState {
     pub last_raw_tx: Option<Txid>,
     pub isolated_calls: usize,
     pub merkle_calls: usize,
+    pub outspend_calls: usize,
     pub history_isolations: usize,
     /// Delay either chain pages (true) or mempool lists (false).
     pub history_delay: Option<(bool, Duration)>,
@@ -508,7 +509,8 @@ impl Source for FakeSource {
     }
 
     async fn outspend(&self, txid: Txid, vout: u32) -> Result<Outspend, SourceError> {
-        let s = self.guard().await?;
+        let mut s = self.guard().await?;
+        s.outspend_calls += 1;
         if let Some(o) = s.outspend_lie.get(&(txid, vout)) {
             return Ok(o.clone());
         }

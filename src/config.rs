@@ -240,6 +240,12 @@ fn host_port(url: &str) -> Option<(String, u16)> {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
+    // Tor ignores the labels in front of an onion's service id, and every
+    // port of one onion reaches the same operator: one onion, one explorer.
+    if let Some(rest) = host.strip_suffix(".onion") {
+        let service = rest.rsplit('.').next().unwrap_or(rest);
+        return Some((format!("{service}.onion"), 0));
+    }
     // Every spelling of "this machine" is one machine: localhost, 127.0.0.0/8,
     // ::1 and the IPv4-mapped form.
     let loopback = host == "localhost"
@@ -606,7 +612,7 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
         let key = host_port(&url);
         if let Some(prev) = sources.iter().find(|p| host_port(&p.url) == key) {
             return Err(ConfigError::BadValue(format!(
-                "sources {:?} and {name:?} use the same host and port; one explorer can only be one source",
+                "sources {:?} and {name:?} use the same host and port (or the same onion); one explorer can only be one source",
                 prev.name
             )));
         }

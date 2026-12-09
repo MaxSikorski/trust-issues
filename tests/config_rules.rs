@@ -495,3 +495,37 @@ fn two_sources_with_one_name_are_refused() {
         2
     );
 }
+
+#[test]
+fn an_onion_is_one_explorer_whatever_its_subdomain_or_port() {
+    // Tor ignores the labels in front of a v3 onion address, and every port
+    // of one onion reaches the same operator.
+    let host = MEMPOOL_ONION.trim_start_matches("http://");
+    for other in [
+        format!("http://www.{host}"),
+        format!("http://a.b.{host}"),
+        format!("http://{host}:8080"),
+        format!("http://WWW.{}", host.to_uppercase()),
+    ] {
+        let o = Overrides {
+            tor_socks: Some("127.0.0.1:9050".into()),
+            sources: Some(format!("a={MEMPOOL_ONION}/signet/api,b={other}/signet/api")),
+            ..Overrides::default()
+        };
+        let err = load_config(Some("network = \"signet\"\n"), &o).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("one explorer can only be one source"),
+            "{other}: {err}"
+        );
+    }
+    let o = Overrides {
+        tor_socks: Some("127.0.0.1:9050".into()),
+        sources: Some(format!(
+            "a={MEMPOOL_ONION}/signet/api,b={EMZY_ONION}/signet/api"
+        )),
+        ..Overrides::default()
+    };
+    let cfg = load_config(Some("network = \"signet\"\n"), &o).unwrap();
+    assert_eq!(cfg.sources.len(), 2, "two different onions are two explorers");
+}

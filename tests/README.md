@@ -263,7 +263,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_url_that_cannot_be_shown_safely_is_never_echoed | Malformed source URLs with a login (env and file) never appear in the output |
 | a_tor_address_with_a_login_is_refused_and_never_printed | `tor_socks` with `user:pw@` is refused from env and file, never printed |
 
-## adversarial.rs: lying, hiding and failing sources (37)
+## adversarial.rs: lying, hiding and failing sources (46)
 | Test | Checks |
 |---|---|
 | two_honest_sources_mean_synced_at_their_tip | Synced at the shared tip, with only the two-source fee coverage warning |
@@ -303,8 +303,17 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_saved_chain_ahead_of_our_clock_asks_no_explorer_until_the_clock_catches_up | No pinned checkpoint: while the saved chain waits for our clock, three more rounds ask no explorer for tip heights, hashes, headers or blocks (4d7ea63 re-proved the checkpoint first each round); once the clock is right it resumes at 6 |
 | a_source_that_leaves_our_chain_is_flagged_as_off_it | An explorer that followed us to 12 and switches to a tip it can't serve is flagged after 30 min with "hasn't been on our chain" (on 4d7ea63 its old height hid it) |
 | the_clock_behind_warning_goes_when_the_sources_that_raised_it_stop_answering | Three explorers raise `clock-behind`; NTP fixes the clock as two of them stop answering, and the warning goes (on 4d7ea63 their stale flags kept it up) |
+| sources_behind_the_spend_cannot_vote_unspent | Two explorers stuck below the block that spent an output can't vote "unspent" (their tip is below ours); with the one current explorer paused, `gettxout` answers null |
+| sources_one_block_behind_the_spend_cannot_vote_unspent | A spend mined privately in our tip block, with two explorers one block behind and the one at our tip paused: they can't vote "unspent" (a voter must be at our tip), so `gettxout` answers null |
+| a_spender_that_vanished_from_the_mempool_is_not_a_lie | A spender the explorer can no longer serve (replaced or evicted) makes `gettxout` null without marking the explorer bad |
+| a_voter_caught_lying_in_the_same_call_does_not_count | An "unspent" voter marked bad while `gettxout` fetches the funding tx no longer counts toward the two votes |
+| a_current_source_that_fails_its_outspend_makes_gettxout_null | An explorer at our tip whose outspend lookup fails (a Tor hiccup) might know of a spend the other two missed, so `gettxout` answers null |
+| a_source_whose_tip_we_cannot_place_cannot_vote_unspent | An explorer that moves to a tip whose header it won't serve can't vote "unspent" (a spend could be in that block), and isn't marked bad for it |
+| a_source_left_on_the_losing_branch_cannot_vote_unspent | Two explorers left on the losing branch of a reorg never saw the winning branch's spend, so with the third paused `gettxout` answers null |
+| a_current_source_cooling_off_makes_gettxout_null | Decided behaviour: while an explorer at our tip is inside its Retry-After, we don't ask it and `gettxout` answers null (fail closed), without sending it a request |
+| a_source_that_keeps_naming_spenders_it_does_not_have_is_marked_bad | An explorer that names a spender and then says it doesn't have it, three times in a row, is marked bad (one or two can be RBF races, and a spender it does have starts the count again); once it is quarantined, the other two agree and `gettxout` answers again |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (156)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (167)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -451,6 +460,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_replaced_parents_child_is_quiet_too | We send a parent, its child and a replacement of the parent. The explorers drop the parent and the child: only the replacement is listed, nothing spends the parent's output in our view, and no not-seen alarm is raised for either. |
 | a_failed_conflict_lookup_is_retried_on_the_same_tip | A conflict is mined but the first lookup's circuit fails on both explorers. The next check, with no new block, looks again and retires the broadcast quietly. |
 | testmempoolaccept_uses_an_isolated_circuit | `testmempoolaccept` looks up its inputs on one fresh circuit per explorer, never the polling one. |
+| testmempoolaccept_proves_a_mined_spend_off_the_polling_circuit | An input already spent in our tip block is refused for missing inputs, and the spender's status, Merkle proof and bytes all come over the lookup's own circuit. |
 | a_follow_up_fetches_the_confirming_block_off_the_polling_circuit | When a follow-up proves our transaction mined in a block polling couldn't fetch, it fetches that block on its own circuit. |
 | pausesource_takes_minutes_as_text_the_way_bitcoin_cli_sends_them | Minutes as a numeric string work (positional and named), with the same 1-1440 range; blank, padded, fractional, negative, word and overflowing strings get -8 |
 | lnds_getinfo_probe_gets_method_not_found_without_a_warning | `getinfo` gets -32601 and HTTP 404 with no WARN and no `/status` listing; other unknown methods still warn and are listed |
@@ -463,6 +473,16 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_client_picked_for_eviction_keeps_its_connection_once_it_logs_in | LND's request head is waiting when 64 silent connections arrive, so it's picked to make room before the server has read it. It still logs in, its body arrives later and it gets its 200, and the kept-alive connection answers again |
 | a_request_already_sent_survives_a_burst_of_silent_connections | A whole request (CLN's bitcoin-cli style) is waiting when 64 silent connections arrive: it's answered, and one more connection then closes only the oldest silent one, so the cap still holds |
 | a_body_cut_short_is_a_bad_request_not_too_large | A logged-in request whose body stops short (the client closes its side) gets 400, not 413 |
+| getrawtransaction_keeps_asking_until_a_confirmation_is_proven | An explorer whose index lags and still shows a mined tx as unconfirmed doesn't hide the other explorer's proof: both rotation orders give the block hash. Two explorers that don't know a txid give -5; lookups that only failed give -1 ("try again"), never -5 |
+| getrawtransaction_never_calls_an_unprovable_confirmation_unconfirmed | A tx confirmed below the checkpoint, with no walk yet, gets -1 instead of an answer without a block hash. A claim for a block that isn't on our chain doesn't block the other explorer's "unconfirmed" |
+| test_accept_ignores_one_explorers_unconfirmed_spend | One explorer showing a made-up, unconfirmed spend of the input doesn't make `testmempoolaccept` say missing inputs |
+| test_accept_allows_an_rbf_replacement_of_our_own_broadcast | A fee bump (same input, new txid) of our own unconfirmed broadcast is allowed; the explorers' mempool rules decide when we post it |
+| one_explorers_unconfirmed_is_not_enough_to_call_a_tx_unconfirmed | One explorer's "unconfirmed", with the other paused, gives -1 for verbose `getrawtransaction`, for someone else's tx and for our own broadcast |
+| test_accept_fetches_a_spender_only_once_its_confirmation_is_proven | For a fee bump of an unconfirmed three-input sweep, `testmempoolaccept` asks each explorer for one status per input and never fetches the spender's bytes |
+| verified_bytes_come_back_when_every_status_lookup_fails | With every status lookup failing, verbose `getrawtransaction` gives -1 but non-verbose (through the RPC) gives the bytes, of our own broadcast and of someone else's tx, with no status lookups |
+| non_verbose_getrawtransaction_gives_bytes_without_a_block | Non-verbose `getrawtransaction` (LDK's default) gives our own broadcast's bytes with one or every explorer paused, and a tx below an unwalked checkpoint |
+| unconfirmed_and_unknown_count_only_from_explorers_at_our_tip | Two explorers stuck below the tx's block can't call it unconfirmed while the current one is paused (-1). Their "not found" for our tip block's coinbase gives -1, not -5, verbose or not, and so does a tx only a failing explorer knows |
+| explorers_left_on_the_losing_branch_cannot_call_a_tx_unconfirmed | Two explorers on the losing branch, whose block 6 holds the tx too, can't call it unconfirmed on ours (-1 while the winning explorer is paused) |
 
 ## saved_state.rs: restarts (25)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
@@ -596,7 +616,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | electrum_relays_preserve_lnd_pending_witness_and_saved_state | Relaying another witness for an LND-pending txid leaves the saved state byte-for-byte intact. Junk fails decoding |
 | concurrent_and_recent_relays_post_once_per_source | Simultaneous and recent identical requests share one POST per explorer. After expiry both receive a fresh POST and the pending list stays empty |
 | lookup_errors_never_record_echoed_txids_in_status | Ordinary raw-transaction errors retain the HTTP status. Isolated Merkle errors leave shared diagnostics alone. Neither exposes the echoed txid. |
-| an_electrum_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve wallet lookups compete for four-token buckets. An LND lookup for a transaction held only by explorers fetches raw bytes and status immediately. Excess wallet requests receive busy |
+| an_electrum_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve wallet lookups compete for four-token buckets. An LND lookup for a transaction held only by explorers fetches raw bytes and both explorers' statuses immediately. Excess wallet requests receive busy |
 | only_two_electrum_explorer_operations_run_at_once | Four duplex clients start lookups against delayed sources. Only two reach the explorers in the first interval |
 | spare_token_waits_end_at_ten_or_thirty_seconds | At 0.099 req/s even a full bucket returns busy at ten seconds for reads and thirty for relay. Explorer call counts stay fixed |
 | old_header_votes_use_only_spare_tokens | A below-checkpoint header lookup times out at ten seconds without dispatching a vote at a configured rate of 0.01 req/s |
@@ -619,7 +639,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | a_batch_relay_cannot_start_another_post_after_its_deadline | One source receives the relay before the batch ends. A second source exits cooldown after the deadline and receives no POST |
 | idle_time_starts_when_the_last_lookup_finishes | Slow single and batched requests start just before idle expiry and get a full 900 seconds of idle time after completion |
 | a_header_change_during_a_batch_precedes_the_next_queued_reply | A subscribed client receives the finished batch, the new proven tip, then its already queued ping reply |
-| a_history_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve clients request payments. During transaction and parent verification, LND fetches raw bytes and status with zero elapsed time. Excess clients receive busy. |
+| a_history_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve clients request payments. During transaction and parent verification, LND fetches raw bytes and both explorers' statuses with zero elapsed time. Excess clients receive busy. |
 | omission_requires_ten_minutes_and_three_confirmations_and_clears | At ten minutes an omission is quiet at two confirmations and warns at three. The lagging source stays quiet. A repeated omission renews the 24-hour warning. Clean lookups of both the same and another address preserve it until expiry. |
 | only_foreign_transactions_and_corrupt_bytes_quarantine_the_supplier | A foreign transaction and substituted bytes quarantine their suppliers. An invalid branch raises a source-specific history warning. |
 | three_chain_pages_are_unioned_and_a_failed_second_page_is_incomplete | Both sources page through 60 entries. A cache hit makes no calls, and a failed second page after expiry leaves only one complete source |
@@ -758,4 +778,4 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 650 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 670 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

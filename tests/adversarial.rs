@@ -12,7 +12,7 @@ use common::*;
 use serde_json::{Value, json};
 use trust_issues::node::{
     FEE_MAX_AGE_SECS, FEE_REFRESH_SECS, LAG_SECS, ManualClock, Node, TIP_CRITICAL_SECS,
-    TIP_WARN_SECS,
+    TIP_WARN_SECS, UNKNOWN_SPENDER_STRIKES,
 };
 use trust_issues::rpc::dispatch;
 use trust_issues::source::{Outspend, Source, SourceError};
@@ -935,4 +935,240 @@ async fn the_clock_behind_warning_goes_when_the_sources_that_raised_it_stop_answ
         "{:?}",
         node.alarms().get("clock-behind")
     );
+}
+
+// ---------- gettxout votes only from sources that can see our whole chain ----------
+
+#[tokio::test(start_paused = true)]
+async fn sources_behind_the_spend_cannot_vote_unspent() {
+    let (mut blocks, funding) = chain_with_funding();
+    let spender = spend(&funding, 0, 900_000, 5);
+    blocks.push(mine(&blocks[5].header, 6, vec![spender], 1, REGTEST_BITS));
+    extend(&mut blocks, 2, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    // Stuck indexers: they can't see block 6, where the output was spent.
+    a.with(|s| s.visible = 5);
+    b.with(|s| s.visible = 5);
+    let (node, _) = started_node(&[a, b, c], &blocks).await;
+    assert_eq!(node.with_chain(|ch| ch.tip_height()), 8);
+    // The one source that sees the spend is paused.
+    dispatch(&node, "pausesource", &json!(["c"])).await.unwrap();
+    assert!(
+        node.get_txout(funding.compute_txid(), 0)
+            .await
+            .unwrap()
+            .is_none(),
+        "sources whose tip is below the spend must not vote unspent"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sources_one_block_behind_the_spend_cannot_vote_unspent() {
+    let (mut blocks, funding) = chain_with_funding();
+    let spender = spend(&funding, 0, 900_000, 5);
+    // Mined privately at our tip: never in any explorer's mempool.
+    blocks.push(mine(&blocks[5].header, 6, vec![spender], 1, REGTEST_BITS));
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    // A and B haven't polled block 6 yet.
+    a.with(|s| s.visible = 5);
+    b.with(|s| s.visible = 5);
+    let (node, _) = started_node(&[a, b, c], &blocks).await;
+    assert_eq!(node.with_chain(|ch| ch.tip_height()), 6);
+    dispatch(&node, "pausesource", &json!(["c"])).await.unwrap();
+    assert!(
+        node.get_txout(funding.compute_txid(), 0)
+            .await
+            .unwrap()
+            .is_none(),
+        "a source one block behind can't have seen a spend in our tip block"
+    );
+}
+
+#[tokio::test]
+async fn a_spender_that_vanished_from_the_mempool_is_not_a_lie() {
+    let (blocks, funding) = chain_with_funding();
+    // Replaced by RBF or evicted before we asked for it.
+    let replaced = spend(&funding, 0, 900_000, 5);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    a.with(|s| {
+        s.outspend_lie.insert(
+            (funding.compute_txid(), 0),
+            Outspend {
+                spent: true,
+                txid: Some(replaced.compute_txid()),
+                vin: Some(0),
+            },
+        )
+    });
+    let (node, _) = started_node(&[a, b], &blocks).await;
+    assert!(
+        node.get_txout(funding.compute_txid(), 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !has_alarm(&node, "source-bad:a"),
+        "a spender we can't fetch is no proof of a lie"
+    );
+}
+
+#[tokio::test]
+async fn a_voter_caught_lying_in_the_same_call_does_not_count() {
+    let (blocks, funding) = chain_with_funding();
+    let other = blocks[1].txdata[0].clone();
+    let mut saw_liar_first = false;
+    for liar_first in [true, false] {
+        let liar = FakeSource::honest("liar", &blocks);
+        // Bytes that don't hash to the funding txid.
+        liar.with(|s| s.raw_tx_override = Some(other.clone()));
+        let h = FakeSource::honest("h", &blocks);
+        let sources = if liar_first {
+            [liar.clone(), h.clone()]
+        } else {
+            [h.clone(), liar.clone()]
+        };
+        let (node, _) = started_node(&sources, &blocks).await;
+        let out = node.get_txout(funding.compute_txid(), 0).await.unwrap();
+        if has_alarm(&node, "source-bad:liar") {
+            saw_liar_first = true;
+            assert!(out.is_none(), "only one usable unspent voter is left");
+        }
+    }
+    assert!(saw_liar_first, "one of the two orders asks the liar first");
+}
+
+#[tokio::test]
+async fn a_current_source_that_fails_its_outspend_makes_gettxout_null() {
+    let (blocks, funding) = chain_with_funding();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    let (node, _) = started_node(&[a, b, c.clone()], &blocks).await;
+    // A Tor hiccup: c might have known of a spend the other two missed.
+    c.with(|s| {
+        s.fail_next
+            .push_back(SourceError::Transport("circuit".into()))
+    });
+    assert!(
+        node.get_txout(funding.compute_txid(), 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_source_whose_tip_we_cannot_place_cannot_vote_unspent() {
+    let (blocks, funding) = chain_with_funding();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    let (node, _) = started_node(&[a, b, c.clone()], &blocks).await;
+    dispatch(&node, "pausesource", &json!(["b"])).await.unwrap();
+    // C moves to a block whose header it won't serve: a spend could be in it.
+    let unknown = fork(&blocks, 5, 1, 9)[6].block_hash();
+    c.with(|s| s.tip_lie = Some(unknown));
+    node.tick().await;
+    assert!(!has_alarm(&node, "source-bad:c"));
+    assert!(
+        node.get_txout(funding.compute_txid(), 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_source_left_on_the_losing_branch_cannot_vote_unspent() {
+    let (blocks, funding) = chain_with_funding();
+    let losing = fork(&blocks, 5, 1, 9);
+    let mut winning = blocks.clone();
+    let spender = spend(&funding, 0, 900_000, 5);
+    winning.push(mine(&blocks[5].header, 6, vec![spender], 1, REGTEST_BITS));
+    extend(&mut winning, 1, 1);
+    let a = FakeSource::honest("a", &losing);
+    let b = FakeSource::honest("b", &losing);
+    let c = FakeSource::honest("c", &losing);
+    let (node, _) = started_node(&[a, b, c.clone()], &losing).await;
+    // C sees the branch with the spend, and it has more work.
+    c.set_chain(&winning);
+    node.tick().await;
+    assert_eq!(node.with_chain(|ch| ch.tip_hash()), winning[7].block_hash());
+    // A and B, one block behind on the losing side, never saw the spend.
+    dispatch(&node, "pausesource", &json!(["c"])).await.unwrap();
+    assert!(
+        node.get_txout(funding.compute_txid(), 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_current_source_cooling_off_makes_gettxout_null() {
+    let (blocks, funding) = chain_with_funding();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    let (node, _) = started_node(&[a, b, c.clone()], &blocks).await;
+    c.with(|s| {
+        s.fail_next.push_back(SourceError::RateLimited {
+            retry_after: Some(60),
+        })
+    });
+    node.tick().await;
+    assert_eq!(node.status()["sources"][2]["cooling"], true);
+    let before = c.with(|s| s.calls);
+    // Decided: fail closed. We didn't ask C, and it might know of a spend.
+    assert!(
+        node.get_txout(funding.compute_txid(), 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(c.with(|s| s.calls), before, "Retry-After is honoured");
+}
+
+#[tokio::test]
+async fn a_source_that_keeps_naming_spenders_it_does_not_have_is_marked_bad() {
+    let (blocks, funding) = chain_with_funding();
+    let invented = spend(&funding, 0, 900_000, 5);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    a.with(|s| {
+        s.outspend_lie.insert(
+            (funding.compute_txid(), 0),
+            Outspend {
+                spent: true,
+                txid: Some(invented.compute_txid()),
+                vin: Some(0),
+            },
+        )
+    });
+    let (node, _) = started_node(&[a.clone(), b, c], &blocks).await;
+    let txout = || async { node.get_txout(funding.compute_txid(), 0).await.unwrap() };
+    // One strike short, then a spender it does have: the count starts again.
+    for _ in 1..UNKNOWN_SPENDER_STRIKES {
+        assert!(txout().await.is_none());
+    }
+    a.with(|s| s.mempool.insert(invented.compute_txid(), invented.clone()));
+    assert!(txout().await.is_none());
+    a.with(|s| s.mempool.remove(&invented.compute_txid()));
+    for round in 1..=UNKNOWN_SPENDER_STRIKES {
+        assert!(txout().await.is_none());
+        assert_eq!(
+            has_alarm(&node, "source-bad:a"),
+            round == UNKNOWN_SPENDER_STRIKES,
+            "round {round}"
+        );
+    }
+    // Quarantined, A no longer vetoes: B and C agree it's unspent.
+    assert!(txout().await.is_some());
 }

@@ -445,17 +445,20 @@ fn a_blank_rpc_password_or_user_is_refused() {
     // bitcoind reads an empty rpcpassword as "cookie only"; here it would have
     // become a real login with no password, so it is refused instead.
     let sources = two_local_sources("http://localhost:3002", "http://localhost:3003");
-    for (user, password) in [
+    for (case, (user, password)) in [
         ("'fixture-user'", "''"),
         ("'fixture-user'", "'  '"),
         ("''", "'fixture-password'"),
         ("' '", "''"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let text = format!("rpc_user = {user}\nrpc_password = {password}\n{sources}");
         let err = parse_config(&text).unwrap_err().to_string();
         assert!(
             err.contains("must not be empty or blank") && err.contains("rpc_"),
-            "{user} {password}: {err}"
+            "blank-credential case {case}: {err}"
         );
         assert!(!err.contains("fixture"), "{err}");
     }

@@ -816,11 +816,13 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    systemd::ready(&format!(
-        "listening on {}, {}",
-        cfg.rpc_bind,
-        status_line(&node)
-    ));
+    // Ready for Lightning once the checkpoint is agreed, not when the port opens.
+    let starting = node.clone();
+    let (bind, poll_secs) = (cfg.rpc_bind, cfg.poll_interval_secs);
+    tokio::spawn(async move {
+        systemd::wait_until_ready(&starting, poll_secs, systemd::notify).await;
+        systemd::ready(&format!("listening on {bind}, {}", status_line(&starting)));
+    });
     let shutdown_node = node.clone();
     trust_issues::rpc::serve(listener, app, async move {
         shutdown_signal(&shutdown_node).await;

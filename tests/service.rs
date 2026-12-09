@@ -135,3 +135,60 @@ fn notify_sends_one_datagram_to_the_socket() {
         "abstract sockets are refused, not misread as a file path"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn systemd_hears_ready_only_once_the_checkpoint_is_agreed() {
+    // Before the checkpoint most calls answer -28, and LND and Core Lightning
+    // give up on a backend that keeps saying that. So units ordered after us
+    // must wait for the checkpoint, not just for the RPC port.
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use trust_issues::node::{ManualClock, Node};
+    use trust_issues::source::Source;
+    let blocks = build_chain(2, 1);
+    let sources: Vec<Arc<dyn Source>> = vec![
+        FakeSource::honest("a", &blocks),
+        FakeSource::honest("b", &blocks),
+    ];
+    let clock = Arc::new(ManualClock::new(u64::from(blocks[2].header.time) + 60));
+    let node = Arc::new(Node::new(
+        settings(Some((0, genesis().block_hash()))),
+        sources,
+        clock.clone(),
+    ));
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let waiter = tokio::spawn({
+        let (node, sent) = (node.clone(), sent.clone());
+        async move {
+            systemd::wait_until_ready(&node, 60, |m| {
+                sent.lock().unwrap().push(m.to_string());
+                true
+            })
+            .await
+        }
+    });
+
+    // Still starting and making progress: ask systemd for more start-up time.
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert!(!waiter.is_finished());
+    let asked = std::mem::take(&mut *sent.lock().unwrap());
+    assert_eq!(asked, vec!["EXTEND_TIMEOUT_USEC=90000000"; 3]);
+
+    // A start that has stopped making progress stops asking, so systemd's
+    // start timeout ends it.
+    clock.advance(systemd::stall_limit(60) + 1);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(!waiter.is_finished());
+
+    // The checkpoint is agreed: the wait ends at the next check.
+    node.start().await.unwrap();
+    node.tick().await;
+    assert!(node.is_ready());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(waiter.is_finished());
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "READY=1 is the caller's to send"
+    );
+}

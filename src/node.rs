@@ -92,6 +92,10 @@ pub const TIP_WARN_SECS: u64 = 90 * 60;
 pub const TIP_CRITICAL_SECS: u64 = 3 * 60 * 60;
 /// A source caught lying is ignored for a day.
 pub const BAD_FOR_SECS: u64 = 24 * 60 * 60;
+/// A source that names this many spenders in a row and then says it doesn't
+/// have them is treated as lying. One can be an RBF race; several in a row
+/// is an explorer inventing spends to make every `gettxout` null.
+pub const UNKNOWN_SPENDER_STRIKES: u32 = 3;
 #[cfg(feature = "server")]
 pub(crate) const DEFAULT_PAUSE_MINUTES: u64 = 60;
 #[cfg(feature = "server")]
@@ -310,6 +314,9 @@ struct SourceState {
     last_matched_step: Option<(u32, BlockHash)>,
     behind_since: Option<u64>,
     lagging: bool,
+    /// Spenders it named in a row and then said it doesn't have (see
+    /// [`UNKNOWN_SPENDER_STRIKES`]).
+    unknown_spenders: u32,
     fees: Option<Arc<FeeMap>>,
     fees_at: u64,
     /// How long this source took over its last walk-back header, not
@@ -1196,6 +1203,7 @@ impl Node {
                     last_matched_step: None,
                     behind_since: None,
                     lagging: false,
+                    unknown_spenders: 0,
                     fees: None,
                     fees_at: 0,
                     walk_took: None,
@@ -4291,25 +4299,31 @@ impl Node {
     }
 
     /// The first bytes from `order` that hash to `txid`. -5 only when two
-    /// sources say they don't know it; anything else is "try again".
+    /// sources at our tip say they don't know it and none failed (one that's
+    /// behind may not have the block it's in yet); anything else is "try again".
     async fn source_tx(&self, txid: Txid, order: &[usize]) -> Result<Transaction, RpcError> {
-        let mut not_found = 0;
+        let mut not_found = Vec::new();
+        let mut unsure = false;
         for &i in order {
             match self.call(i, |s| source_raw_tx(s, txid)).await {
-                Ok(raw) => {
-                    if let Some(tx) = self.check_source_tx(i, txid, &raw, true) {
-                        return Ok(tx);
-                    }
-                }
-                Err(SourceError::NotFound) => not_found += 1,
-                Err(_) => {}
+                Ok(raw) => match self.check_source_tx(i, txid, &raw, true) {
+                    Some(tx) => return Ok(tx),
+                    None => unsure = true,
+                },
+                Err(SourceError::NotFound) => not_found.push(i),
+                Err(_) => unsure = true,
             }
         }
-        Err(if not_found >= MIN_AGREEING {
-            RpcError::new(RPC_NOT_FOUND, "No such mempool or blockchain transaction")
-        } else {
-            RpcError::new(RPC_MISC_ERROR, "Transaction lookup failed; try again")
-        })
+        if unsure || self.count_at_our_tip(&not_found) < MIN_AGREEING {
+            return Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Transaction lookup failed; try again",
+            ));
+        }
+        Err(RpcError::new(
+            RPC_NOT_FOUND,
+            "No such mempool or blockchain transaction",
+        ))
     }
 
     /// Verified bytes alone, for callers that don't need the block
@@ -4324,8 +4338,9 @@ impl Node {
 
     /// A verified transaction and, when proven, the best-chain block it's in.
     /// LND takes "no block" and -5 as final, so we say unconfirmed only when
-    /// at least two sources said so and none failed, and -5 only when two
-    /// say they don't know it. Anything less answers "try again".
+    /// at least two sources at our tip said so and none failed, and -5 only
+    /// when two at our tip say they don't know it. Anything less answers
+    /// "try again".
     pub async fn get_tx(
         &self,
         txid: Txid,
@@ -4340,7 +4355,7 @@ impl Node {
             Some((tx, _)) => tx,
             None => self.source_tx(txid, &order).await?,
         };
-        let mut unconfirmed = 0;
+        let mut unconfirmed = Vec::new();
         let mut unsure = false;
         for i in order {
             match self.verified_confirmation(i, txid).await {
@@ -4351,11 +4366,11 @@ impl Node {
                     unsure = true;
                 }
                 Ok(Some(conf)) => return Ok((tx, Some(conf))),
-                Ok(None) => unconfirmed += 1,
+                Ok(None) => unconfirmed.push(i),
                 Err(()) => unsure = true,
             }
         }
-        if unsure || unconfirmed < MIN_AGREEING {
+        if unsure || self.count_at_our_tip(&unconfirmed) < MIN_AGREEING {
             return Err(RpcError::new(
                 RPC_MISC_ERROR,
                 "Transaction confirmation can't be checked yet; try again",
@@ -4485,7 +4500,32 @@ impl Node {
     }
 
     async fn check_spend(&self, i: usize, spender: Txid, outpoint: OutPoint) -> SpendCheck {
-        match self.call(i, |s| source_raw_tx(s, spender)).await {
+        let fetched = self.call(i, |s| source_raw_tx(s, spender)).await;
+        // One spender it doesn't have isn't a lie: a mempool spender can be
+        // replaced (RBF) or evicted between the outspend answer and this
+        // request. Several in a row is.
+        let struck_out = {
+            let mut st = lock(&self.sources[i].state);
+            match &fetched {
+                Ok(_) => st.unknown_spenders = 0,
+                Err(SourceError::NotFound) => st.unknown_spenders += 1,
+                Err(_) => {}
+            }
+            let out = st.unknown_spenders >= UNKNOWN_SPENDER_STRIKES;
+            if out {
+                st.unknown_spenders = 0;
+            }
+            out
+        };
+        if struck_out {
+            self.mark_bad(
+                i,
+                format!(
+                    "named {UNKNOWN_SPENDER_STRIKES} spenders in a row that it then said it doesn't have"
+                ),
+            );
+        }
+        match fetched {
             Ok(raw) => match verify_tx(&raw, spender) {
                 Ok(tx) if tx.input.iter().any(|inp| inp.previous_output == outpoint) => {
                     SpendCheck::Proven
@@ -4493,21 +4533,21 @@ impl Node {
                 Err(crate::proof::ProofError::SuspiciousSize) => SpendCheck::Unknown,
                 _ => SpendCheck::Disproven,
             },
-            // Not found isn't a lie: a mempool spender can be replaced (RBF)
-            // or evicted between the outspend answer and this request.
             Err(_) => SpendCheck::Unknown,
         }
     }
 
-    /// Source `i` may vote "unspent" only if it has seen every block a spend
-    /// could be in: its latest tip is on our best chain, at ours or one below.
-    /// (A lagging source is always further behind than that.)
-    fn can_vote_unspent(&self, i: usize, tip: u32) -> bool {
+    /// Source `i` has seen every block a spend or a transaction could be in:
+    /// its latest tip is our tip, on our best chain. Only such a source may
+    /// say "unspent" (`gettxout`), "unconfirmed" or "not found"
+    /// (`getrawtransaction`). One block behind isn't enough: our tip block
+    /// can hold a spend, or the transaction itself, that never passed
+    /// through its mempool. (A lagging source is always further behind.)
+    fn at_our_tip(&self, i: usize, tip: u32) -> bool {
         let traced = {
             let st = lock(&self.sources[i].state);
-            let current = st.usable(self.now())
-                && st.follows_us
-                && st.tip_height.is_some_and(|t| t.saturating_add(1) >= tip);
+            let current =
+                st.usable(self.now()) && st.follows_us && st.tip_height.is_some_and(|t| t >= tip);
             current.then_some(st.traced_tip).flatten()
         };
         // follows_us also holds for a known side branch, which may not
@@ -4515,8 +4555,14 @@ impl Node {
         traced.is_some_and(|t| self.read_chain().is_best(&t))
     }
 
+    /// How many of `sources` are at our tip now (see [`Node::at_our_tip`]).
+    fn count_at_our_tip(&self, sources: &[usize]) -> usize {
+        let tip = self.read_chain().tip_height();
+        sources.iter().filter(|&&i| self.at_our_tip(i, tip)).count()
+    }
+
     /// bitcoind's `gettxout`. "Spent" can be proven; "unspent" can't, so it
-    /// needs two up-to-date sources agreeing, none of them failing to answer,
+    /// needs two sources at our tip agreeing, none of them failing to answer,
     /// and a proven confirmation, or we answer null.
     pub async fn get_txout(&self, txid: Txid, vout: u32) -> Result<Option<Value>, RpcError> {
         let list = self.usable_list();
@@ -4547,9 +4593,9 @@ impl Node {
                     },
                     None => unsure = true,
                 },
-                Ok(_) if self.can_vote_unspent(i, tip) => unspent_voters.push(i),
-                // An up-to-date source that didn't answer might know of a spend.
-                Err(_) if self.can_vote_unspent(i, tip) => unsure = true,
+                Ok(_) if self.at_our_tip(i, tip) => unspent_voters.push(i),
+                // A source at our tip that didn't answer might know of a spend.
+                Err(_) if self.at_our_tip(i, tip) => unsure = true,
                 _ => {}
             }
         }
@@ -4564,13 +4610,7 @@ impl Node {
         };
         // get_tx can catch a voter lying (marked bad), and a voter can be
         // paused or fall behind meanwhile: count only those still eligible.
-        let tip = self.read_chain().tip_height();
-        if unspent_voters
-            .iter()
-            .filter(|&&i| self.can_vote_unspent(i, tip))
-            .count()
-            < MIN_AGREEING
-        {
+        if self.count_at_our_tip(&unspent_voters) < MIN_AGREEING {
             return Ok(None);
         }
         let (tip_hash, tip_height) = {

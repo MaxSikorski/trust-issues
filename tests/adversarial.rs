@@ -12,7 +12,7 @@ use common::*;
 use serde_json::{Value, json};
 use trust_issues::node::{
     FEE_MAX_AGE_SECS, FEE_REFRESH_SECS, LAG_SECS, ManualClock, Node, TIP_CRITICAL_SECS,
-    TIP_WARN_SECS,
+    TIP_WARN_SECS, UNKNOWN_SPENDER_STRIKES,
 };
 use trust_issues::rpc::dispatch;
 use trust_issues::source::{Outspend, Source, SourceError};
@@ -706,6 +706,30 @@ async fn sources_behind_the_spend_cannot_vote_unspent() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn sources_one_block_behind_the_spend_cannot_vote_unspent() {
+    let (mut blocks, funding) = chain_with_funding();
+    let spender = spend(&funding, 0, 900_000, 5);
+    // Mined privately at our tip: never in any explorer's mempool.
+    blocks.push(mine(&blocks[5].header, 6, vec![spender], 1, REGTEST_BITS));
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    // A and B haven't polled block 6 yet.
+    a.with(|s| s.visible = 5);
+    b.with(|s| s.visible = 5);
+    let (node, _) = started_node(&[a, b, c], &blocks).await;
+    assert_eq!(node.with_chain(|ch| ch.tip_height()), 6);
+    dispatch(&node, "pausesource", &json!(["c"])).await.unwrap();
+    assert!(
+        node.get_txout(funding.compute_txid(), 0)
+            .await
+            .unwrap()
+            .is_none(),
+        "a source one block behind can't have seen a spend in our tip block"
+    );
+}
+
 #[tokio::test]
 async fn a_spender_that_vanished_from_the_mempool_is_not_a_lie() {
     let (blocks, funding) = chain_with_funding();
@@ -826,4 +850,67 @@ async fn a_source_left_on_the_losing_branch_cannot_vote_unspent() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn a_current_source_cooling_off_makes_gettxout_null() {
+    let (blocks, funding) = chain_with_funding();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    let (node, _) = started_node(&[a, b, c.clone()], &blocks).await;
+    c.with(|s| {
+        s.fail_next.push_back(SourceError::RateLimited {
+            retry_after: Some(60),
+        })
+    });
+    node.tick().await;
+    assert_eq!(node.status()["sources"][2]["cooling"], true);
+    let before = c.with(|s| s.calls);
+    // Decided: fail closed. We didn't ask C, and it might know of a spend.
+    assert!(
+        node.get_txout(funding.compute_txid(), 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(c.with(|s| s.calls), before, "Retry-After is honoured");
+}
+
+#[tokio::test]
+async fn a_source_that_keeps_naming_spenders_it_does_not_have_is_marked_bad() {
+    let (blocks, funding) = chain_with_funding();
+    let invented = spend(&funding, 0, 900_000, 5);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    a.with(|s| {
+        s.outspend_lie.insert(
+            (funding.compute_txid(), 0),
+            Outspend {
+                spent: true,
+                txid: Some(invented.compute_txid()),
+                vin: Some(0),
+            },
+        )
+    });
+    let (node, _) = started_node(&[a.clone(), b, c], &blocks).await;
+    let txout = || async { node.get_txout(funding.compute_txid(), 0).await.unwrap() };
+    // One strike short, then a spender it does have: the count starts again.
+    for _ in 1..UNKNOWN_SPENDER_STRIKES {
+        assert!(txout().await.is_none());
+    }
+    a.with(|s| s.mempool.insert(invented.compute_txid(), invented.clone()));
+    assert!(txout().await.is_none());
+    a.with(|s| s.mempool.remove(&invented.compute_txid()));
+    for round in 1..=UNKNOWN_SPENDER_STRIKES {
+        assert!(txout().await.is_none());
+        assert_eq!(
+            has_alarm(&node, "source-bad:a"),
+            round == UNKNOWN_SPENDER_STRIKES,
+            "round {round}"
+        );
+    }
+    // Quarantined, A no longer vetoes: B and C agree it's unspent.
+    assert!(txout().await.is_some());
 }

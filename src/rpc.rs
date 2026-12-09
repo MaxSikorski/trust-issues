@@ -581,6 +581,9 @@ async fn dispatch_request(
                         .unwrap_or(0);
                     (tx, Some((bh, height)))
                 }
+                // The bytes alone need no block, so a failing status lookup
+                // can't hide a transaction we hold or can check.
+                None if !verbose => (node.get_raw_tx(txid).await?, None),
                 None => node.get_tx(txid).await?,
             };
             let hex = serialize(&tx).to_lower_hex_string();

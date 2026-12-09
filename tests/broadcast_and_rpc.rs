@@ -4263,7 +4263,10 @@ async fn verified_bytes_come_back_when_every_status_lookup_fails() {
     .1;
     assert_eq!(v["error"]["code"], -1, "{v}");
     // ...but the bytes of our own broadcast are ours to give.
-    assert_eq!(pair.node.get_raw_tx(txid).await.unwrap(), pair.tx);
+    let v = rpc(&pair.node, "getrawtransaction", json!([txid.to_string()]))
+        .await
+        .1;
+    assert_eq!(v["result"], tx_hex(&pair.tx), "{v}");
 
     // Someone else's tx: both explorers serve bytes but no status.
     let blocks = build_chain(3, 1);
@@ -4278,6 +4281,113 @@ async fn verified_bytes_come_back_when_every_status_lookup_fails() {
     assert_eq!(node.get_tx(id).await.unwrap_err().code, -1);
     let statuses = || a.with(|s| s.status_calls) + b.with(|s| s.status_calls);
     let before = statuses();
-    assert_eq!(node.get_raw_tx(id).await.unwrap(), tx);
+    let v = rpc(&node, "getrawtransaction", json!([id.to_string(), false]))
+        .await
+        .1;
+    assert_eq!(v["result"], tx_hex(&tx), "{v}");
     assert_eq!(statuses(), before, "no status lookups for bytes alone");
+}
+
+#[tokio::test]
+async fn non_verbose_getrawtransaction_gives_bytes_without_a_block() {
+    // LDK's default call. Our own broadcast, one of two explorers paused.
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let id = pair.tx.compute_txid().to_string();
+    rpc(&pair.node, "pausesource", json!(["bob"])).await;
+    let v = rpc(&pair.node, "getrawtransaction", json!([id])).await.1;
+    assert_eq!(v["result"], tx_hex(&pair.tx), "{v}");
+    // Every explorer paused.
+    rpc(&pair.node, "pausesource", json!(["alice"])).await;
+    let v = rpc(&pair.node, "getrawtransaction", json!([id])).await.1;
+    assert_eq!(v["result"], tx_hex(&pair.tx), "{v}");
+
+    // Someone else's tx, confirmed below a checkpoint we haven't walked to.
+    let blocks = build_chain(20, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let node = node_from_block_10(&[a, b], &blocks).await;
+    let tx = blocks[5].txdata[0].clone();
+    let v = rpc(
+        &node,
+        "getrawtransaction",
+        json!([tx.compute_txid().to_string()]),
+    )
+    .await
+    .1;
+    assert_eq!(v["result"], tx_hex(&tx), "{v}");
+}
+
+#[tokio::test]
+async fn unconfirmed_and_unknown_count_only_from_explorers_at_our_tip() {
+    let blocks = build_chain(3, 1);
+    let tx = blocks[2].txdata[0].clone();
+    let id = tx.compute_txid().to_string();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    // A's and B's indexers are stuck below block 2 and still have the tx
+    // in their mempools.
+    for s in [&a, &b] {
+        s.with(|s| {
+            s.visible = 1;
+            s.mempool.insert(tx.compute_txid(), tx.clone());
+        });
+    }
+    let (node, _) = started_node(&[a, b, c], &blocks).await;
+    assert_eq!(node.with_chain(|ch| ch.tip_height()), 3);
+    // C, which would prove block 2, is paused.
+    rpc(&node, "pausesource", json!(["c"])).await;
+    let v = rpc(&node, "getrawtransaction", json!([id, true])).await.1;
+    assert_eq!(v["error"]["code"], -1, "{v}");
+    // Our tip block's coinbase was never in their mempools, so their "not
+    // found" is no -5 either.
+    let mined = blocks[3].txdata[0].compute_txid().to_string();
+    for verbose in [true, false] {
+        let v = rpc(&node, "getrawtransaction", json!([mined, verbose]))
+            .await
+            .1;
+        assert_eq!(v["error"]["code"], -1, "{v}");
+    }
+
+    // A tx only C knows, and C's request fails: "try again", not -5.
+    let blocks = build_chain(3, 1);
+    let other = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    c.with(|s| s.mempool.insert(other.compute_txid(), other.clone()));
+    let (node, _) = started_node(&[a, b, c.clone()], &blocks).await;
+    c.with(|s| s.fail = Some(SourceError::Transport("tor".into())));
+    let id = other.compute_txid().to_string();
+    for verbose in [true, false] {
+        let v = rpc(&node, "getrawtransaction", json!([id, verbose]))
+            .await
+            .1;
+        assert_eq!(v["error"]["code"], -1, "{v}");
+    }
+}
+
+#[tokio::test]
+async fn explorers_left_on_the_losing_branch_cannot_call_a_tx_unconfirmed() {
+    let base = build_chain(5, 1);
+    let tx = spend(&base[1].txdata[0], 0, 4000, 8);
+    let mut losing = base.clone();
+    losing.push(mine(&base[5].header, 6, vec![tx.clone()], 9, REGTEST_BITS));
+    let mut winning = base.clone();
+    winning.push(mine(&base[5].header, 6, vec![tx.clone()], 1, REGTEST_BITS));
+    extend(&mut winning, 1, 1);
+    let a = FakeSource::honest("a", &losing);
+    let b = FakeSource::honest("b", &losing);
+    let c = FakeSource::honest("c", &losing);
+    let (node, _) = started_node(&[a, b, c.clone()], &losing).await;
+    // C moves to the branch with more work, where the tx is in another block 6.
+    c.set_chain(&winning);
+    node.tick().await;
+    assert_eq!(node.with_chain(|ch| ch.tip_hash()), winning[7].block_hash());
+    rpc(&node, "pausesource", json!(["c"])).await;
+    // A and B say "block 6", which isn't ours: that is no "unconfirmed".
+    let id = tx.compute_txid().to_string();
+    let v = rpc(&node, "getrawtransaction", json!([id, true])).await.1;
+    assert_eq!(v["error"]["code"], -1, "{v}");
 }

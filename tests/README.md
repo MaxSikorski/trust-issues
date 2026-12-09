@@ -250,7 +250,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_url_that_cannot_be_shown_safely_is_never_echoed | Malformed source URLs with a login (env and file) never appear in the output |
 | a_tor_address_with_a_login_is_refused_and_never_printed | `tor_socks` with `user:pw@` is refused from env and file, never printed |
 
-## adversarial.rs: lying, hiding and failing sources (34)
+## adversarial.rs: lying, hiding and failing sources (37)
 | Test | Checks |
 |---|---|
 | two_honest_sources_mean_synced_at_their_tip | Synced at the shared tip, with only the two-source fee coverage warning |
@@ -281,11 +281,17 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_unicode_line_and_paragraph_separators | U+2028 and U+2029 are dropped |
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
-| sources_behind_the_spend_cannot_vote_unspent | Two explorers stuck below the block that spent an output can't vote "unspent" (their tip is more than one block below ours); with the one current explorer paused, `gettxout` answers null |
+| sources_behind_the_spend_cannot_vote_unspent | Two explorers stuck below the block that spent an output can't vote "unspent" (their tip is below ours); with the one current explorer paused, `gettxout` answers null |
+| sources_one_block_behind_the_spend_cannot_vote_unspent | A spend mined privately in our tip block, with two explorers one block behind and the one at our tip paused: they can't vote "unspent" (a voter must be at our tip), so `gettxout` answers null |
 | a_spender_that_vanished_from_the_mempool_is_not_a_lie | A spender the explorer can no longer serve (replaced or evicted) makes `gettxout` null without marking the explorer bad |
 | a_voter_caught_lying_in_the_same_call_does_not_count | An "unspent" voter marked bad while `gettxout` fetches the funding tx no longer counts toward the two votes |
+| a_current_source_that_fails_its_outspend_makes_gettxout_null | An explorer at our tip whose outspend lookup fails (a Tor hiccup) might know of a spend the other two missed, so `gettxout` answers null |
+| a_source_whose_tip_we_cannot_place_cannot_vote_unspent | An explorer that moves to a tip whose header it won't serve can't vote "unspent" (a spend could be in that block), and isn't marked bad for it |
+| a_source_left_on_the_losing_branch_cannot_vote_unspent | Two explorers left on the losing branch of a reorg never saw the winning branch's spend, so with the third paused `gettxout` answers null |
+| a_current_source_cooling_off_makes_gettxout_null | Decided behaviour: while an explorer at our tip is inside its Retry-After, we don't ask it and `gettxout` answers null (fail closed), without sending it a request |
+| a_source_that_keeps_naming_spenders_it_does_not_have_is_marked_bad | An explorer that names a spender and then says it doesn't have it, three times in a row, is marked bad (one or two can be RBF races, and a spender it does have starts the count again); once it is quarantined, the other two agree and `gettxout` answers again |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (132)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (135)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -417,6 +423,12 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | getrawtransaction_never_calls_an_unprovable_confirmation_unconfirmed | A tx confirmed below the checkpoint, with no walk yet, gets -1 instead of an answer without a block hash. A claim for a block that isn't on our chain doesn't block the other explorer's "unconfirmed" |
 | test_accept_ignores_one_explorers_unconfirmed_spend | One explorer showing a made-up, unconfirmed spend of the input doesn't make `testmempoolaccept` say missing inputs |
 | test_accept_allows_an_rbf_replacement_of_our_own_broadcast | A fee bump (same input, new txid) of our own unconfirmed broadcast is allowed; the explorers' mempool rules decide when we post it |
+| one_explorers_unconfirmed_is_not_enough_to_call_a_tx_unconfirmed | One explorer's "unconfirmed", with the other paused, gives -1 for verbose `getrawtransaction`, for someone else's tx and for our own broadcast |
+| test_accept_fetches_a_spender_only_once_its_confirmation_is_proven | For a fee bump of an unconfirmed three-input sweep, `testmempoolaccept` asks each explorer for one status per input and never fetches the spender's bytes |
+| verified_bytes_come_back_when_every_status_lookup_fails | With every status lookup failing, verbose `getrawtransaction` gives -1 but non-verbose (through the RPC) gives the bytes, of our own broadcast and of someone else's tx, with no status lookups |
+| non_verbose_getrawtransaction_gives_bytes_without_a_block | Non-verbose `getrawtransaction` (LDK's default) gives our own broadcast's bytes with one or every explorer paused, and a tx below an unwalked checkpoint |
+| unconfirmed_and_unknown_count_only_from_explorers_at_our_tip | Two explorers stuck below the tx's block can't call it unconfirmed while the current one is paused (-1). Their "not found" for our tip block's coinbase gives -1, not -5, verbose or not, and so does a tx only a failing explorer knows |
+| explorers_left_on_the_losing_branch_cannot_call_a_tx_unconfirmed | Two explorers on the losing branch, whose block 6 holds the tx too, can't call it unconfirmed on ours (-1 while the winning explorer is paused) |
 
 ## saved_state.rs: restarts (24)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
@@ -663,4 +675,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 567 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 573 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

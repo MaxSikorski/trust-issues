@@ -133,7 +133,7 @@ Run the wallet setup checks separately from Cargo.
 | the_median_time_rule_uses_the_headers_walked_below_the_checkpoint | A header at the median time of the 11 ending at the checkpoint passes while only the checkpoint is known and is refused once the 10 below are walked; the reported median time counts them too (c8b7481 didn't) |
 | the_median_time_at_a_real_checkpoint_counts_the_walked_headers | Real 330623 with its period walked: median time 1794546305, as getblockheader and getblockchaininfo report it (c8b7481 gave 330623's own time) |
 
-## signet_signatures.rs: signet block signatures, BIP325 (32)
+## signet_signatures.rs: signet block signatures, BIP325 (33)
 Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 330624, 331301, 331313, 331314, 331280 to 331282, and the headers 328608, 330623, 331279, 331300, 331312 and 331313; every header 328608 to 330623, read from an explorer and checked by hash and link), plus a header ground on top of the `OP_NOP` block, and two altered copies of block 331314 with their proof of work ground again: one with a signature bit flipped, one with `OP_NOP` in front of its solution.
 
 | Test | Checks |
@@ -170,6 +170,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_height_the_walk_proved_is_never_put_to_a_vote | After the walk, two explorers naming 330622 at 328607 (named by 328608's header) and at 330000: the proven hashes are answered without asking, nobody blamed (c8b7481 took the vote at 328607) |
 | two_stalled_downloads_dont_hold_up_a_third_ready_source | Paused time, three explorers, two stalled on the download: the ready one has the block followed within the 10 s wait plus a second, at most 3 downloads (c8b7481 waited behind both) |
 | many_callers_across_many_explorers_make_at_most_three_downloads_of_a_block | Paused time: 20 `getblock` calls for one block across 5 slow explorers (whose own limits would allow 10) make at most 3 downloads |
+| a_non_push_solution_without_any_valid_signature_is_a_provable_lie | A solution with a non-push opcode (`OP_NOP`, `OP_NOP OP_DUP`, `OP_0 OP_DROP`) and no valid signature anywhere, none at all, or a push cut short is a provable lie (6d5393f called it unsupported and blamed nobody); with the real signature it is still refused without blame
 
 ## proofs_fees_limits.rs: proofs, fees, politeness (14)
 | Test | Checks |
@@ -250,7 +251,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_url_that_cannot_be_shown_safely_is_never_echoed | Malformed source URLs with a login (env and file) never appear in the output |
 | a_tor_address_with_a_login_is_refused_and_never_printed | `tor_socks` with `user:pw@` is refused from env and file, never printed |
 
-## adversarial.rs: lying, hiding and failing sources (28)
+## adversarial.rs: lying, hiding and failing sources (34)
 | Test | Checks |
 |---|---|
 | two_honest_sources_mean_synced_at_their_tip | Synced at the shared tip, with only the two-source fee coverage warning |
@@ -281,6 +282,12 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_unicode_line_and_paragraph_separators | U+2028 and U+2029 are dropped |
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
+| a_header_ahead_of_our_clock_waits_without_blaming_anyone | Our clock 3 h behind: two explorers offering the next block aren't blamed (6d5393f quarantined both for 24 h), a `clock-behind` warning goes up, and once the clock is fixed the block is followed, synced, and the warning goes |
+| a_run_ending_in_a_header_ahead_of_our_clock_keeps_the_headers_before_it | A catch-up whose last header is too new keeps the ones before it, blames nobody, and one source alone raises no clock warning |
+| a_saved_chain_ahead_of_our_clock_is_kept_until_the_clock_catches_up | A restart with our clock behind the saved tip waits with a `clock-behind` warning (6d5393f threw the saved chain away), then resumes it |
+| a_source_whose_tip_never_connects_does_not_count_towards_synced | An explorer whose tip never lands on our chain doesn't count towards "synced", not even at the start (6d5393f counted it), and is flagged lagging after 30 min; once its tip lands, it counts again |
+| a_retry_after_longer_than_the_backoff_cap_is_honoured_up_to_an_hour | Paused time: a Retry-After of an hour is honoured in full (6d5393f asked again at 10 min), and one of a week is cut to an hour |
+| while_our_clock_looks_behind_a_long_retry_after_is_cut_to_the_backoff_cap | Paused time: while `clock-behind` is up, a Retry-After that could be an HTTP date read against our clock is cut to 10 min |
 
 ## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (125)
 | Test | Checks |
@@ -650,4 +657,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 553 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 560 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -678,3 +678,165 @@ fn clean_text_removes_zero_width_and_invisible_format_characters() {
         "ordinary text survives"
     );
 }
+
+// ---------- our clock, and tips that never land on our chain ----------
+
+/// Block 6 looks more than two hours ahead of a clock three hours behind.
+fn clock_behind_block(b: &Block) -> u64 {
+    u64::from(b.header.time) - trust_issues::chain::MAX_FUTURE_SECS - 3 * 3600
+}
+
+#[tokio::test]
+async fn a_header_ahead_of_our_clock_waits_without_blaming_anyone() {
+    let blocks = build_chain(6, 1);
+    let a = FakeSource::honest("a", &blocks[..=5]);
+    let b = FakeSource::honest("b", &blocks[..=5]);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks[..=5]).await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 5);
+    clock.set(clock_behind_block(&blocks[6]));
+    a.set_chain(&blocks);
+    b.set_chain(&blocks);
+    node.tick().await;
+    assert!(!has_alarm(&node, "source-bad"), "{:?}", alarm_codes(&node));
+    assert_eq!(node.with_chain(|c| c.tip_height()), 5);
+    // Two sources agree on a block from our future: it's our clock.
+    assert_eq!(
+        node.alarms().get("clock-behind").map(|a| a.level),
+        Some(trust_issues::node::AlarmLevel::Warning)
+    );
+    // NTP fixes the clock: the block is followed at once and the warning goes.
+    clock.set(u64::from(blocks[6].header.time) + 60);
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 6);
+    assert!(node.is_synced());
+    assert!(!has_alarm(&node, "clock-behind"));
+}
+
+#[tokio::test]
+async fn a_run_ending_in_a_header_ahead_of_our_clock_keeps_the_headers_before_it() {
+    let blocks = build_chain(8, 1);
+    let a = FakeSource::honest("a", &blocks[..=6]);
+    let b = FakeSource::honest("b", &blocks[..=6]);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks[..=6]).await;
+    // Block 7 is within two hours of our clock, block 8 just past it.
+    clock.set(u64::from(blocks[8].header.time) - trust_issues::chain::MAX_FUTURE_SECS - 1);
+    a.set_chain(&blocks);
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 7, "the part before it");
+    assert!(!has_alarm(&node, "source-bad"), "{:?}", alarm_codes(&node));
+    // One source alone could be lying about the time: no clock warning.
+    assert!(!has_alarm(&node, "clock-behind"));
+    clock.advance(60);
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 8);
+}
+
+#[tokio::test]
+async fn a_saved_chain_ahead_of_our_clock_is_kept_until_the_clock_catches_up() {
+    let blocks = build_chain(6, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (first, _) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let saved = first.save_state().expect("ready, so there's state");
+    let clock = Arc::new(ManualClock::new(clock_behind_block(&blocks[6])));
+    let dyns: Vec<Arc<dyn Source>> = vec![a.clone(), b.clone()];
+    let node = Node::new(
+        settings(Some((0, genesis().block_hash()))),
+        dyns,
+        clock.clone(),
+    );
+    node.load_state(&saved).unwrap();
+    assert!(node.start().await.is_err(), "waits for the clock");
+    assert!(!has_alarm(&node, "saved-state-discarded"));
+    assert!(has_alarm(&node, "clock-behind"));
+    clock.set(u64::from(blocks[6].header.time) + 60);
+    node.tick().await;
+    assert!(node.is_ready());
+    assert_eq!(node.with_chain(|c| c.tip_height()), 6, "the saved chain");
+    assert!(!has_alarm(&node, "saved-state-discarded"));
+    assert!(!has_alarm(&node, "clock-behind"));
+}
+
+#[tokio::test]
+async fn a_source_whose_tip_never_connects_does_not_count_towards_synced() {
+    let blocks = build_chain(12, 1);
+    let honest = FakeSource::honest("honest", &blocks);
+    let odd = FakeSource::honest("odd", &blocks);
+    // A tip it can't serve a header for (like a local Esplora still syncing
+    // below our checkpoint).
+    let phantom = mine(&genesis().header, 1, vec![], 99, REGTEST_BITS).block_hash();
+    odd.with(|s| s.tip_lie = Some(phantom));
+    let (node, clock) = started_node(&[honest, odd.clone()], &blocks).await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 12);
+    // Not even for the first half hour.
+    assert!(!node.is_synced());
+    clock.advance(LAG_SECS);
+    node.tick().await;
+    assert!(
+        !node.is_synced(),
+        "only one source showed a tip on our chain"
+    );
+    assert!(has_alarm(&node, "source-lagging:odd"));
+    // Once its tip lands on our chain it counts again.
+    odd.with(|s| s.tip_lie = None);
+    node.tick().await;
+    assert!(node.is_synced());
+    assert!(!has_alarm(&node, "source-lagging:odd"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_longer_than_the_backoff_cap_is_honoured_up_to_an_hour() {
+    use std::time::Duration;
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    let (node, _) = started_node(&[a.clone(), b, c], &blocks).await;
+    for (retry_after, honoured) in [(3600, 3600), (7 * 24 * 3600, 3600)] {
+        a.with(|s| {
+            s.fail_next.push_back(SourceError::RateLimited {
+                retry_after: Some(retry_after),
+            })
+        });
+        node.tick().await;
+        let calls = a.with(|s| s.calls);
+        // Past our own backoff cap (600 s), well before what it asked for.
+        tokio::time::advance(Duration::from_secs(601)).await;
+        node.tick().await;
+        assert_eq!(
+            a.with(|s| s.calls),
+            calls,
+            "asked again before {retry_after} s"
+        );
+        assert_eq!(node.status()["sources"][0]["cooling"], true);
+        tokio::time::advance(Duration::from_secs(honoured - 601)).await;
+        node.tick().await;
+        assert!(a.with(|s| s.calls) > calls, "back after {honoured} s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn while_our_clock_looks_behind_a_long_retry_after_is_cut_to_the_backoff_cap() {
+    use std::time::Duration;
+    let blocks = build_chain(6, 1);
+    let a = FakeSource::honest("a", &blocks[..=5]);
+    let b = FakeSource::honest("b", &blocks[..=5]);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks[..=5]).await;
+    // Our clock is five hours behind.
+    clock.set(u64::from(blocks[6].header.time) - 5 * 3600);
+    a.set_chain(&blocks);
+    b.set_chain(&blocks);
+    node.tick().await;
+    assert!(has_alarm(&node, "clock-behind"));
+    // An HTTP-date Retry-After a minute away, read against our clock.
+    a.with(|s| {
+        s.fail_next.push_back(SourceError::RateLimited {
+            retry_after: Some(5 * 3600 + 60),
+        })
+    });
+    node.tick().await;
+    let calls = a.with(|s| s.calls);
+    tokio::time::advance(Duration::from_secs(11 * 60)).await;
+    node.tick().await;
+    assert!(a.with(|s| s.calls) > calls, "asked again after 10 minutes");
+}

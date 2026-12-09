@@ -1626,3 +1626,49 @@ async fn many_callers_across_many_explorers_make_at_most_three_downloads_of_a_bl
     );
     assert_eq!(node.in_flight_len(), 0);
 }
+
+#[test]
+fn a_non_push_solution_without_any_valid_signature_is_a_provable_lie() {
+    let b = block_314();
+    let sig = real_signature(&b);
+    let push = |data: &[u8]| {
+        let mut v = vec![data.len() as u8];
+        v.extend(data);
+        v
+    };
+    // One bit of S flipped: still strict DER, but it no longer verifies.
+    let mut bad = sig.clone();
+    let at = bad.len() - 2;
+    bad[at] ^= 0x01;
+    // No opcode can turn other data into a valid signature (OP_CAT and the
+    // other splicing opcodes are disabled), so Core refuses these too.
+    for prefix in [vec![0x61], vec![0x61, 0x76], vec![0x00, 0x75]] {
+        let mut s = prefix;
+        s.push(0x00);
+        s.extend(push(&bad));
+        assert_eq!(
+            check(&with_script_sig(&b, &s)),
+            Err(SignetError::BadSignature),
+            "{s:02x?}"
+        );
+    }
+    // No signature at all, just a non-push opcode.
+    assert_eq!(
+        check(&with_script_sig(&b, &[0x61, 0x00, 0x00])),
+        Err(SignetError::BadSignature)
+    );
+    // A push cut short after the opcode is a script error in Core.
+    assert_eq!(
+        check(&with_script_sig(&b, &[0x61, 0x00, 0x48, 0x30])),
+        Err(SignetError::BadSignature)
+    );
+    assert!(SignetError::BadSignature.proves_a_lie());
+    // With the real signature pushed, Core would accept it: still not blamed.
+    let mut real = vec![0x61, 0x00];
+    real.extend(push(&sig));
+    assert_eq!(
+        check(&with_script_sig(&b, &real)),
+        Err(SignetError::UnsupportedSolution)
+    );
+    assert_eq!(check(&nop_314()), Err(SignetError::UnsupportedSolution));
+}

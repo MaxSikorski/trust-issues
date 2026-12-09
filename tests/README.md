@@ -635,7 +635,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-## src/zmq/tests.rs: publisher and RPC (12)
+## src/zmq/tests.rs: publisher and RPC (15)
 
 | Test | Checks |
 |---|---|
@@ -644,12 +644,15 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_wire_follows_connections_reorgs_and_first_acceptance | A real subscriber on a shared endpoint checks all three frames, independent counters, one announcement for two broadcasts, every block transaction (sent before its block, like bitcoind) and the connected branch after a fork wins. |
 | zmq_a_long_catch_up_announces_only_the_newest_blocks_ending_at_the_tip | 40 new blocks in one poll: only the newest 16 are announced, in order, ending at the tip. |
 | zmq_tampered_body_emits_neither_topic | Two fake sources alter a block. The next queued transaction reaches the subscriber at sequence zero, with no intervening block or transaction. |
-| zmq_separate_endpoints_work_without_a_subscriber | Binds two loopback PUB sockets with no subscriber, advances the chain and accepts a broadcast. |
+| zmq_separate_endpoints_work_without_a_subscriber | Binds two loopback PUB sockets (one publishing only rawblock, the other only rawtx) with no subscriber, advances the chain and accepts a broadcast. |
 | zmq_stalled_peer_hits_message_cap_and_recovers_with_a_gap | Holds a writer while its subscriber stops reading. Inspects all 1,000 outstanding messages including the in-flight write, checks the healthy subscriber's full stream, and verifies the stalled subscriber's FIFO and sequence gap. |
 | zmq_stalled_peer_hits_byte_cap_and_recovers_with_a_gap | Fills exactly 64 MiB including frame headers and the in-flight write, then checks both streams as in the message-cap test. |
 | zmq_refuses_malformed_greeting_and_wrong_socket_type | Closes invalid signature, version, NULL mechanism, role and filler, and rejects READY with the wrong or missing socket type. |
 | zmq_refuses_oversized_frames_and_subscription_tables | Rejects a 257-byte prefix in both formats, an oversized READY before reading the body, and a 65th subscription. |
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
+| zmq_full_endpoint_is_logged_once_a_minute | With all 16 slots held, two new connections are refused and the log gets one warning naming the endpoint and the 16-connection limit. A full rawtx-only endpoint warns about transactions, not blocks. |
+| zmq_peers_that_want_nothing_or_stop_reading_lose_their_slot | With short test timeouts: peers subscribed to nothing, to an unpublished topic, or cancelled are closed; subscribe-all and rawblock peers stay and get the block. A peer that stops reading is closed once a write is stuck, and the others keep getting blocks. |
+| zmq_separate_endpoints_keep_only_peers_of_their_own_topic | With separate endpoints, a rawtx subscriber on the rawblock endpoint and a rawblock subscriber on the rawtx endpoint are closed (they would never be sent anything); a prefix of the endpoint's own topic stays and gets its notification. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 555 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 558 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

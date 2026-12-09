@@ -1,4 +1,4 @@
-use super::pub_socket::{MAX_PEERS, MAX_PREFIX, MAX_QUEUED_BYTES, MAX_SUBSCRIPTIONS};
+use super::pub_socket::{MAX_PEERS, MAX_PREFIX, MAX_QUEUED_BYTES, MAX_SUBSCRIPTIONS, Timeouts};
 use super::*;
 use crate::{demo::fakes::*, rpc::process_body};
 use bitcoin::consensus::serialize;
@@ -106,6 +106,7 @@ async fn zmq_wire_follows_connections_reorgs_and_first_acceptance() {
     let addr = Some("127.0.0.1:0".parse().unwrap());
     let sockets = Sockets::bind(addr, addr).await.unwrap();
     assert_eq!(sockets.sockets.len(), 1);
+    assert_eq!(sockets.sockets[0].topics(), BOTH);
     let endpoint = format!("tcp://{}", sockets.block.unwrap());
     let mut sub = subscriber(&sockets.sockets[0], &endpoint).await;
     sockets.start(&node).unwrap();
@@ -176,6 +177,8 @@ async fn zmq_separate_endpoints_work_without_a_subscriber() {
     .await
     .unwrap();
     assert_eq!(sockets.sockets.len(), 2);
+    assert_eq!(sockets.sockets[0].topics(), RAWBLOCK);
+    assert_eq!(sockets.sockets[1].topics(), RAWTX);
     sockets.start(&node).unwrap();
     let chain = build_chain(2, 1);
     for s in &sources {
@@ -232,7 +235,7 @@ async fn read_exact(stream: &mut TcpStream, bytes: &mut [u8]) {
 }
 
 async fn socket() -> (PubSocket, SocketAddr) {
-    PubSocket::bind("127.0.0.1:0".parse().unwrap())
+    PubSocket::bind("127.0.0.1:0".parse().unwrap(), BOTH)
         .await
         .unwrap()
 }
@@ -524,4 +527,139 @@ async fn zmq_subscription_commands_and_legacy_cancels_match_prefixes() {
     socket.publish(b"rawtx", Bytes::from_static(b"second"), 1);
     expect_wire(&mut legacy, b"rawtx", b"second", 1).await;
     expect_wire(&mut modern, b"rawblock", b"second", 1).await;
+}
+
+#[derive(Clone, Default)]
+struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn zmq_full_endpoint_is_logged_once_a_minute() {
+    // As in tests/common/log.rs: a callsite can first run on another test
+    // thread, so give those threads a subscriber too, or their cached interest
+    // could disable our capture.
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ =
+            tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default());
+    });
+    let sink = LogSink::default();
+    let writer = sink.clone();
+    // The accept loop runs on this test's thread (a current-thread runtime).
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let mut peers = Vec::new();
+    let mut full = Vec::new();
+    for (topics, newcomers) in [(RAWBLOCK, 2), (RAWTX, 1)] {
+        let (socket, addr) = PubSocket::bind("127.0.0.1:0".parse().unwrap(), topics)
+            .await
+            .unwrap();
+        for _ in 0..MAX_PEERS {
+            let mut peer = raw_sub(addr, 0, b"SUB").await;
+            write_frame(&mut peer, 0, b"\x01raw").await;
+            peers.push(peer);
+        }
+        // Newcomers (LND's client reconnecting) are turned away, loudly but
+        // without flooding the log.
+        for _ in 0..newcomers {
+            closed(&mut TcpStream::connect(addr).await.unwrap()).await;
+        }
+        full.push((socket, addr));
+    }
+    let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.matches("is full").count(), 2, "{log}");
+    for ((_, addr), missing) in full.iter().zip(["blocks", "transactions"]) {
+        assert!(log.contains(&format!(
+            "ZMQ endpoint {addr} is full ({MAX_PEERS} connections): refusing a new \
+             subscriber, so LND may not be getting new {missing}"
+        )));
+    }
+    assert!(log.contains("WARN"));
+}
+
+#[tokio::test]
+async fn zmq_peers_that_want_nothing_or_stop_reading_lose_their_slot() {
+    let timeouts = Timeouts {
+        unsubscribed: Duration::from_secs(2),
+        stalled_write: Duration::from_millis(500),
+    };
+    let (socket, addr) = PubSocket::bind_with("127.0.0.1:0".parse().unwrap(), timeouts, BOTH)
+        .await
+        .unwrap();
+    // Subscribed to nothing, to a topic we never publish, or to one it then cancels.
+    let mut idle = raw_sub(addr, 0, b"SUB").await;
+    let mut other = raw_sub(addr, 0, b"SUB").await;
+    write_frame(&mut other, 0, b"\x01x").await;
+    let mut cancelled = raw_sub(addr, 1, b"XSUB").await;
+    write_frame(&mut cancelled, 4, b"\x09SUBSCRIBErawblock").await;
+    write_frame(&mut cancelled, 4, b"\x06CANCELrawblock").await;
+    // An empty prefix (everything) and LND's rawblock both keep their slot.
+    let mut everything = raw_sub(addr, 0, b"SUB").await;
+    write_frame(&mut everything, 0, b"\x01").await;
+    let mut lnd = raw_sub(addr, 0, b"SUB").await;
+    write_frame(&mut lnd, 0, b"\x01rawblock").await;
+    for stream in [&mut idle, &mut other, &mut cancelled] {
+        closed(stream).await;
+    }
+    socket.publish(b"rawblock", Bytes::from_static(b"block"), 0);
+    expect_wire(&mut everything, b"rawblock", b"block", 0).await;
+    expect_wire(&mut lnd, b"rawblock", b"block", 0).await;
+
+    // A peer that never reads holds its slot only until a write is stuck.
+    let mut stuck = raw_sub(addr, 0, b"SUB").await;
+    let stuck_addr = stuck.local_addr().unwrap();
+    write_frame(&mut stuck, 0, b"\x01rawtx").await;
+    until(|| {
+        socket
+            .peer_snapshot(stuck_addr)
+            .is_some_and(|p| !p.prefixes.is_empty())
+    })
+    .await;
+    let body = Bytes::from(vec![0x2a; MAX_QUEUED_BYTES / 16 - 22]);
+    for seq in 0..16 {
+        socket.publish(b"rawtx", body.clone(), seq);
+    }
+    until(|| socket.peer_snapshot(stuck_addr).is_none()).await;
+    socket.publish(b"rawblock", Bytes::from_static(b"after"), 1);
+    expect_wire(&mut lnd, b"rawblock", b"after", 1).await;
+}
+
+#[tokio::test]
+async fn zmq_separate_endpoints_keep_only_peers_of_their_own_topic() {
+    let timeouts = Timeouts {
+        unsubscribed: Duration::from_secs(2),
+        stalled_write: Duration::from_millis(500),
+    };
+    let any = "127.0.0.1:0".parse().unwrap();
+    let (blocks, block_addr) = PubSocket::bind_with(any, timeouts, RAWBLOCK).await.unwrap();
+    let (txs, tx_addr) = PubSocket::bind_with(any, timeouts, RAWTX).await.unwrap();
+    // Subscribed only to the other endpoint's topic: never sent anything here.
+    let mut block_wants_tx = raw_sub(block_addr, 0, b"SUB").await;
+    write_frame(&mut block_wants_tx, 0, b"\x01rawtx").await;
+    let mut tx_wants_block = raw_sub(tx_addr, 1, b"SUB").await;
+    write_frame(&mut tx_wants_block, 4, b"\x09SUBSCRIBErawblock").await;
+    // A prefix of the endpoint's own topic keeps its slot.
+    let mut lnd_blocks = raw_sub(block_addr, 0, b"SUB").await;
+    write_frame(&mut lnd_blocks, 0, b"\x01raw").await;
+    let mut lnd_txs = raw_sub(tx_addr, 0, b"SUB").await;
+    write_frame(&mut lnd_txs, 0, b"\x01rawtx").await;
+    closed(&mut block_wants_tx).await;
+    closed(&mut tx_wants_block).await;
+    blocks.publish(b"rawblock", Bytes::from_static(b"block"), 0);
+    txs.publish(b"rawtx", Bytes::from_static(b"tx"), 0);
+    expect_wire(&mut lnd_blocks, b"rawblock", b"block", 0).await;
+    expect_wire(&mut lnd_txs, b"rawtx", b"tx", 0).await;
 }

@@ -21,6 +21,31 @@ pub(super) const MAX_SUBSCRIPTIONS: usize = 64;
 pub(super) const MAX_PREFIX: usize = 256;
 const MAX_INBOUND: usize = MAX_PREFIX + 1 + b"SUBSCRIBE".len();
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A full endpoint is logged at most this often.
+const FULL_WARNING_EVERY: Duration = Duration::from_secs(60);
+
+/// The topics one endpoint publishes.
+pub(super) type Topics = &'static [&'static [u8]];
+
+/// How long a peer may hold one of the endpoint's slots without being useful.
+#[derive(Clone, Copy)]
+pub(super) struct Timeouts {
+    /// Closed if, checked this often, it subscribes to nothing this endpoint
+    /// publishes.
+    pub(super) unsubscribed: Duration,
+    /// Closed if one write takes this long: it has stopped reading. It loses
+    /// what was queued, like any reconnect, and LND fills the gap over RPC.
+    pub(super) stalled_write: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            unsubscribed: Duration::from_secs(30),
+            stalled_write: Duration::from_secs(300),
+        }
+    }
+}
 
 const MORE: u8 = 1;
 const LONG: u8 = 2;
@@ -29,6 +54,7 @@ const COMMAND: u8 = 4;
 pub(super) struct PubSocket {
     peers: Peers,
     listener: JoinHandle<()>,
+    topics: Topics,
 }
 
 type Peers = Arc<Mutex<HashMap<SocketAddr, Peer>>>;
@@ -77,15 +103,31 @@ impl Publication {
 }
 
 impl PubSocket {
-    pub(super) async fn bind(addr: SocketAddr) -> io::Result<(Self, SocketAddr)> {
+    pub(super) async fn bind(addr: SocketAddr, topics: Topics) -> io::Result<(Self, SocketAddr)> {
+        Self::bind_with(addr, Timeouts::default(), topics).await
+    }
+
+    pub(super) async fn bind_with(
+        addr: SocketAddr,
+        timeouts: Timeouts,
+        topics: Topics,
+    ) -> io::Result<(Self, SocketAddr)> {
         let listener = TcpListener::bind(addr).await?;
         let bound = listener.local_addr()?;
         let peers = Peers::default();
-        let listener = tokio::spawn(accept(listener, peers.clone()));
-        Ok((Self { peers, listener }, bound))
+        let listener = tokio::spawn(accept(listener, bound, peers.clone(), timeouts, topics));
+        Ok((
+            Self {
+                peers,
+                listener,
+                topics,
+            },
+            bound,
+        ))
     }
 
     pub(super) fn publish(&self, topic: &'static [u8], body: Bytes, sequence: u32) {
+        debug_assert!(self.topics.contains(&topic), "not this endpoint's topic");
         let message = Publication {
             topic,
             body,
@@ -118,6 +160,11 @@ impl PubSocket {
     }
 
     #[cfg(test)]
+    pub(super) fn topics(&self) -> Topics {
+        self.topics
+    }
+
+    #[cfg(test)]
     pub(super) fn has_subscriptions(&self, prefixes: &[&[u8]]) -> bool {
         self.peers.lock().unwrap().values().any(|peer| {
             prefixes
@@ -146,17 +193,40 @@ impl Drop for PubSocket {
     }
 }
 
-async fn accept(listener: TcpListener, peers: Peers) {
+async fn accept(
+    listener: TcpListener,
+    endpoint: SocketAddr,
+    peers: Peers,
+    timeouts: Timeouts,
+    topics: Topics,
+) {
     let mut tasks = JoinSet::new();
+    let mut warned: Option<tokio::time::Instant> = None;
+    let missing = if topics.contains(&b"rawblock".as_slice()) {
+        "blocks"
+    } else {
+        "transactions"
+    };
     loop {
         tokio::select! {
             biased;
             _ = tasks.join_next(), if !tasks.is_empty() => {}
             incoming = listener.accept() => match incoming {
                 Ok((stream, addr)) if tasks.len() < MAX_PEERS => {
-                    tasks.spawn(serve(stream, peers.clone(), addr));
+                    tasks.spawn(serve(stream, peers.clone(), addr, timeouts, topics));
                 }
-                Ok(_) => {} // Close immediately, even if existing peers are handshaking.
+                // Close immediately, even if existing peers are handshaking, but
+                // say so: LND's client retries quietly and would just stop
+                // getting blocks.
+                Ok(_) => {
+                    if warned.is_none_or(|at| at.elapsed() >= FULL_WARNING_EVERY) {
+                        warned = Some(tokio::time::Instant::now());
+                        tracing::warn!(
+                            "ZMQ endpoint {endpoint} is full ({MAX_PEERS} connections): \
+                             refusing a new subscriber, so LND may not be getting new {missing}"
+                        );
+                    }
+                }
                 Err(error) => {
                     tracing::debug!(%error, "ZMQ accept failed");
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -183,7 +253,13 @@ impl Drop for PeerEntry {
     }
 }
 
-async fn serve(mut stream: TcpStream, peers: Peers, addr: SocketAddr) -> io::Result<()> {
+async fn serve(
+    mut stream: TcpStream,
+    peers: Peers,
+    addr: SocketAddr,
+    timeouts: Timeouts,
+    topics: Topics,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let commands = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut stream)).await??;
     let peer = Peer::default();
@@ -194,7 +270,31 @@ async fn serve(mut stream: TcpStream, peers: Peers, addr: SocketAddr) -> io::Res
     // Both halves are cancelled on EOF, protocol error, write error or shutdown.
     tokio::select! {
         result = read_controls(&mut reader, &entry, commands) => result,
-        result = write_publications(&mut writer, &entry, &ready) => result,
+        result = write_publications(&mut writer, &entry, &ready, timeouts.stalled_write) => result,
+        result = close_when_unsubscribed(&entry, timeouts.unsubscribed, topics) => result,
+    }
+}
+
+// Only this endpoint's topics count: with separate endpoints, a rawtx
+// subscription on the rawblock endpoint is never sent anything.
+async fn close_when_unsubscribed(
+    entry: &PeerEntry,
+    every: Duration,
+    topics: Topics,
+) -> io::Result<()> {
+    loop {
+        tokio::time::sleep(every).await;
+        let useful = entry.with_peer(|peer| {
+            peer.prefixes
+                .iter()
+                .any(|prefix| topics.iter().any(|topic| topic.starts_with(prefix)))
+        });
+        if !useful {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ZMQ peer subscribes to nothing we publish",
+            ));
+        }
     }
 }
 
@@ -262,14 +362,18 @@ async fn write_publications(
     writer: &mut (impl AsyncWrite + Unpin),
     entry: &PeerEntry,
     ready: &Notify,
+    stalled: Duration,
 ) -> io::Result<()> {
+    let stalled_error = |_| io::Error::new(io::ErrorKind::TimedOut, "ZMQ peer stopped reading");
     loop {
         let (pong, message) = entry.with_peer(|peer| match peer.pong.take() {
             Some(pong) => (Some(pong), None),
             None => (None, peer.queue.pop_front()),
         });
         if let Some(pong) = pong {
-            write_frame(writer, COMMAND, &pong).await?;
+            tokio::time::timeout(stalled, write_frame(writer, COMMAND, &pong))
+                .await
+                .map_err(stalled_error)??;
         } else if let Some(message) = message {
             #[cfg(test)]
             let _permit = match entry.with_peer(|peer| peer.write_gate.clone()) {
@@ -277,7 +381,9 @@ async fn write_publications(
                 None => None,
             };
             let bytes = message.wire_len();
-            message.write(writer).await?;
+            tokio::time::timeout(stalled, message.write(writer))
+                .await
+                .map_err(stalled_error)??;
             drop(message);
             entry.with_peer(|peer| {
                 peer.outstanding -= 1;

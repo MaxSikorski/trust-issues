@@ -778,7 +778,7 @@ fn electrum_is_opt_in_and_uses_flag_env_file_precedence() {
 #[test]
 fn electrum_header_floor_defaults_only_for_a_signet_listener() {
     for (network, listen, expected) in [
-        ("signet", true, "318528"),
+        ("signet", true, "316512"),
         ("signet", false, "none"),
         ("regtest", true, "none"),
         ("regtest", false, "none"),
@@ -802,6 +802,24 @@ fn electrum_header_floor_defaults_only_for_a_signet_listener() {
             out(&o)
         );
     }
+}
+
+#[test]
+fn the_public_docs_give_the_same_electrum_header_floor() {
+    // Electrum desktop needs no setting any more. Telling people to set 0
+    // would walk about 316,000 headers back to genesis, one request each.
+    let read = |f: &str| std::fs::read_to_string(format!("{}/{f}", env!("CARGO_MANIFEST_DIR")));
+    let (readme, sample) = (
+        read("README.md").unwrap(),
+        read("examples/signet.toml").unwrap(),
+    );
+    for (name, text) in [("README.md", &readme), ("examples/signet.toml", &sample)] {
+        assert!(text.contains("316512"), "{name} names the default");
+        assert!(!text.contains("318528 by default"), "{name}");
+        assert!(!text.contains("electrum_headers_from = 0"), "{name}");
+        assert!(!text.contains("set this to 0"), "{name}");
+    }
+    assert!(sample.contains("# electrum_headers_from = 316512\n"));
 }
 
 #[test]

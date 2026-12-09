@@ -178,7 +178,7 @@ async fn a_paused_source_starts_a_fresh_lag_timer_after_resume_or_expiry() {
 #[tokio::test]
 async fn a_source_pause_expires_at_the_minute_and_validates_duration() {
     let pair = RelayPair::new().await;
-    for duration in [json!(0), json!(1441), json!(-1), json!(1.5), json!("1")] {
+    for duration in [json!(0), json!(1441), json!(-1), json!(1.5), json!("one")] {
         let (_, reply) = rpc(&pair.node, "pausesource", json!(["alice", duration])).await;
         assert_eq!(reply["error"]["code"], -8);
     }
@@ -688,8 +688,11 @@ async fn a_status_failure_records_only_a_local_description() {
             body: "secret-explorer-text".into(),
         })
     });
-    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
-    pair.node.recheck_broadcasts().await;
+    // A lookup on the polling circuit: a broadcast follow-up's own circuit
+    // doesn't touch the source's last error.
+    let txid = pair.tx.compute_txid().to_string();
+    rpc(&pair.node, "getmempoolentry", json!([txid])).await;
+    assert!(pair.a.with(|s| s.fail_next.is_empty()));
     assert_eq!(
         pair.node.status()["sources"][0]["last_error"],
         "HTTP 500: transaction status request failed"
@@ -4082,6 +4085,1241 @@ async fn a_reorg_long_after_confirmation_doesnt_raise_an_instant_alarm() {
         !has_alarm(&node, &format!("broadcast-not-seen:{txid}")),
         "the clock starts again at the reorg"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_hanging_up_doesnt_stop_the_broadcast_or_its_watch() {
+    let pair = RelayPair::new().await;
+    pair.node
+        .enable_broadcast_drains(tokio::runtime::Handle::current());
+    pair.a
+        .with(|s| s.request_delay = Some(Duration::from_secs(1)));
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(10)));
+    // LDK Node gives a broadcast 5 seconds, and the RPC server drops the call
+    // when the client hangs up.
+    let call = rpc(&pair.node, "sendrawtransaction", json!([tx_hex(&pair.tx)]));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .is_err()
+    );
+    assert_eq!(pair.posts(), [1, 0]);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(pair.posts(), [1, 1], "the slow explorer still got it");
+    assert_eq!(
+        pair.node.our_mempool(),
+        vec![(pair.tx.compute_txid(), tx_hex(&pair.tx).len() / 2)],
+        "and it's watched"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broadcast_spent_by_a_confirmed_conflict_is_retired_quietly() {
+    let mut blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let original = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let txid = node.broadcast(&tx_hex(&original)).await.unwrap();
+    let conflict = spend(&blocks[1].txdata[0], 0, 3000, 9);
+    let tip = blocks[3].header;
+    blocks.push(mine(&tip, 4, vec![conflict.clone()], 1, REGTEST_BITS));
+    for s in [&a, &b] {
+        s.with(|st| {
+            st.blocks = blocks.clone();
+            st.visible = 4;
+            st.mempool.clear();
+            st.unknown_status_404 = true;
+            st.reject_body = Some(
+                r#"sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}"#
+                    .into(),
+            );
+        });
+    }
+    node.tick().await;
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    // Esplora sends each POST on a circuit of its own, but the fake counts
+    // POSTs with its polling calls: leave them out.
+    let polled = || a.with(|s| s.calls - s.isolated_calls - s.received.len());
+    let before = polled();
+    for _ in 0..6 {
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    assert!(!has_alarm(&node, "broadcast-"), "{:?}", alarm_codes(&node));
+    assert!(node.our_mempool().is_empty());
+    assert_eq!(
+        node.our_spender_of(blocks[1].txdata[0].compute_txid(), 0),
+        None
+    );
+    let posts = a.with(|s| s.received.len());
+    assert_eq!(posts, 2, "one refused re-send proves the conflict");
+    clock.advance(BROADCAST_RECHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert_eq!(a.with(|s| s.received.len()), posts);
+    assert_eq!(
+        polled(),
+        before,
+        "the conflict lookups stay off the polling circuit"
+    );
+    let log = sink.text();
+    assert!(log.lines().any(|l| l.contains(&txid.to_string())
+        && l.contains(&conflict.compute_txid().to_string())
+        && l.contains("replaced or double-spent")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_conflict_that_is_only_in_a_mempool_doesnt_retire_a_broadcast() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let original = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let txid = node.broadcast(&tx_hex(&original)).await.unwrap();
+    // Someone else's spend of the same output, unconfirmed: it could still
+    // lose, so we keep following ours.
+    let conflict = spend(&blocks[1].txdata[0], 0, 3000, 9);
+    for s in [&a, &b] {
+        s.with(|st| {
+            st.mempool.clear();
+            st.mempool.insert(conflict.compute_txid(), conflict.clone());
+            st.unknown_status_404 = true;
+            st.reject_body = Some("txn-mempool-conflict".into());
+        });
+    }
+    for _ in 0..6 {
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    assert_eq!(node.our_mempool()[0].0, txid);
+    assert!(has_alarm(&node, &format!("broadcast-not-seen:{txid}")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn our_own_replacement_quiets_the_original_until_it_confirms() {
+    let mut blocks = build_chain(3, 1);
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let original = pair.tx.compute_txid();
+    let mut replacement = pair.tx.clone();
+    replacement.output[0].value = bitcoin::Amount::from_sat(3000);
+    let (_, v) = rpc(
+        &pair.node,
+        "sendrawtransaction",
+        json!([tx_hex(&replacement)]),
+    )
+    .await;
+    assert_eq!(v["result"], replacement.compute_txid().to_string());
+    assert_eq!(
+        pair.node
+            .our_mempool()
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>(),
+        vec![replacement.compute_txid()]
+    );
+    let prev = pair.tx.input[0].previous_output;
+    assert_eq!(
+        pair.node.our_spender_of(prev.txid, prev.vout),
+        Some(replacement.compute_txid())
+    );
+    // The explorers replaced it too, and refuse the original from now on.
+    for s in [&pair.a, &pair.b] {
+        s.with(|st| {
+            st.mempool.remove(&original);
+            st.unknown_status_404 = true;
+            st.reject_body = Some("txn-mempool-conflict".into());
+        });
+    }
+    let posts = pair.posts();
+    for _ in 0..6 {
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+    }
+    // Still offered to explorers that dropped it (one could have refused
+    // the replacement), but without the not-seen alarm.
+    assert!(pair.posts()[0] > posts[0]);
+    assert!(
+        !has_alarm(&pair.node, "broadcast-"),
+        "{:?}",
+        alarm_codes(&pair.node)
+    );
+    // Once the replacement confirms, the original is let go.
+    let tip = blocks[3].header;
+    blocks.push(mine(&tip, 4, vec![replacement.clone()], 1, REGTEST_BITS));
+    for s in [&pair.a, &pair.b] {
+        s.set_chain(&blocks);
+        s.with(|st| st.mempool.clear());
+    }
+    pair.node.tick().await;
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(pair.node.our_mempool().is_empty());
+    let posts = pair.posts();
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts(), posts, "no more re-sends of the replaced one");
+    assert!(
+        !has_alarm(&pair.node, "broadcast-"),
+        "{:?}",
+        alarm_codes(&pair.node)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn broadcast_follow_ups_use_isolated_circuits() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let polled = pair.a.with(|s| s.calls - s.isolated_calls);
+    let sessions = pair.a.with(|s| s.history_isolations);
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(pair.a.with(|s| s.status_calls) > 0);
+    assert!(pair.a.with(|s| s.raw_tx_calls) > 0);
+    assert_eq!(pair.a.with(|s| s.history_isolations), sessions + 1);
+    assert_eq!(
+        pair.a.with(|s| s.calls - s.isolated_calls),
+        polled,
+        "the follow-up never used the polling circuit"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parent_and_child_sent_one_by_one_are_both_resent_to_a_source_that_dropped_them() {
+    // Zeus (LDK Node) and Core Lightning send an anchor CPFP as two
+    // sendrawtransaction calls, parent first.
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    // Checks run in txid order. With the child first, explorer a gets the
+    // child's re-send before the parent's and refuses it as an orphan.
+    let (parent, child) = (0..)
+        .map(|k| {
+            let parent = spend(&blocks[1].txdata[0], 0, 40_000 - k, 8);
+            let child = spend(&parent, 0, 30_000, 9);
+            (parent, child)
+        })
+        .find(|(parent, child)| child.compute_txid() < parent.compute_txid())
+        .unwrap();
+    node.broadcast(&tx_hex(&parent)).await.unwrap();
+    node.broadcast(&tx_hex(&child)).await.unwrap();
+    // Explorer a forgets the parent, and the child goes with it.
+    for s in [&a, &b] {
+        s.with(|st| {
+            st.refuse_orphans = true;
+            st.unknown_status_404 = true;
+        });
+    }
+    a.with(|st| st.mempool.clear());
+    for _ in 0..(BROADCAST_ALARM_SECS / BROADCAST_FIRST_CHECK_SECS) {
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    for tx in [&parent, &child] {
+        assert!(a.with(|st| st.mempool.contains_key(&tx.compute_txid())));
+        assert!(b.with(|st| st.mempool.contains_key(&tx.compute_txid())));
+    }
+    let child_posts = a.with(|st| st.received.iter().filter(|h| **h == tx_hex(&child)).count());
+    assert_eq!(child_posts, 3, "sent, refused as an orphan, then taken");
+    assert_eq!(node.our_mempool().len(), 2);
+    assert!(!has_alarm(&node, "broadcast-"), "{:?}", alarm_codes(&node));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_circuit_doesnt_count_toward_the_polling_circuits_health() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let alice = |node: &Node| node.status()["sources"][0].clone();
+    let before = alice(&pair.node);
+    let ok_secs_ago = before["last_ok_secs_ago"].as_u64().unwrap();
+    // The follow-up's own circuit can't be built.
+    pair.a.with(|s| {
+        s.fail_next
+            .push_back(SourceError::Transport("circuit failed".into()))
+    });
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(pair.a.with(|s| s.fail_next.is_empty()), "the follow-up ran");
+    let after = alice(&pair.node);
+    assert_eq!(after["cooling"], false);
+    assert_eq!(after["last_error"], before["last_error"]);
+    // And one that works says nothing about the polling circuit either.
+    let reads = pair.a.with(|s| s.status_calls);
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(pair.a.with(|s| s.status_calls) > reads);
+    assert_eq!(
+        alice(&pair.node)["last_ok_secs_ago"],
+        ok_secs_ago + 2 * BROADCAST_FIRST_CHECK_SECS
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_send_only_one_explorer_took_doesnt_drop_the_older_one() {
+    let pair = RelayPair::new().await;
+    let refuse =
+        |s: &FakeSource, why: Option<&str>| s.with(|st| st.reject_body = why.map(Into::into));
+    // Only bob takes the first version.
+    refuse(&pair.a, Some("mempool min fee not met"));
+    pair.send().await;
+    refuse(&pair.a, None);
+    // Bob refuses the bump under his replacement rules; alice, who never
+    // saw the first version, takes it.
+    let mut bump = pair.tx.clone();
+    bump.output[0].value = bitcoin::Amount::from_sat(3990);
+    refuse(&pair.b, Some("insufficient fee"));
+    let (_, v) = rpc(&pair.node, "sendrawtransaction", json!([tx_hex(&bump)])).await;
+    assert_eq!(v["result"], bump.compute_txid().to_string());
+    refuse(&pair.b, None);
+    // Bob later drops the first version. He still gets it back.
+    let first = pair.tx.compute_txid();
+    pair.b.with(|st| st.mempool.remove(&first));
+    for s in [&pair.a, &pair.b] {
+        s.with(|st| st.unknown_status_404 = true);
+    }
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(pair.b.with(|st| st.mempool.contains_key(&first)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn conflict_lookups_need_a_missing_inputs_refusal_and_run_once_per_block() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    // A sweep of twenty outputs, and someone else's unconfirmed spend of one.
+    let funding = &blocks[1].txdata[0];
+    let mut sweep = spend(funding, 0, 4000, 8);
+    let input = sweep.input[0].clone();
+    sweep.input = (0..20)
+        .map(|vout| {
+            let mut input = input.clone();
+            input.previous_output.vout = vout;
+            input
+        })
+        .collect();
+    let txid = node.broadcast(&tx_hex(&sweep)).await.unwrap();
+    let conflict = spend(funding, 0, 3000, 9);
+    for s in [&a, &b] {
+        s.with(|st| {
+            st.mempool.clear();
+            st.mempool.insert(conflict.compute_txid(), conflict.clone());
+            st.unknown_status_404 = true;
+            st.reject_body = Some("txn-mempool-conflict".into());
+        });
+    }
+    let lookups = || a.with(|s| s.outspend_calls);
+    for _ in 0..6 {
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    assert_eq!(
+        lookups(),
+        0,
+        "a fee or mempool refusal can't mean a mined conflict"
+    );
+    // "Missing or spent inputs" can: look once, then not again until a new block.
+    for s in [&a, &b] {
+        s.with(|st| {
+            st.reject_body = Some(
+                r#"sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}"#
+                    .into(),
+            );
+        });
+    }
+    // A few at a time, so the polling keeps its budget.
+    clock.advance(BROADCAST_RECHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert!((1..20).contains(&lookups()), "{}", lookups());
+    for _ in 0..3 {
+        clock.advance(BROADCAST_RECHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    assert_eq!(lookups(), 20, "every input once");
+    clock.advance(BROADCAST_RECHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert_eq!(lookups(), 20, "nothing new to find on the same tip");
+    assert!(has_alarm(&node, &format!("broadcast-not-seen:{txid}")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reorg_that_drops_the_conflict_brings_the_broadcast_back() {
+    let mut blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let original = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let txid = node.broadcast(&tx_hex(&original)).await.unwrap();
+    let conflict = spend(&blocks[1].txdata[0], 0, 3000, 9);
+    let tip = blocks[3].header;
+    blocks.push(mine(&tip, 4, vec![conflict], 1, REGTEST_BITS));
+    for s in [&a, &b] {
+        s.set_chain(&blocks);
+        s.with(|st| {
+            st.mempool.clear();
+            st.unknown_status_404 = true;
+            st.reject_body = Some(
+                r#"sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}"#
+                    .into(),
+            );
+        });
+    }
+    node.tick().await;
+    for _ in 0..6 {
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    assert!(node.our_mempool().is_empty(), "retired");
+    // A longer branch from height 3 without the conflict: ours is valid again.
+    let other = fork(&blocks, 3, 2, 2);
+    for s in [&a, &b] {
+        s.set_chain(&other);
+        s.with(|st| st.reject_body = None);
+    }
+    node.tick().await;
+    node.recheck_broadcasts().await;
+    assert_eq!(
+        node.our_mempool(),
+        vec![(txid, tx_hex(&original).len() / 2)]
+    );
+    assert!(a.with(|st| st.mempool.contains_key(&txid)), "re-sent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_a_hung_up_send_past_the_drain_cap() {
+    let pair = RelayPair::new().await;
+    pair.node
+        .enable_broadcast_drains(tokio::runtime::Handle::current());
+    let blocks = build_chain(3, 1);
+    let txs: Vec<_> = (0..17)
+        .map(|k| spend(&blocks[1].txdata[0], 0, 4000 - k, 8))
+        .collect();
+    let hang_up = |tx: &bitcoin::Transaction| {
+        let call = rpc(&pair.node, "sendrawtransaction", json!([tx_hex(tx)]));
+        tokio::time::timeout(Duration::from_secs(3), call)
+    };
+    // Sixteen callers hang up while bob is slow, and fill every drain (16).
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(10)));
+    for r in futures::future::join_all(txs[..16].iter().map(hang_up)).await {
+        assert!(r.is_err());
+    }
+    // The seventeenth finds none free, and bob is slower still.
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(20)));
+    assert!(hang_up(&txs[16]).await.is_err());
+    pair.node.wait_for_broadcast_drains().await;
+    let last = txs[16].compute_txid();
+    assert!(pair.b.with(|s| s.mempool.contains_key(&last)), "bob got it");
+    assert!(
+        pair.node.our_mempool().iter().any(|(t, _)| *t == last),
+        "and it's watched"
+    );
+}
+
+const MISSING_INPUTS: &str =
+    r#"sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}"#;
+
+#[tokio::test(start_paused = true)]
+async fn conflict_lookups_are_capped_per_check() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    // A 500-input sweep whose parent the explorers evicted: every re-send is
+    // refused for missing inputs, and nobody else spent them.
+    let funding = &blocks[1].txdata[0];
+    let mut sweep = spend(funding, 0, 4000, 8);
+    let input = sweep.input[0].clone();
+    sweep.input = (0..500)
+        .map(|vout| {
+            let mut input = input.clone();
+            input.previous_output.vout = vout;
+            input
+        })
+        .collect();
+    node.broadcast(&tx_hex(&sweep)).await.unwrap();
+    for s in [&a, &b] {
+        s.with(|st| {
+            st.mempool.clear();
+            st.unknown_status_404 = true;
+            st.reject_body = Some(MISSING_INPUTS.into());
+        });
+    }
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    let started = tokio::time::Instant::now();
+    node.recheck_broadcasts().await;
+    let lookups = a.with(|s| s.outspend_calls);
+    assert!((1..=8).contains(&lookups), "{lookups} lookups in one check");
+    // At 2 requests a second, 500 lookups would hold the source's budget for
+    // minutes, and its tip polling with it.
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// Explorer a holds our transaction; b has dropped it, refuses it back for
+/// missing inputs, and lies about who spent our input (`lie`). Nothing it
+/// says may retire the broadcast.
+async fn a_liar_cant_retire(lie: impl FnOnce(&FakeSource, &[bitcoin::Block], bitcoin::OutPoint)) {
+    let blocks = build_chain(4, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let ours = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let txid = node.broadcast(&tx_hex(&ours)).await.unwrap();
+    b.with(|st| {
+        st.mempool.remove(&txid);
+        st.unknown_status_404 = true;
+        st.reject_body = Some(MISSING_INPUTS.into());
+    });
+    lie(&b, &blocks, ours.input[0].previous_output);
+    for _ in 0..6 {
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    assert!(b.with(|s| s.outspend_calls) > 0, "the conflict lookup ran");
+    assert_eq!(node.our_mempool(), vec![(txid, tx_hex(&ours).len() / 2)]);
+    assert!(
+        has_alarm(&node, &format!("broadcast-not-seen:{txid}")),
+        "{:?}",
+        alarm_codes(&node)
+    );
+}
+
+fn claim_spent_by(liar: &FakeSource, input: bitcoin::OutPoint, spender: bitcoin::Txid) {
+    use trust_issues::source::Outspend;
+    liar.with(|st| {
+        st.outspend_lie.insert(
+            (input.txid, input.vout),
+            Outspend {
+                spent: true,
+                txid: Some(spender),
+                vin: Some(0),
+            },
+        )
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_liar_cant_retire_a_broadcast_with_a_proof_that_doesnt_check_out() {
+    use trust_issues::source::{MerkleProof, TxStatus};
+    a_liar_cant_retire(|liar, blocks, input| {
+        // A real spend of our input, "confirmed" in our tip block, with that
+        // block's coinbase proof passed off as its own.
+        let conflict = spend(&blocks[1].txdata[0], 0, 3000, 9);
+        assert_eq!(conflict.input[0].previous_output, input);
+        let spender = conflict.compute_txid();
+        claim_spent_by(liar, input, spender);
+        liar.with(|st| {
+            st.status_lie.insert(
+                spender,
+                TxStatus {
+                    confirmed: true,
+                    block_height: Some(4),
+                    block_hash: Some(blocks[4].block_hash()),
+                },
+            );
+            st.raw_tx_lie.insert(spender, conflict);
+            st.merkle_lie.insert(
+                spender,
+                MerkleProof {
+                    block_height: 4,
+                    merkle: merkle_branch(&blocks[4], 0),
+                    pos: 0,
+                },
+            );
+        });
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_liar_cant_retire_a_broadcast_with_a_mined_transaction_that_doesnt_spend_its_input() {
+    a_liar_cant_retire(|liar, blocks, input| {
+        // Really mined in our tip block, with a valid proof, but it spends
+        // nothing of ours.
+        claim_spent_by(liar, input, blocks[4].txdata[0].compute_txid());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_liar_cant_retire_a_broadcast_with_a_block_off_our_chain() {
+    use trust_issues::source::{MerkleProof, TxStatus};
+    a_liar_cant_retire(|liar, blocks, input| {
+        // A real spend of our input with a valid proof, but in a block at
+        // our tip's height that isn't on our chain.
+        let conflict = spend(&blocks[1].txdata[0], 0, 3000, 9);
+        assert_eq!(conflict.input[0].previous_output, input);
+        let stale = mine(
+            &blocks[3].header,
+            4,
+            vec![conflict.clone()],
+            2,
+            REGTEST_BITS,
+        );
+        let spender = conflict.compute_txid();
+        claim_spent_by(liar, input, spender);
+        liar.with(|st| {
+            st.status_lie.insert(
+                spender,
+                TxStatus {
+                    confirmed: true,
+                    block_height: Some(4),
+                    block_hash: Some(stale.block_hash()),
+                },
+            );
+            st.raw_tx_lie.insert(spender, conflict);
+            st.merkle_lie.insert(
+                spender,
+                MerkleProof {
+                    block_height: 4,
+                    merkle: merkle_branch(&stale, 1),
+                    pos: 1,
+                },
+            );
+        });
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_up_send_is_watched_as_soon_as_one_explorer_takes_it() {
+    let pair = RelayPair::new().await;
+    pair.node
+        .enable_broadcast_drains(tokio::runtime::Handle::current());
+    pair.a
+        .with(|s| s.request_delay = Some(Duration::from_secs(1)));
+    // Esplora gives a POST 90 seconds.
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(90)));
+    let call = rpc(&pair.node, "sendrawtransaction", json!([tx_hex(&pair.tx)]));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(pair.posts(), [1, 0], "bob is still answering");
+    let txid = pair.tx.compute_txid();
+    assert_eq!(
+        pair.node.our_mempool(),
+        vec![(txid, tx_hex(&pair.tx).len() / 2)],
+        "alice took it, so it's watched already"
+    );
+    let saved = trust_issues::state::decode(&pair.node.save_state().unwrap()).unwrap();
+    assert_eq!(saved.pending[0].txid, txid, "and a shutdown now saves it");
+    pair.node.wait_for_broadcast_drains().await;
+    assert_eq!(pair.node.our_mempool().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_parents_child_is_quiet_too() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let parent = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let child = spend(&parent, 0, 3000, 9);
+    let mut replacement = parent.clone();
+    replacement.output[0].value = bitcoin::Amount::from_sat(3900);
+    for tx in [&parent, &child, &replacement] {
+        node.broadcast(&tx_hex(tx)).await.unwrap();
+    }
+    // The explorers replaced the parent, and its child went with it.
+    for s in [&a, &b] {
+        s.with(|st| {
+            st.mempool.remove(&parent.compute_txid());
+            st.mempool.remove(&child.compute_txid());
+            st.unknown_status_404 = true;
+            st.reject_body = Some("txn-mempool-conflict".into());
+        });
+    }
+    for _ in 0..6 {
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    assert_eq!(
+        node.our_mempool()
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>(),
+        vec![replacement.compute_txid()]
+    );
+    assert_eq!(node.our_spender_of(parent.compute_txid(), 0), None);
+    assert!(!has_alarm(&node, "broadcast-"), "{:?}", alarm_codes(&node));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_conflict_lookup_is_retried_on_the_same_tip() {
+    let mut blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let original = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    node.broadcast(&tx_hex(&original)).await.unwrap();
+    let conflict = spend(&blocks[1].txdata[0], 0, 3000, 9);
+    let tip = blocks[3].header;
+    blocks.push(mine(&tip, 4, vec![conflict], 1, REGTEST_BITS));
+    for s in [&a, &b] {
+        s.set_chain(&blocks);
+        s.with(|st| {
+            st.mempool.clear();
+            st.unknown_status_404 = true;
+            st.reject_body = Some(MISSING_INPUTS.into());
+        });
+    }
+    node.tick().await;
+    // The first lookup's circuit fails on both explorers.
+    for s in [&a, &b] {
+        s.with(|st| st.outspend_failures = 1);
+    }
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert_eq!(node.our_mempool().len(), 1, "not proven yet");
+    // No new block, but the lookup never got an answer: try it again.
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert!(node.our_mempool().is_empty(), "retired");
+    for _ in 0..5 {
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    assert!(!has_alarm(&node, "broadcast-"), "{:?}", alarm_codes(&node));
+}
+
+#[tokio::test(start_paused = true)]
+async fn testmempoolaccept_uses_an_isolated_circuit() {
+    let pair = RelayPair::new().await;
+    let polled = || pair.a.with(|s| s.calls - s.isolated_calls);
+    let (before, sessions) = (polled(), pair.a.with(|s| s.history_isolations));
+    let (_, v) = rpc(&pair.node, "testmempoolaccept", json!([[tx_hex(&pair.tx)]])).await;
+    assert_eq!(v["result"][0]["allowed"], true);
+    assert!(pair.a.with(|s| s.outspend_calls) > 0);
+    assert_eq!(pair.a.with(|s| s.history_isolations), sessions + 1);
+    assert_eq!(
+        polled(),
+        before,
+        "testmempoolaccept never used the polling circuit"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_fetches_the_confirming_block_off_the_polling_circuit() {
+    let mut blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    node.broadcast(&tx_hex(&tx)).await.unwrap();
+    let tip = blocks[3].header;
+    blocks.push(mine(&tip, 4, vec![tx.clone()], 1, REGTEST_BITS));
+    let mined = blocks[4].block_hash();
+    for s in [&a, &b] {
+        s.set_chain(&blocks);
+        s.with(|st| {
+            st.mempool.clear();
+            // Polling can't fetch the new block's body, so it isn't cached.
+            st.withheld_blocks.insert(mined);
+        });
+    }
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), mined);
+    for s in [&a, &b] {
+        s.with(|st| st.withheld_blocks.clear());
+    }
+    let polled = |s: &FakeSource| s.with(|st| st.calls - st.isolated_calls);
+    let before = [polled(&a), polled(&b)];
+    let bodies = [&a, &b].map(|s| s.with(|st| st.raw_block_calls));
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert!(node.our_mempool().is_empty(), "proven mined");
+    assert_ne!(
+        [&a, &b].map(|s| s.with(|st| st.raw_block_calls)),
+        bodies,
+        "the follow-up fetched the block"
+    );
+    assert_eq!([polled(&a), polled(&b)], before, "on its own circuit");
+}
+
+#[tokio::test]
+async fn an_empty_fixed_password_is_no_login_at_all() {
+    // Library callers bypass the config check, so the server refuses an empty
+    // password too: only the cookie works then, like bitcoind.
+    use http::{basic, request};
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let count = r#"{"id":1,"method":"getblockcount"}"#;
+    for (user, login) in [("fixture-lnd", &b"fixture-lnd:"[..]), ("", b":")] {
+        let app = router(
+            node.clone(),
+            Auth {
+                cookie_password: "c00k1e".into(),
+                user: Some(user.into()),
+                password: Some(String::new()),
+            },
+        );
+        assert_eq!(request(&app, "/", Some(&basic(login)), count).await.0, 401);
+        let (status, v) = request(&app, "/", Some(&basic(b"__cookie__:c00k1e")), count).await;
+        assert_eq!((status.as_u16(), &v["result"]), (200, &json!(2)));
+    }
+}
+
+#[tokio::test]
+async fn pausesource_takes_minutes_as_text_the_way_bitcoin_cli_sends_them() {
+    // bitcoin-cli doesn't know our method, so it sends every argument as text.
+    let pair = RelayPair::new().await;
+    for bad in [
+        "0",
+        "1441",
+        "-1",
+        "1.5",
+        "",
+        " 5",
+        "five",
+        "18446744073709551616",
+    ] {
+        let (_, reply) = rpc(&pair.node, "pausesource", json!(["alice", bad])).await;
+        assert_eq!(reply["error"]["code"], -8, "{bad:?}");
+    }
+    assert!(pair.node.status()["sources"][0]["paused_until"].is_null());
+    let (_, reply) = rpc(&pair.node, "pausesource", json!(["alice", "1440"])).await;
+    assert_eq!(reply["result"]["paused_until"], pair.node.now() + 86400);
+    let (_, reply) = rpc(
+        &pair.node,
+        "pausesource",
+        json!({"name": "alice", "minutes": "2"}),
+    )
+    .await;
+    assert_eq!(reply["result"]["paused_until"], pair.node.now() + 120);
+}
+
+#[tokio::test]
+async fn lnds_getinfo_probe_gets_method_not_found_without_a_warning() {
+    // LND asks for getinfo (removed from Bitcoin Core in 0.16) at every start
+    // to tell btcd from bitcoind; -32601 is the answer it wants.
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let sink = LogSink::default();
+    let _g = sink.capture();
+    let (status, v) = rpc(&node, "getinfo", json!([])).await;
+    assert_eq!((status, &v["error"]["code"]), (404, &json!(-32601)));
+    assert!(!sink.text().contains("WARN"), "{}", sink.text());
+    assert!(unsupported_list(&node).is_empty());
+    rpc(&node, "nope_after_getinfo", json!([])).await;
+    assert!(
+        sink.text().contains("WARN"),
+        "other unknown methods still warn"
+    );
+    assert_eq!(unsupported_list(&node), vec!["nope_after_getinfo"]);
+}
+
+#[tokio::test]
+async fn getpeerinfo_has_every_field_bitcoin_cores_readers_expect() {
+    // NBitcoin (NBXplorer, BTCPay) reads each of these without a fallback.
+    use trust_issues::rpc::router_with_peer_networks;
+    let blocks = build_chain(2, 1);
+    let a = FakeSource::honest("alice", &blocks);
+    let b = FakeSource::honest("bob", &blocks);
+    let (node, clock) = started_node(&[a, b], &blocks).await;
+    let polled_at = node.now();
+    clock.advance(10);
+    let (_, v) = rpc(&node, "getpeerinfo", json!([])).await;
+    let peers = v["result"].as_array().unwrap();
+    assert_eq!(peers.len(), 2);
+    for (i, p) in peers.iter().enumerate() {
+        assert_eq!(p["id"], i);
+        assert_eq!(p["addr"], ["alice", "bob"][i]);
+        assert_eq!(p["subver"], "esplora");
+        assert_eq!(p["inbound"], false);
+        assert_eq!(p["synced_headers"], 2);
+        assert_eq!(p["synced_blocks"], 2);
+        assert_eq!(p["connection_type"], "outbound-full-relay");
+        assert_eq!(p["services"], "0000000000000000");
+        assert_eq!(p["servicesnames"], json!([]));
+        assert_eq!(p["lastsend"], polled_at);
+        assert_eq!(p["lastrecv"], polled_at);
+        assert_eq!(p["conntime"], node.now() - node.uptime());
+        for zero in ["bytessent", "bytesrecv", "timeoffset", "version"] {
+            assert_eq!(p[zero], 0, "{zero}");
+        }
+        assert_eq!(p["inflight"], json!([]));
+        assert_eq!(p["permissions"], json!([]));
+        assert!(p.get("network").is_none(), "unknown without the config");
+    }
+    // The real server knows each source's route from the config.
+    let app = router_with_peer_networks(
+        node.clone(),
+        Auth {
+            cookie_password: "c00k1e".into(),
+            user: None,
+            password: None,
+        },
+        vec!["onion", "not_publicly_routable"],
+    );
+    let (_, v) = http::request(
+        &app,
+        "/",
+        Some(&http::basic(b"__cookie__:c00k1e")),
+        r#"{"id":1,"method":"getpeerinfo"}"#,
+    )
+    .await;
+    assert_eq!(v["result"][0]["network"], "onion");
+    assert_eq!(v["result"][1]["network"], "not_publicly_routable");
+}
+
+// ---------- the HTTP server's own limits ----------
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_login_is_refused_before_the_body_is_read() {
+    use axum::body::{Body, Bytes};
+    use axum::http::{Request, header};
+    use futures::StreamExt;
+    use tower::ServiceExt;
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let app = router(
+        node,
+        Auth {
+            cookie_password: "c00k1e".into(),
+            user: None,
+            password: None,
+        },
+    );
+    let first = futures::stream::once(async {
+        Ok::<_, std::convert::Infallible>(Bytes::from(vec![b' '; 1 << 20]))
+    });
+    let body = Body::from_stream(first.chain(futures::stream::pending()));
+    let req = Request::post("/")
+        .header(header::CONTENT_LENGTH, 2_000_000)
+        .body(body)
+        .unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), app.oneshot(req))
+        .await
+        .expect("401 without waiting for the body")
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 401);
+}
+
+/// A listener for `rpc::serve` whose connections are in-memory pipes, so the
+/// server's timers can run on tokio's paused clock.
+struct PipeListener(tokio::sync::mpsc::UnboundedReceiver<tokio::io::DuplexStream>);
+
+impl axum::serve::Listener for PipeListener {
+    type Io = tokio::io::DuplexStream;
+    type Addr = ();
+
+    async fn accept(&mut self) -> (Self::Io, ()) {
+        match self.0.recv().await {
+            Some(io) => (io, ()),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PipeServer(tokio::sync::mpsc::UnboundedSender<tokio::io::DuplexStream>);
+
+impl PipeServer {
+    fn start(node: Arc<Node>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = router(
+            node,
+            Auth {
+                cookie_password: "c00k1e".into(),
+                user: None,
+                password: None,
+            },
+        );
+        tokio::spawn(trust_issues::rpc::serve(
+            PipeListener(rx),
+            app,
+            std::future::pending(),
+        ));
+        Self(tx)
+    }
+
+    fn connect(&self) -> tokio::io::DuplexStream {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        self.0.send(server).unwrap();
+        client
+    }
+}
+
+fn http_post(body: &str, length: usize) -> String {
+    format!(
+        "POST / HTTP/1.1\r\nHost: t\r\nAuthorization: {}\r\nContent-Length: {length}\r\n\r\n{body}",
+        http::basic(b"__cookie__:c00k1e")
+    )
+}
+
+/// One HTTP reply (status line and body), or `None` if the server closed the
+/// connection first.
+async fn http_reply(conn: &mut tokio::io::DuplexStream) -> Option<(u16, String)> {
+    use tokio::io::AsyncReadExt;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&got).to_string();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length: usize = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|n| n.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            if body.len() >= length {
+                let status = head[9..12].parse().unwrap();
+                return Some((status, body.to_string()));
+            }
+        }
+        match conn.read(&mut buf).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+const COUNT_CALL: &str = r#"{"id":1,"method":"getblockcount"}"#;
+
+#[tokio::test(start_paused = true)]
+async fn idle_and_trickling_connections_are_closed_after_30_seconds() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::Instant;
+    use trust_issues::rpc::RPC_IDLE_SECS;
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let server = PipeServer::start(node);
+
+    // A request head sent one line every 10 seconds never finishes in time.
+    let start = Instant::now();
+    let (mut read, mut write) = tokio::io::split(server.connect());
+    tokio::spawn(async move {
+        write.write_all(b"POST / HTTP/1.1\r\n").await?;
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            write.write_all(b"X-Slow: 1\r\n").await?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, std::io::Error>(())
+    });
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::io::AsyncReadExt::read(&mut read, &mut buf),
+    )
+    .await
+    .expect("the server closes a trickling connection");
+    assert!(matches!(n, Ok(0) | Err(_)));
+    assert_eq!(start.elapsed().as_secs(), RPC_IDLE_SECS);
+
+    // A kept-alive connection gets 30 seconds for its next request.
+    let mut conn = server.connect();
+    conn.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    let (status, body) = http_reply(&mut conn).await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let answered = Instant::now();
+    tokio::time::sleep(Duration::from_secs(RPC_IDLE_SECS - 1)).await;
+    conn.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(http_reply(&mut conn).await.unwrap().0, 200);
+    let again = Instant::now();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(120), http_reply(&mut conn))
+            .await
+            .expect("closed when idle")
+            .is_none()
+    );
+    assert_eq!(again.duration_since(answered).as_secs(), RPC_IDLE_SECS - 1);
+    assert_eq!(again.elapsed().as_secs(), RPC_IDLE_SECS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_body_gets_408_but_a_slow_answer_is_not_cut() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::Instant;
+    let pair = RelayPair::new().await;
+    let server = PipeServer::start(pair.node.clone());
+
+    // A logged-in client that stops sending its body.
+    let start = Instant::now();
+    let mut conn = server.connect();
+    conn.write_all(http_post("{\"id\":1,", 100).as_bytes())
+        .await
+        .unwrap();
+    let (status, _) = tokio::time::timeout(Duration::from_secs(120), http_reply(&mut conn))
+        .await
+        .expect("an answer for a stalled body")
+        .unwrap();
+    assert_eq!((status, start.elapsed().as_secs()), (408, 30));
+
+    // A broadcast that takes 40 seconds still gets its answer.
+    for s in [&pair.a, &pair.b] {
+        s.with(|st| st.request_delay = Some(Duration::from_secs(40)));
+    }
+    let call =
+        json!({"id": 2, "method": "sendrawtransaction", "params": [tx_hex(&pair.tx)]}).to_string();
+    let start = Instant::now();
+    let mut conn = server.connect();
+    conn.write_all(http_post(&call, call.len()).as_bytes())
+        .await
+        .unwrap();
+    let (status, body) = http_reply(&mut conn).await.expect("not cut while working");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&pair.tx.compute_txid().to_string()), "{body}");
+    assert!(start.elapsed().as_secs() >= 40);
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_connections_cannot_lock_a_logged_in_client_out() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::Instant;
+    use trust_issues::rpc::RPC_MAX_UNAUTHENTICATED;
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let server = PipeServer::start(node);
+    let start = Instant::now();
+    // LND logs in on a kept-alive connection.
+    let mut lnd = server.connect();
+    lnd.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(http_reply(&mut lnd).await.unwrap().0, 200);
+    // Anyone who can reach the port opens far more connections than the cap
+    // and sends nothing.
+    let mut silent: Vec<_> = (0..RPC_MAX_UNAUTHENTICATED + 200)
+        .map(|_| server.connect())
+        .collect();
+    // A new connection from LND is still answered at once, not after the
+    // silent ones time out.
+    let mut fresh = server.connect();
+    fresh
+        .write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), http_reply(&mut fresh))
+        .await
+        .expect("a logged-in client must not queue behind silent sockets");
+    assert_eq!(reply.unwrap().0, 200);
+    // So is the connection it already had open.
+    lnd.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(http_reply(&mut lnd).await.unwrap().0, 200);
+    assert_eq!(start.elapsed().as_secs(), 0);
+    // The oldest silent connections made room; the newest are still open.
+    let mut buf = [0u8; 16];
+    assert!(matches!(silent[0].read(&mut buf).await, Ok(0) | Err(_)));
+    let newest = silent.last_mut().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), newest.read(&mut buf))
+            .await
+            .is_err(),
+        "still open"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_picked_for_eviction_keeps_its_connection_once_it_logs_in() {
+    use tokio::io::AsyncWriteExt;
+    use trust_issues::rpc::RPC_MAX_UNAUTHENTICATED;
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let server = PipeServer::start(node);
+    // LND's request head is already waiting when a burst of silent
+    // connections arrives, so the server picks LND as the oldest one before
+    // it has read a byte from it.
+    let mut lnd = server.connect();
+    let head = http_post("", COUNT_CALL.len());
+    lnd.write_all(head.as_bytes()).await.unwrap();
+    let _silent: Vec<_> = (0..RPC_MAX_UNAUTHENTICATED)
+        .map(|_| server.connect())
+        .collect();
+    // LND logs in and its body follows a moment later.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    lnd.write_all(COUNT_CALL.as_bytes()).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), http_reply(&mut lnd))
+        .await
+        .expect("an answer");
+    let (status, body) = reply.expect("a logged-in connection is never closed to make room");
+    assert_eq!(status, 200, "{body}");
+    // And the kept-alive connection still works afterwards.
+    lnd.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(http_reply(&mut lnd).await.unwrap().0, 200);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_already_sent_survives_a_burst_of_silent_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use trust_issues::rpc::RPC_MAX_UNAUTHENTICATED;
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let server = PipeServer::start(node);
+    // CLN's bitcoin-cli opens a new connection for every call and sends its
+    // whole request at once. A burst of silent sockets lands before the
+    // server gets to it.
+    let mut cln = server.connect();
+    cln.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    let mut silent: Vec<_> = (0..RPC_MAX_UNAUTHENTICATED)
+        .map(|_| server.connect())
+        .collect();
+    let reply = tokio::time::timeout(Duration::from_secs(5), http_reply(&mut cln))
+        .await
+        .expect("an answer");
+    assert_eq!(reply.expect("not closed to make room").0, 200);
+    // The cap still holds: CLN has logged in, so the 64 silent sockets fill
+    // it, and one more closes the oldest of them and nothing else.
+    let _one_more = server.connect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut buf = [0u8; 16];
+    let mut closed = Vec::new();
+    for (i, conn) in silent.iter_mut().enumerate() {
+        if let Ok(Ok(0) | Err(_)) =
+            tokio::time::timeout(Duration::from_millis(10), conn.read(&mut buf)).await
+        {
+            closed.push(i);
+        }
+    }
+    assert_eq!(closed, vec![0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_cut_short_is_a_bad_request_not_too_large() {
+    use tokio::io::AsyncWriteExt;
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let server = PipeServer::start(node);
+    let mut conn = server.connect();
+    conn.write_all(http_post("{\"id\":1,", 100).as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    conn.shutdown().await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), http_reply(&mut conn))
+        .await
+        .expect("an answer");
+    let (status, _) = reply.expect("a reply before the close");
+    assert_eq!(status, 400, "a short body isn't too large");
 }
 
 // ---------- answers never claim more than the proofs show ----------

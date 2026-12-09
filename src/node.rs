@@ -55,9 +55,30 @@ const SHORT_WALK: usize = 6;
 /// puts the source on cooldown. Longer waits resume on the next eligible poll.
 const CATCH_UP_COOLDOWN_WAIT_MAX: Duration = Duration::from_secs(10);
 const MAX_STORED_STEPS: usize = 8;
-/// How many headers below the checkpoint each round's walk back proves at
-/// most (see [`Node::walk_back`]): 2015 take about 32 rounds.
+/// How many steps each round's walk back below the checkpoint takes at most
+/// (see [`Node::walk_back`]). A step proves one header, or a run of them from
+/// one list, with one answered request; requests that bring nothing back (a
+/// missing list, a source without the header) come on top, each held back
+/// by its own backoff. One header per step, 2015 take about 32 rounds; a
+/// source that lists 10 at a time proves up to 640 a round with the same
+/// number of steps.
 pub const WALK_BACK_PER_TICK: usize = 64;
+/// The most headers the walk takes from one bulk answer (see
+/// [`Node::walk_bulk`]); Esplora lists 10.
+#[cfg(feature = "signet-check")]
+const WALK_BULK_MAX: usize = 100;
+/// How long a source whose bulk answer was missing or didn't link in full
+/// gets asked for single walk headers only; it doubles with each miss in a
+/// row, up to [`BULK_RETRY_MAX`].
+#[cfg(feature = "signet-check")]
+const BULK_RETRY_FIRST: Duration = Duration::from_secs(60 * 60);
+#[cfg(feature = "signet-check")]
+const BULK_RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+/// A list still not answered after this long when the round runs out counts
+/// as missing (see [`Node::walk_bulk`]), so a route that hangs can't stop
+/// the walk from that source; one cut off sooner by the round's end isn't.
+#[cfg(feature = "signet-check")]
+const BULK_TOO_SLOW: Duration = Duration::from_secs(10);
 /// How long one round's walk back from the checkpoint may take, whatever
 /// the sources do. It runs before the fee refresh in the same
 /// round, so a slow source must not hold that up. 20 s keeps a round well
@@ -118,6 +139,9 @@ const BROADCAST_EARLY_ANSWER_SECS: u64 = 55;
 const MAX_BROADCAST_DRAINS: u32 = 16;
 const BROADCAST_WATCH_DEPTH: u32 = 6;
 const BROADCAST_SCAN_INTERVAL: Duration = Duration::from_secs(15);
+/// The most requests one follow-up spends on one source looking for a mined
+/// conflict (see [`Node::confirmed_conflict`]).
+const CONFLICT_LOOKUPS_PER_CHECK: usize = 8;
 #[cfg(feature = "server")]
 const RECENT_BLOCKS: u32 = 6;
 pub const BLOCK_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -304,6 +328,9 @@ struct SourceState {
     /// hold kept the newest ones back: polling the same tip again keeps
     /// `follows_us`.
     traced_tip: Option<BlockHash>,
+    /// Its latest tip runs past a header more than two hours ahead of our
+    /// clock (see [`Node::follow_tip`]).
+    ahead_of_clock: bool,
     /// After a walk fails to connect, keep trying nearby tips but give
     /// this explorer a break from long walks until our tip changes or
     /// the wait runs out.
@@ -329,6 +356,12 @@ struct SourceState {
     walk_misses: u32,
     #[cfg_attr(not(feature = "signet-check"), allow(dead_code))]
     walk_retry_at: Option<Instant>,
+    /// Bulk walk answers it didn't have or that didn't link in full, in a
+    /// row, and when it may be asked for one again (see [`Node::walk_bulk`]).
+    #[cfg_attr(not(feature = "signet-check"), allow(dead_code))]
+    bulk_misses: u32,
+    #[cfg_attr(not(feature = "signet-check"), allow(dead_code))]
+    bulk_retry_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -537,6 +570,11 @@ enum BroadcastSighting {
         accepted: bool,
         already_confirmed: bool,
     },
+    // Another transaction spending one of its inputs is proven on our best chain.
+    Replaced {
+        spender: Txid,
+        block: BlockHash,
+    },
 }
 
 struct BroadcastSends {
@@ -555,7 +593,24 @@ struct BroadcastPosts {
     // entry's outstanding callers still agree on the newest accepted submission.
     last_submission: AtomicU64,
     sources: Mutex<HashMap<(usize, Arc<str>), InFlightPost>>,
+    // How far each source has got looking for a mined conflict.
+    conflict_scans: Mutex<HashMap<usize, ConflictScan>>,
 }
+
+/// Source `i`'s search of our inputs for a mined conflict. One can only
+/// appear with a new block, so each tip needs every input looked at once.
+#[derive(Clone, Copy)]
+struct ConflictScan {
+    tip: BlockHash,
+    // The next input to look at, wrapping around.
+    next: usize,
+    // How many inputs got an answer at `tip`.
+    answered: usize,
+}
+
+/// A conflict lookup that got no answer (a failed circuit, a 5xx, the
+/// budget spent): look at that input again on the next check.
+struct Unanswered;
 
 #[derive(Default)]
 struct PostSlot {
@@ -576,6 +631,79 @@ struct BroadcastServer {
     runtime: tokio::runtime::Handle,
     node: Weak<Node>,
     drains: Arc<tokio::sync::Semaphore>,
+    // Hung-up callers' sends that found every drain busy. They can't be
+    // refused or finished inline, so shutdown waits for them separately.
+    overflow: Mutex<tokio::task::JoinSet<()>>,
+}
+
+// One explicit send's POSTs. A client that hangs up (LDK Node gives a
+// broadcast 5 s) makes the RPC server drop its call. The POSTs still
+// outstanding then carry on in a drain, which starts the watch as soon as
+// one explorer has taken it.
+#[cfg(feature = "server")]
+struct Fanout {
+    node: Arc<Node>,
+    txid: Txid,
+    hex: Arc<str>,
+    posts: Arc<BroadcastPosts>,
+    submission: u64,
+    watched: bool,
+    pending: FuturesUnordered<futures::future::BoxFuture<'static, CompletedPost>>,
+    answers: Vec<CompletedPost>,
+}
+
+#[cfg(feature = "server")]
+impl Drop for Fanout {
+    fn drop(&mut self) {
+        // Empty once every POST has answered or a drain has taken the rest.
+        if self.pending.is_empty() {
+            return;
+        }
+        let Some(server) = self.node.broadcast_server.get() else {
+            return;
+        };
+        let mut pending = std::mem::take(&mut self.pending);
+        let mut answers = std::mem::take(&mut self.answers);
+        let (node, txid, hex, posts) = (
+            self.node.clone(),
+            self.txid,
+            self.hex.clone(),
+            self.posts.clone(),
+        );
+        let (submission, watched) = (self.submission, self.watched);
+        info!(%txid, outstanding = pending.len(), "broadcast caller went away; finishing the send");
+        let drain = async move {
+            // Watch it as soon as one explorer has taken it, as a send past
+            // its deadline does: a shutdown while slower explorers are still
+            // answering then saves it.
+            let took = |p: &CompletedPost| {
+                matches!(p.answer, PostAnswer::Accepted) && node.can_broadcast(p.source, node.now())
+            };
+            let mut taken = answers.iter().any(took);
+            while !taken && let Some(answer) = pending.next().await {
+                taken = took(&answer);
+                answers.push(answer);
+            }
+            if taken {
+                let _ = node.watch_broadcast(txid, hex, posts, submission, watched);
+                while pending.next().await.is_some() {}
+                return;
+            }
+            answers.sort_unstable_by_key(|p| p.source);
+            let sends = node.count_broadcast_answers(answers);
+            let _ = node.finish_broadcast(txid, hex, posts, submission, watched, sends);
+        };
+        if let Ok(permit) = server.drains.clone().try_acquire_owned() {
+            server.runtime.spawn(async move {
+                let _permit = permit;
+                drain.await;
+            });
+        } else {
+            let mut overflow = lock(&server.overflow);
+            while overflow.try_join_next().is_some() {}
+            overflow.spawn_on(drain, &server.runtime);
+        }
+    }
 }
 
 #[cfg(feature = "server")]
@@ -583,22 +711,31 @@ impl BroadcastServer {
     /// None means a timely acceptance qualified and a drain owns the remaining POSTs.
     async fn send(
         &self,
-        node: Arc<Node>,
-        txid: Txid,
-        hex: &Arc<str>,
-        posts: &Arc<BroadcastPosts>,
+        mut fanout: Fanout,
         list: &[usize],
         cutoff: Instant,
     ) -> Option<BroadcastSends> {
-        let mut pending = FuturesUnordered::new();
         let mut slots = Vec::with_capacity(list.len());
         for &i in list {
-            let slot = posts.slot(i, hex);
+            let slot = fanout.posts.slot(i, &fanout.hex);
             slots.push(slot.clone());
-            let (node, hex, posts) = (node.clone(), hex.clone(), posts.clone());
-            pending.push(async move { node.post_to_source(txid, &hex, &posts, i, slot).await });
+            let (node, hex, posts) = (
+                fanout.node.clone(),
+                fanout.hex.clone(),
+                fanout.posts.clone(),
+            );
+            let txid = fanout.txid;
+            fanout.pending.push(
+                async move { node.post_to_source(txid, &hex, &posts, i, slot).await }.boxed(),
+            );
         }
-        let mut answers = Vec::with_capacity(list.len());
+        let Fanout {
+            node,
+            txid,
+            pending,
+            answers,
+            ..
+        } = &mut fanout;
         // Poll ready POSTs before the timer, including an answer at exactly 55 s.
         let collect = async {
             while let Some(answer) = pending.next().await {
@@ -618,6 +755,7 @@ impl BroadcastServer {
                 && let Ok(permit) = self.drains.clone().try_acquire_owned()
             {
                 info!(%txid, outstanding = pending.len(), "broadcast accepted at deadline");
+                let mut pending = std::mem::take(pending);
                 self.runtime.spawn(async move {
                     let _permit = permit;
                     while pending.next().await.is_some() {}
@@ -628,6 +766,7 @@ impl BroadcastServer {
                 answers.push(answer);
             }
         }
+        let mut answers = std::mem::take(answers);
         answers.sort_unstable_by_key(|p| p.source);
         Some(node.count_broadcast_answers(answers))
     }
@@ -661,6 +800,31 @@ impl BroadcastPosts {
                 );
                 slot
             })
+    }
+
+    /// Where source `i` picks up looking for a mined conflict at `tip`, and
+    /// how many of the transaction's `inputs` it still has to look at there.
+    fn conflict_scan(&self, i: usize, tip: BlockHash, inputs: usize) -> (usize, usize) {
+        match lock(&self.conflict_scans).get(&i) {
+            Some(scan) if scan.tip == tip => (scan.next, inputs.saturating_sub(scan.answered)),
+            Some(scan) => (scan.next, inputs),
+            None => (0, inputs),
+        }
+    }
+
+    fn conflict_scanned(&self, i: usize, tip: BlockHash, next: usize, answered: usize) {
+        let mut scans = lock(&self.conflict_scans);
+        let scan = scans.entry(i).or_insert(ConflictScan {
+            tip,
+            next,
+            answered: 0,
+        });
+        if scan.tip != tip {
+            scan.tip = tip;
+            scan.answered = 0;
+        }
+        scan.next = next;
+        scan.answered += answered;
     }
 }
 
@@ -829,6 +993,10 @@ pub struct Node {
     history_cache: Arc<Mutex<history::Cache>>,
     #[cfg(feature = "server")]
     history_omissions: Mutex<history::OmissionAlarms>,
+    /// Per source, the blocks right after our tip that its merkle proofs
+    /// used before we had them (see `check_proof` in node/electrum.rs).
+    #[cfg(feature = "server")]
+    ahead_claims: Mutex<HashMap<usize, Vec<(u32, BlockHash)>>>,
     #[cfg(feature = "server")]
     electrum_slots: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "server")]
@@ -849,6 +1017,9 @@ pub struct Node {
     // Shares explicit sends while there is no pending entry (before the first
     // acceptance, or when expiry finishes before an overlapping renewal).
     starting_posts: Mutex<HashMap<Txid, Weak<BroadcastPosts>>>,
+    // Broadcasts retired for a conflict mined in this block, until it is
+    // BROADCAST_WATCH_DEPTH deep (see Node::retire_broadcast).
+    replaced_broadcasts: Mutex<BTreeMap<Txid, (BlockHash, Pending)>>,
     #[cfg(feature = "server")]
     broadcast_server: std::sync::OnceLock<BroadcastServer>,
     broadcast_slots: [futures::lock::Mutex<()>; 4],
@@ -966,6 +1137,9 @@ pub const UNSUPPORTED_RPC_MAX: usize = 64;
 /// How many unjudgeable blocks to remember (forgotten all at once past this).
 const UNJUDGED_MAX: usize = 1024;
 
+/// Raised while blocks look more than two hours ahead of our clock.
+const CLOCK_BEHIND: &str = "clock-behind";
+
 /// What fetching a block from one source came to.
 /// Why a saved state wasn't resumed.
 enum Restore {
@@ -984,6 +1158,8 @@ enum Reprove {
 enum BlockDispatch<'a> {
     Ordinary,
     Old(&'a OldBlockDeadline),
+    // A broadcast follow-up's own circuit (see [`Node::call_on`]).
+    Isolated(&'a Arc<dyn Source>),
     #[cfg(feature = "server")]
     Electrum(Arc<dyn Source>),
 }
@@ -1198,6 +1374,7 @@ impl Node {
                     tip_height: None,
                     follows_us: false,
                     traced_tip: None,
+                    ahead_of_clock: false,
                     catch_up_backoff: None,
                     resume_tip_walk: false,
                     last_matched_step: None,
@@ -1209,6 +1386,8 @@ impl Node {
                     walk_took: None,
                     walk_misses: 0,
                     walk_retry_at: None,
+                    bulk_misses: 0,
+                    bulk_retry_at: None,
                 }),
             })
             .collect();
@@ -1226,6 +1405,8 @@ impl Node {
             subscription_refresh: Default::default(),
             #[cfg(feature = "server")]
             history_omissions: Default::default(),
+            #[cfg(feature = "server")]
+            ahead_claims: Default::default(),
             #[cfg(feature = "server")]
             history_cache: Default::default(),
             #[cfg(feature = "server")]
@@ -1246,6 +1427,7 @@ impl Node {
             pending: Mutex::new(BTreeMap::new()),
             mempool_sightings: Mutex::default(),
             starting_posts: Default::default(),
+            replaced_broadcasts: Default::default(),
             #[cfg(feature = "server")]
             broadcast_server: Default::default(),
             broadcast_slots: Default::default(),
@@ -1815,12 +1997,14 @@ impl Node {
         self.clock.now_millis()
     }
 
+    /// Start a graceful shutdown: the `stop` RPC, or a signal to the
+    /// process. Everything waiting in [`Node::wait_for_shutdown`] hears it.
     #[cfg(feature = "server")]
-    pub(crate) fn request_shutdown(&self) {
+    pub fn request_shutdown(&self) {
         self.shutdown_requested.send_replace(true);
     }
 
-    /// Wait for an RPC to request graceful shutdown, even if it already did.
+    /// Wait for a graceful shutdown to be requested, even if it already was.
     #[cfg(feature = "server")]
     pub async fn wait_for_shutdown(&self) {
         self.shutdown_requested
@@ -1912,14 +2096,18 @@ impl Node {
         F: FnOnce(Arc<dyn Source>) -> Fut,
         Fut: Future<Output = Result<T, SourceError>>,
     {
-        self.call_source(i, deadline, RequestKind::Lookup, f).await
+        self.call_source(i, deadline, RequestKind::Lookup, None, f)
+            .await
     }
 
+    /// One request within source `i`'s budget, on `session` when given (a
+    /// circuit of its own: see [`Node::dispatched`]) or else on the source.
     async fn call_source<T, F, Fut>(
         &self,
         i: usize,
         deadline: Option<Instant>,
         kind: RequestKind,
+        session: Option<Arc<dyn Source>>,
         f: F,
     ) -> Result<T, SourceError>
     where
@@ -1968,7 +2156,7 @@ impl Node {
         if !token.dispatch(deadline, self.clock.as_ref(), kind)? {
             return futures::future::pending().await;
         }
-        self.dispatched(i, None, kind, f).await
+        self.dispatched(i, session, kind, f).await
     }
 
     // A circuit-local failure cannot establish failure of the ordinary route.
@@ -1987,6 +2175,12 @@ impl Node {
         let res = f(session.unwrap_or_else(|| h.source.clone())).await;
         self.mark_progress();
         let now = self.clock.now();
+        let clock_behind = matches!(
+            res,
+            Err(SourceError::RateLimited {
+                retry_after: Some(_)
+            })
+        ) && self.clock_looks_behind();
         let mut st = lock(&h.state);
         // A lookup already on the wire can finish. Preserve its cooldown,
         // but don't pass its answer to a caller while the source is paused.
@@ -2009,11 +2203,23 @@ impl Node {
                     st.failures = failures;
                     st.last_error = Some(e.to_string());
                 }
-                let d = retry_after
-                    .filter(|&s| s > 0)
-                    .map(Duration::from_secs)
-                    .unwrap_or_else(|| backoff(failures, (self.settings.jitter)()))
-                    .min(BACKOFF_CAP);
+                // Honour the explorer's own wait past our backoff cap, up to an
+                // hour. An HTTP-date Retry-After is read against our clock, so
+                // while that looks behind, a long wait may be our mistake.
+                // A wait sent to an isolated (wallet) circuit still cools the
+                // whole source, but only up to our own cap, so it can't stop
+                // our tip polls for an hour (or tie that wallet lookup to our
+                // polling circuit for that long).
+                const RETRY_AFTER_CAP: Duration = Duration::from_secs(60 * 60);
+                let cap = if clock_behind || isolated {
+                    BACKOFF_CAP
+                } else {
+                    RETRY_AFTER_CAP
+                };
+                let d = match retry_after.filter(|&s| s > 0) {
+                    Some(s) => Duration::from_secs(s).min(cap),
+                    None => backoff(failures, (self.settings.jitter)()).min(BACKOFF_CAP),
+                };
                 st.cooling_until = st.cooling_until.max(Some(Instant::now() + d));
                 warn!(source = %h.source.name(), wait_secs = d.as_secs(), "rate limited; backing off");
             }
@@ -2098,7 +2304,10 @@ impl Node {
 
     fn healthy(&self, i: usize, now: u64) -> bool {
         let st = lock(&self.sources[i].state);
+        // Its tip must be on our chain (or connect to it): a source whose
+        // tip never lands there can't vouch that we're current.
         st.usable(now)
+            && st.follows_us
             && !st.lagging
             && st
                 .last_ok
@@ -2153,6 +2362,10 @@ impl Node {
 
     fn clear_alarm(&self, code: &str) {
         lock(&self.alarms).remove(code);
+    }
+
+    fn clock_looks_behind(&self) -> bool {
+        lock(&self.alarms).contains_key(CLOCK_BEHIND)
     }
 
     pub fn alarms(&self) -> BTreeMap<String, Alarm> {
@@ -2271,8 +2484,18 @@ impl Node {
                 c.best_headers(),
             )
         };
-        let pending = lock(&self.pending)
+        // Retired broadcasts are saved as pending ones: after a restart the
+        // follow-up proves their conflict again, or sends them again if a
+        // reorg took it away while we were down.
+        let pending = lock(&self.pending);
+        let replaced = lock(&self.replaced_broadcasts);
+        let retired = replaced
             .iter()
+            .filter(|(txid, _)| !pending.contains_key(*txid))
+            .map(|(txid, (_, p))| (txid, p));
+        let pending = pending
+            .iter()
+            .chain(retired)
             .filter_map(|(txid, p)| {
                 Some(crate::state::SavedBroadcast {
                     txid: *txid,
@@ -2306,7 +2529,10 @@ impl Node {
             chain.walked_len().hash(&mut c);
         }
         let mut b = std::collections::hash_map::DefaultHasher::new();
-        for (txid, p) in lock(&self.pending).iter() {
+        let pending = lock(&self.pending);
+        let replaced = lock(&self.replaced_broadcasts);
+        let retired = replaced.iter().map(|(txid, (_, p))| (txid, p));
+        for (txid, p) in pending.iter().chain(retired) {
             txid.hash(&mut b);
             p.hex.hash(&mut b);
             p.first_sent.hash(&mut b);
@@ -2355,28 +2581,34 @@ impl Node {
                 }
                 match self.restore_chain(&s) {
                     Ok(saved) => chain.reuse_ancestors(saved),
-                    Err(why) => self.discard_saved_state(&why),
+                    Err(Restore::Discard(why) | Restore::TryLater(_, why)) => {
+                        self.discard_saved_state(&why)
+                    }
                 }
                 self.install_starting_chain(chain);
                 self.clear_alarm("starting");
                 info!(height, "fresh checkpoint after a stale saved tip");
                 return Ok(());
             }
+        } else if stale {
+            s.best.clear();
+        }
+        // Our own checks first: they need no explorer, so a saved chain that
+        // waits for our clock doesn't ask every explorer again each round.
+        let mut chain = self.restore_chain(&s)?;
+        if self.settings.checkpoint.is_none() {
             match self.reprove_saved_base(&s).await {
                 Ok(()) => {}
                 Err(Reprove::TooFew(why)) => return Err(Restore::TryLater(Box::new(s), why)),
                 Err(Reprove::Refused(why)) => return Err(Restore::Discard(why)),
             }
-        } else if stale {
-            s.best.clear();
         }
-        let mut chain = self.restore_chain(&s).map_err(Restore::Discard)?;
         if !s.best.is_empty() && !self.fetch_verified_body(chain.tip_hash()).await {
             warn!(
                 "the saved tip's block couldn't be proven; keeping only the checkpoint and the walk"
             );
             s.best.clear();
-            chain = self.restore_chain(&s).map_err(Restore::Discard)?;
+            chain = self.restore_chain(&s)?;
         }
         let (height, tip) = (chain.tip_height(), chain.tip_hash());
         self.restored.store(true, Ordering::SeqCst);
@@ -2469,20 +2701,24 @@ impl Node {
     /// rules (links, proof of work, exact difficulty, median time). Signet
     /// signatures can't be checked again without the blocks; only headers
     /// that passed them were ever saved, and the file is ours (0600).
-    fn restore_chain(&self, s: &crate::state::SavedState) -> Result<HeaderChain, String> {
+    fn restore_chain(&self, s: &crate::state::SavedState) -> Result<HeaderChain, Restore> {
         let params = bitcoin::params::Params::new(self.settings.network);
         if !derive_target(s.base.bits, &params).is_some_and(|t| s.base.validate_pow(t).is_ok()) {
-            return Err("the saved checkpoint fails its proof of work".into());
+            return Err(Restore::Discard(
+                "the saved checkpoint fails its proof of work".into(),
+            ));
         }
         let mut chain = self.chain_at_checkpoint(s.base_height, s.base);
         let expected = u32::try_from(s.best.len())
             .ok()
             .and_then(|n| s.base_height.checked_add(n))
-            .ok_or_else(|| "the saved chain runs past the largest height".to_string())?;
+            .ok_or_else(|| {
+                Restore::Discard("the saved chain runs past the largest height".into())
+            })?;
         let saved_floor = u32::try_from(s.walked.len())
             .ok()
             .and_then(|n| s.base_height.checked_sub(n))
-            .ok_or("the saved walk runs below genesis")?;
+            .ok_or_else(|| Restore::Discard("the saved walk runs below genesis".into()))?;
         chain.set_walk_floor(
             self.settings
                 .electrum_headers_from
@@ -2490,15 +2726,29 @@ impl Node {
                 .min(saved_floor),
         );
         for w in &s.walked {
-            chain.add_walked(*w)?;
+            chain.add_walked(*w).map_err(Restore::Discard)?;
         }
         if !s.best.is_empty() {
             let now = self.clock.now();
-            chain.check(&s.best, now).map_err(|e| e.to_string())?;
-            chain.connect(&s.best, now).map_err(|e| e.to_string())?;
+            match chain.check(&s.best, now) {
+                Ok(()) => {}
+                // Our own saved headers ahead of our clock: the clock went
+                // back. Keep them until it catches up.
+                Err(e @ ChainError::TimeTooNew { .. }) => {
+                    let why = format!("our clock may be behind: the saved chain's {e}");
+                    self.set_alarm(CLOCK_BEHIND, AlarmLevel::Warning, why.clone());
+                    return Err(Restore::TryLater(Box::new(s.clone()), why));
+                }
+                Err(e) => return Err(Restore::Discard(e.to_string())),
+            }
+            chain
+                .connect(&s.best, now)
+                .map_err(|e| Restore::Discard(e.to_string()))?;
         }
         if chain.tip_height() != expected {
-            return Err("the saved best chain doesn't connect end to end".into());
+            return Err(Restore::Discard(
+                "the saved best chain doesn't connect end to end".into(),
+            ));
         }
         Ok(chain)
     }
@@ -2878,6 +3128,9 @@ impl Node {
 
     async fn poll_tip(&self, i: usize) {
         let Ok(tip) = self.call(i, |s| async move { s.tip_hash().await }).await else {
+            // No tip this round, so no say on our clock: only sources that
+            // answered now count towards the clock-behind warning.
+            lock(&self.sources[i].state).ahead_of_clock = false;
             return;
         };
         self.follow_tip(i, tip).await;
@@ -2893,6 +3146,7 @@ impl Node {
                 st.tip_height = Some(h);
                 st.follows_us = true;
                 st.traced_tip = Some(tip);
+                st.ahead_of_clock = false;
             }
             self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
             return;
@@ -2903,25 +3157,27 @@ impl Node {
         {
             let mut st = lock(&self.sources[i].state);
             st.follows_us = st.traced_tip == Some(tip);
+            st.ahead_of_clock = false;
         }
         // Held just below a retarget until the walk back proves its
         // period's first header: nothing past it can be followed yet, so
         // fetching headers up to it would only spend the source's budget.
-        let waiting = {
-            let chain = self.read_chain();
-            lock(&self.retarget_hold)
-                .is_some_and(|at| chain.tip_height() + 1 >= at && !chain.walk_back_done())
-        };
-        if waiting {
+        if self.held_below_retarget() {
             return;
         }
         let Some((mut headers, from_tip)) = self.headers_to_our_chain(i, tip).await else {
+            // Its tip doesn't connect to our chain (yet): it has no height
+            // on it, so the lag check reports it as off our chain.
+            lock(&self.sources[i].state).tip_height = None;
             return;
         };
         let now = self.clock.now();
         // The cheap checks first (links, proof of work, difficulty, times),
         // so a bad header never costs us a block download.
         let checked = self.read_chain().check(&headers, now);
+        let mut ahead_of_clock = false;
+        // Where a header too new for our clock sits, if one does.
+        let mut too_new = None;
         match checked {
             Ok(()) => {}
             Err(ChainError::NeedPeriodStart { height, at }) => {
@@ -2946,19 +3202,34 @@ impl Node {
                     return;
                 }
             }
+            Err(ChainError::TimeTooNew { hash }) => {
+                // Too far ahead of *our* clock, which may be the one that's
+                // wrong (Core doesn't blame peers for this either): follow
+                // the headers before it, blame nobody, and try again next
+                // round. On signet its block's signature is still checked
+                // below: a forged one is a lie whatever our clock says.
+                ahead_of_clock = true;
+                lock(&self.sources[i].state).ahead_of_clock = true;
+                let at = headers.iter().position(|h| h.block_hash() == hash);
+                too_new = at;
+                headers.truncate(at.map_or(0, |at| at + 1));
+            }
             Err(e) => {
                 self.mark_bad(i, e.to_string());
                 return;
             }
         }
-        if self.settings.network == Network::Signet {
+        if self.settings.network == Network::Signet && !headers.is_empty() {
             match self.signed_prefix(i, &headers).await {
                 Some(n) => headers.truncate(n),
                 None => return,
             }
-            if headers.is_empty() {
-                return;
-            }
+        }
+        if let Some(at) = too_new {
+            headers.truncate(at);
+        }
+        if headers.is_empty() {
+            return;
         }
         let (result, added_headers) = {
             let mut chain = self.chain.write().unwrap_or_else(|e| e.into_inner());
@@ -3009,7 +3280,8 @@ impl Node {
                     }
                 }
                 let h = self.read_chain().height_of(&tip);
-                let follows_us = from_tip || h.is_some();
+                // Not while a header we hold back for our clock is in the way.
+                let follows_us = !ahead_of_clock && (from_tip || h.is_some());
                 {
                     let mut st = lock(&self.sources[i].state);
                     if added_headers {
@@ -3263,12 +3535,14 @@ impl Node {
         st.follows_us = false;
     }
 
-    /// Walk back from the checkpoint by up to `max` headers (see
+    /// Walk back from the checkpoint by up to `max` steps (see
     /// [`HeaderChain::walk_back_next_deep`]). Each header is fetched by its
     /// hash, through [`Node::call`] and so the sources' budgets, from the
     /// first usable source (rotating) that has it, and proven by hashing
     /// it: one honest source is enough, and a source serving a header with
-    /// another hash is marked bad (the next one is asked). Genesis is
+    /// another hash is marked bad (the next one is asked). A source that
+    /// lists blocks gives up to 10 a request instead, each proven the same
+    /// way (see [`Node::walk_bulk`]). Genesis is
     /// known here and never fetched. If no source has the next header
     /// right now, the walk stops and picks up there next round.
     ///
@@ -3280,8 +3554,8 @@ impl Node {
     /// doesn't have a header isn't blamed (explorers can be missing old
     /// headers), but isn't asked for walk headers again until a backoff
     /// runs out (5 s, doubling to 10 minutes), so it costs a few requests
-    /// an hour at most. The required part costs at most 2015 answered
-    /// requests. Wallet history can extend it. Until it reaches the period's first
+    /// an hour at most. The required part costs 2015 successful requests
+    /// at most. Wallet history can extend it. Until it reaches the period's first
     /// header, the first retarget above the checkpoint waits (see
     /// [`Node::poll_tip`]).
     ///
@@ -3297,27 +3571,16 @@ impl Node {
         };
         let limit = *lock(&self.walk_limit);
         let deadline = Instant::now() + limit;
+        // Steps, not headers: one answer can prove a run.
         let mut proved = 0;
         for _ in 0..max {
             let Some((height, hash)) = self.read_chain().walk_back_next() else {
                 break;
             };
-            let header = if height == 0 {
-                bitcoin::constants::genesis_block(self.settings.network).header
-            } else {
-                let Some(h) = self.walk_header(height, hash, deadline).await else {
-                    break;
-                };
-                h
+            let Some(run) = self.walk_run(height, hash, deadline).await else {
+                break;
             };
-            // Checked again under the lock: the chain may have been
-            // replaced meanwhile (then nobody is at fault).
-            let added = self
-                .chain
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .add_walked(header);
-            if let Err(why) = added {
+            if let Err((height, why)) = self.add_walked_run(height, &run, false) {
                 warn!(height, error = %why, "walk back from the checkpoint stopped");
                 break;
             }
@@ -3330,7 +3593,7 @@ impl Node {
         } else if proved == 0 {
             (limit * 2).min(WALK_BACK_ROUND_LIMIT_MAX)
         } else if proved == 1 {
-            // Just enough time for one header: keep it, or a steady slow
+            // Just enough time for one answer: keep it, or a steady slow
             // source would lose every other round.
             limit
         } else {
@@ -3370,40 +3633,80 @@ impl Node {
             let Some((height, hash)) = self.read_chain().walk_back_next_deep() else {
                 break;
             };
-            let header = if height == 0 {
-                bitcoin::constants::genesis_block(self.settings.network).header
-            } else {
-                let Some(h) = self.walk_header(height, hash, deadline).await else {
-                    break;
-                };
-                h
+            let Some(run) = self.walk_run(height, hash, deadline).await else {
+                break;
             };
-            let added = self
-                .chain
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .add_walked(header);
-            if let Err(why) = added {
+            if let Err((height, why)) = self.add_walked_run(height, &run, true) {
                 warn!(height, error = %why, "walk back for wallet headers stopped");
                 break;
             }
         }
     }
 
-    /// The walk-back header at `height`, which must hash to `hash`, from
-    /// the first source that has it, fastest last time first; `None` if
-    /// nobody has it now or `deadline` passes (see [`Node::walk_back`]).
+    /// The walk-back header at `height`, which must hash to `hash`, and as
+    /// many below it as one source's bulk answer proves, newest first (see
+    /// [`Node::walk_bulk`]); otherwise just that header (see
+    /// [`Node::walk_header`]). Genesis is known here and never fetched.
     #[cfg(feature = "signet-check")]
-    async fn walk_header(&self, height: u32, hash: BlockHash, deadline: Instant) -> Option<Header> {
-        use futures::future::{Either, select};
+    async fn walk_run(
+        &self,
+        height: u32,
+        hash: BlockHash,
+        deadline: Instant,
+    ) -> Option<Vec<Header>> {
+        if height == 0 {
+            let genesis = bitcoin::constants::genesis_block(self.settings.network);
+            return Some(vec![genesis.header]);
+        }
+        // One turn of the rotation a step, whichever way it's fetched.
+        let rotated = self.rotated();
+        if let Some(run) = self.walk_bulk(height, hash, deadline, &rotated).await {
+            return Some(run);
+        }
+        self.walk_header(height, hash, deadline, &rotated)
+            .await
+            .map(|h| vec![h])
+    }
+
+    /// Add a run from [`Node::walk_run`], its first header at `height`.
+    /// Each later one is added only while the walk still asks for exactly
+    /// it: partway through a run the floor may be reached or saved headers
+    /// spliced in, and the rest isn't needed. On a refusal, its height and why.
+    #[cfg(feature = "signet-check")]
+    fn add_walked_run(&self, height: u32, run: &[Header], deep: bool) -> Result<(), (u32, String)> {
+        let mut chain = self.chain.write().unwrap_or_else(|e| e.into_inner());
+        for (k, header) in run.iter().enumerate() {
+            let at = height - k as u32;
+            if k > 0 {
+                let wanted = if deep {
+                    chain.walk_back_next_deep()
+                } else {
+                    chain.walk_back_next()
+                };
+                if wanted != Some((at, header.block_hash())) {
+                    break;
+                }
+            }
+            // Checked again under the lock: the chain may have been
+            // replaced meanwhile (then nobody is at fault).
+            chain.add_walked(*header).map_err(|why| (at, why))?;
+        }
+        Ok(())
+    }
+
+    /// The `rotated` sources that may be asked for a walk request now,
+    /// fastest last time first; with `bulk`, only those not held back from
+    /// bulk answers.
+    #[cfg(feature = "signet-check")]
+    fn walk_order(&self, rotated: &[usize], bulk: bool) -> Vec<usize> {
         let now = Instant::now();
-        let mut order: Vec<usize> = self
-            .rotated()
-            .into_iter()
+        let mut order: Vec<usize> = rotated
+            .iter()
+            .copied()
             .filter(|&i| {
-                lock(&self.sources[i].state)
-                    .walk_retry_at
-                    .is_none_or(|t| t <= now)
+                let st = lock(&self.sources[i].state);
+                st.walk_retry_at.is_none_or(|t| t <= now)
+                    && !(bulk && st.bulk_retry_at.is_some_and(|t| t > now))
             })
             .collect();
         // Not asked yet counts as fastest, so every source gets measured.
@@ -3414,44 +3717,202 @@ impl Node {
             let st = lock(&self.sources[i].state);
             (st.walk_misses, st.walk_took.unwrap_or_default())
         });
-        for i in order {
-            let started = Instant::now();
-            let left = deadline.saturating_duration_since(started);
-            if left.is_zero() {
-                return None;
+        order
+    }
+
+    /// One walk request to source `i` through [`Node::call`]. `None` if
+    /// `deadline` has already passed; otherwise the answer (`None` if the
+    /// deadline came first) and how long the source took, timed from when
+    /// the request was sent so a wait for the source's own budget doesn't
+    /// count (`None` if it was never sent).
+    #[cfg(feature = "signet-check")]
+    async fn walk_call<T, F, Fut>(
+        &self,
+        i: usize,
+        deadline: Instant,
+        f: F,
+    ) -> Option<(Option<Result<T, SourceError>>, Option<Duration>)>
+    where
+        F: FnOnce(Arc<dyn Source>) -> Fut,
+        Fut: Future<Output = Result<T, SourceError>>,
+    {
+        use futures::future::{Either, select};
+        let started = Instant::now();
+        let left = deadline.saturating_duration_since(started);
+        if left.is_zero() {
+            return None;
+        }
+        // When the request was sent (milliseconds after `started`) and how
+        // long it took; u64::MAX until then.
+        let sent_ms = AtomicU64::new(u64::MAX);
+        let took_ms = AtomicU64::new(u64::MAX);
+        let (sent, took) = (&sent_ms, &took_ms);
+        let fetch = self.call(i, move |s| async move {
+            let t = Instant::now();
+            let after = t.saturating_duration_since(started).as_millis();
+            sent.store(after as u64, Ordering::Relaxed);
+            let r = f(s).await;
+            let ms = Instant::now().saturating_duration_since(t).as_millis();
+            took.store(ms as u64, Ordering::Relaxed);
+            r
+        });
+        let answer = if crate::time::has_timer() {
+            match select(
+                std::pin::pin!(fetch),
+                std::pin::pin!(crate::time::sleep(left)),
+            )
+            .await
+            {
+                Either::Left((r, _)) => Some(r),
+                Either::Right(_) => None,
             }
-            // Timed inside the request, so a wait for the source's own
-            // budget doesn't count against it.
-            let took_ms = AtomicU64::new(u64::MAX);
-            let took = &took_ms;
-            let fetch = self.call(i, move |s| async move {
-                let t = Instant::now();
-                let r = s.header(hash).await;
-                let ms = Instant::now().saturating_duration_since(t).as_millis();
-                took.store(ms as u64, Ordering::Relaxed);
-                r
-            });
-            let answer = if crate::time::has_timer() {
-                match select(
-                    std::pin::pin!(fetch),
-                    std::pin::pin!(crate::time::sleep(left)),
-                )
-                .await
-                {
-                    Either::Left((r, _)) => Some(r),
-                    Either::Right(_) => None,
-                }
-            } else {
-                Some(fetch.await)
-            };
-            let took = match took_ms.load(Ordering::Relaxed) {
-                u64::MAX => Instant::now().saturating_duration_since(started),
-                ms => Duration::from_millis(ms),
-            };
+        } else {
+            Some(fetch.await)
+        };
+        let took = match (
+            sent_ms.load(Ordering::Relaxed),
+            took_ms.load(Ordering::Relaxed),
+        ) {
+            (u64::MAX, _) => None,
+            // Cut off by the deadline while on the wire.
+            (sent, u64::MAX) => {
+                let at = started + Duration::from_millis(sent);
+                Some(Instant::now().saturating_duration_since(at))
+            }
+            (_, ms) => Some(Duration::from_millis(ms)),
+        };
+        Some((answer, took))
+    }
+
+    /// No blame, but not first in line for walk headers again until a
+    /// backoff runs out (see [`Node::walk_header`]).
+    #[cfg(feature = "signet-check")]
+    fn walk_miss(&self, st: &mut SourceState) {
+        st.walk_misses += 1;
+        let wait = backoff(st.walk_misses, (self.settings.jitter)());
+        st.walk_retry_at = Some(Instant::now() + wait);
+    }
+
+    /// The walk-back header at `height` and the ones below it from one
+    /// source's list of blocks (Esplora's `/blocks/{height}`, 10 a request):
+    /// the longest run that starts with `hash` and goes down one height at
+    /// a time, each header hashing to the parent its child names. That's
+    /// the same proof as for one header, and every header still goes
+    /// through [`HeaderChain::add_walked`].
+    ///
+    /// Asked by height, a list from another chain proves no lie, so nobody
+    /// is blamed here: the header by hash (see [`Node::walk_header`]) is
+    /// where a lie shows. A source with no such list, a list that doesn't
+    /// link in full, or a list route that fails, hangs or asks us to slow
+    /// down, is asked for single headers only for an hour, doubling to a
+    /// day, so a broken route never stops the walk from that source (an
+    /// explorer can rate-limit `/blocks` alone; [`Node::call`] already backs
+    /// the whole source off).
+    #[cfg(feature = "signet-check")]
+    async fn walk_bulk(
+        &self,
+        height: u32,
+        hash: BlockHash,
+        deadline: Instant,
+        rotated: &[usize],
+    ) -> Option<Vec<Header>> {
+        for i in self.walk_order(rotated, true) {
+            let (answer, took) = self
+                .walk_call(i, deadline, move |s| async move {
+                    s.headers_down_from(height, WALK_BULK_MAX).await
+                })
+                .await?;
             let mut st = lock(&self.sources[i].state);
-            // A local cooldown sent nothing, so it measured nothing.
-            if !matches!(answer, Some(Err(SourceError::Cooling))) {
-                st.walk_took = Some(took);
+            let list = match answer {
+                // Out of time for this round; the next one goes on.
+                // A wait for our own budget, with nothing sent, isn't held
+                // against the source.
+                None => {
+                    if let Some(took) = took {
+                        st.walk_took = Some(took);
+                        if took >= BULK_TOO_SLOW {
+                            Self::bulk_miss(&mut st);
+                        }
+                    }
+                    return None;
+                }
+                Some(Ok(list)) => {
+                    st.walk_took = took.or(st.walk_took);
+                    list
+                }
+                Some(Err(SourceError::Cooling)) => continue,
+                Some(Err(_)) => {
+                    Self::bulk_miss(&mut st);
+                    continue;
+                }
+            };
+            let run = Self::linked_run(height, hash, &list);
+            if run.is_empty() || run.len() < list.len() {
+                Self::bulk_miss(&mut st);
+            } else {
+                st.bulk_misses = 0;
+                st.bulk_retry_at = None;
+                st.walk_misses = 0;
+                st.walk_retry_at = None;
+            }
+            if !run.is_empty() {
+                return Some(run);
+            }
+        }
+        None
+    }
+
+    /// The longest run of `list` that starts at `height` with a header
+    /// hashing to `hash`, then goes down one height at a time, each header
+    /// hashing to the parent the one before it names.
+    #[cfg(feature = "signet-check")]
+    fn linked_run(height: u32, hash: BlockHash, list: &[(u32, Header)]) -> Vec<Header> {
+        let mut want = (height, hash);
+        let mut run = Vec::new();
+        for &(at, header) in list {
+            if (at, header.block_hash()) != want {
+                break;
+            }
+            run.push(header);
+            let Some(below) = at.checked_sub(1) else {
+                break;
+            };
+            want = (below, header.prev_blockhash);
+        }
+        run
+    }
+
+    /// Single walk headers only from this source for an hour, doubling to
+    /// a day (see [`Node::walk_bulk`]).
+    #[cfg(feature = "signet-check")]
+    fn bulk_miss(st: &mut SourceState) {
+        st.bulk_misses += 1;
+        let wait = BULK_RETRY_FIRST
+            .saturating_mul(1 << (st.bulk_misses - 1).min(5))
+            .min(BULK_RETRY_MAX);
+        st.bulk_retry_at = Some(Instant::now() + wait);
+    }
+
+    /// The walk-back header at `height`, which must hash to `hash`, from
+    /// the first of the `rotated` sources that has it, fastest last time
+    /// first; `None` if nobody has it now or `deadline` passes (see
+    /// [`Node::walk_back`]).
+    #[cfg(feature = "signet-check")]
+    async fn walk_header(
+        &self,
+        height: u32,
+        hash: BlockHash,
+        deadline: Instant,
+        rotated: &[usize],
+    ) -> Option<Header> {
+        for i in self.walk_order(rotated, false) {
+            let (answer, took) = self
+                .walk_call(i, deadline, move |s| async move { s.header(hash).await })
+                .await?;
+            let mut st = lock(&self.sources[i].state);
+            // Nothing sent (a local cooldown, say) measured nothing.
+            if took.is_some() {
+                st.walk_took = took;
             }
             match answer {
                 // Out of time for this round; the next one goes on.
@@ -3476,11 +3937,7 @@ impl Node {
                 // keep pushing a slow honest source past the round's limit.
                 // Nothing was sent: not a miss.
                 Some(Err(SourceError::Cooling)) => {}
-                Some(Err(_)) => {
-                    st.walk_misses += 1;
-                    let wait = backoff(st.walk_misses, (self.settings.jitter)());
-                    st.walk_retry_at = Some(Instant::now() + wait);
-                }
+                Some(Err(_)) => self.walk_miss(&mut st),
             }
         }
         None
@@ -3573,6 +4030,14 @@ impl Node {
         }
     }
 
+    /// Our tip is held just below a retarget until the walk back proves its
+    /// period's first header (see [`Node::hold_retarget`]).
+    fn held_below_retarget(&self) -> bool {
+        let chain = self.read_chain();
+        lock(&self.retarget_hold)
+            .is_some_and(|at| chain.tip_height() + 1 >= at && !chain.walk_back_done())
+    }
+
     /// Hold back the retarget header at `at`, with a warning saying why.
     /// The warning is about our best chain only: once it is past `at`, a
     /// header someone offers there on another branch changes nothing.
@@ -3608,11 +4073,22 @@ impl Node {
     /// block, not the copy: the body is proven against the header first,
     /// and the solution is inside the coinbase the header commits to.
     async fn fetch_block_from(&self, i: usize, hash: BlockHash) -> Fetched {
+        self.fetch_block_via(i, hash, BlockDispatch::Ordinary).await
+    }
+
+    /// [`Node::fetch_block_from`], with the download sent as `dispatch` says.
+    async fn fetch_block_via(
+        &self,
+        i: usize,
+        hash: BlockHash,
+        dispatch: BlockDispatch<'_>,
+    ) -> Fetched {
         let entry = InFlightEntry::join(&self.in_flight, hash);
         let slot = entry.slot();
         let _turn = slot.turn(false).await;
         let attempt = lock(&slot.progress).register(slot, i);
-        self.fetch_block_once(i, hash, None, &attempt.started).await
+        self.fetch_block_once(i, hash, dispatch, &attempt.started)
+            .await
     }
 
     /// Electrum's download turn: only on a source with no download running,
@@ -3659,7 +4135,7 @@ impl Node {
         &self,
         i: usize,
         hash: BlockHash,
-        deadline: Option<&OldBlockDeadline>,
+        dispatch: BlockDispatch<'_>,
         started: &AtomicBool,
     ) -> Fetched {
         if let Some(fetched) = self.cached_block(hash) {
@@ -3669,7 +4145,6 @@ impl Node {
         if let Some(fetched) = self.cached_block(hash) {
             return fetched;
         }
-        let dispatch = deadline.map_or(BlockDispatch::Ordinary, BlockDispatch::Old);
         self.download_block(i, hash, dispatch, started).await
     }
 
@@ -3696,6 +4171,7 @@ impl Node {
         let reply = match dispatch {
             BlockDispatch::Old(deadline) => deadline.call(self, i, download).await,
             BlockDispatch::Ordinary => self.call(i, download).await,
+            BlockDispatch::Isolated(session) => self.call_on(i, session, download).await,
             #[cfg(feature = "server")]
             BlockDispatch::Electrum(session) => {
                 self.dispatched(i, Some(session), RequestKind::Lookup, download)
@@ -3742,17 +4218,23 @@ impl Node {
 
     fn update_lag(&self, now: u64) {
         let best = self.read_chain().tip_height();
+        let held = self.held_below_retarget();
         for h in &self.sources {
             let mut st = lock(&h.state);
-            match st.tip_height {
-                Some(t) if st.allows_request(now, RequestKind::Lookup) && best > t + LAG_BLOCKS => {
-                    let since = *st.behind_since.get_or_insert(now);
-                    st.lagging = now.saturating_sub(since) >= LAG_SECS;
-                }
-                _ => {
-                    st.behind_since = None;
-                    st.lagging = false;
-                }
+            let behind = st.allows_request(now, RequestKind::Lookup)
+                && match st.tip_height {
+                    Some(t) => best > t + LAG_BLOCKS,
+                    // It answers, but its tip never lands on our chain. One
+                    // held back for our clock is reported apart, and while
+                    // our own retarget hold stops us, no new tip can land.
+                    None => !held && !st.follows_us && !st.ahead_of_clock && st.last_ok.is_some(),
+                };
+            if behind {
+                let since = *st.behind_since.get_or_insert(now);
+                st.lagging = now.saturating_sub(since) >= LAG_SECS;
+            } else {
+                st.behind_since = None;
+                st.lagging = false;
             }
         }
     }
@@ -3826,23 +4308,47 @@ impl Node {
             self.clear_alarm("too-few-sources");
         }
 
+        // One source could be lying about the time; two agreeing on a block
+        // from our future point at our clock.
+        let ahead = (0..self.sources.len())
+            .filter(|&i| {
+                let st = lock(&self.sources[i].state);
+                st.usable(now) && st.ahead_of_clock
+            })
+            .count();
+        if ahead >= MIN_AGREEING {
+            self.set_alarm(
+                CLOCK_BEHIND,
+                AlarmLevel::Warning,
+                format!(
+                    "our clock may be behind: {ahead} sources offer a block more than two hours ahead of it; we'll follow it once our clock gets there (check NTP)"
+                ),
+            );
+        } else {
+            self.clear_alarm(CLOCK_BEHIND);
+        }
+
         for i in 0..self.sources.len() {
             let name = self.name(i);
-            let (lagging, bad_expired) = {
+            let (lagging, off_chain, bad_expired) = {
                 let mut st = lock(&self.sources[i].state);
                 let expired = st.bad_reason.is_some() && st.bad_until <= now;
                 if expired {
                     st.bad_reason = None;
                 }
-                (st.lagging, expired)
+                (st.lagging, st.tip_height.is_none(), expired)
             };
             if lagging {
                 self.set_alarm(
                     &format!("source-lagging:{name}"),
                     AlarmLevel::Warning,
-                    format!(
-                        "{name} has been more than {LAG_BLOCKS} blocks behind for over 30 minutes"
-                    ),
+                    if off_chain {
+                        format!("{name}'s tip hasn't been on our chain for over 30 minutes")
+                    } else {
+                        format!(
+                            "{name} has been more than {LAG_BLOCKS} blocks behind for over 30 minutes"
+                        )
+                    },
                 );
             } else {
                 self.clear_alarm(&format!("source-lagging:{name}"));
@@ -4146,8 +4652,13 @@ impl Node {
                     let attempt = progress.register(slot, i);
                     active.push(async move {
                         let _turn = slot.turn(overlapping).await;
-                        self.fetch_block_once(i, hash, Some(deadline), &attempt.started)
-                            .await
+                        self.fetch_block_once(
+                            i,
+                            hash,
+                            BlockDispatch::Old(deadline),
+                            &attempt.started,
+                        )
+                        .await
                     });
                     continue;
                 }
@@ -4360,7 +4871,7 @@ impl Node {
         for i in order {
             match self.verified_confirmation(i, txid).await {
                 Ok(Some((block, height))) if our_broadcast => {
-                    if let Some(mined) = self.transaction_in_block(i, txid, block).await {
+                    if let Some(mined) = self.transaction_in_block(i, txid, block, None).await {
                         return Ok((mined, Some((block, height))));
                     }
                     unsure = true;
@@ -4499,8 +5010,21 @@ impl Node {
         Some(bitcoin::Amount::from_sat(input.checked_sub(output)?))
     }
 
-    async fn check_spend(&self, i: usize, spender: Txid, outpoint: OutPoint) -> SpendCheck {
-        let fetched = self.call(i, |s| source_raw_tx(s, spender)).await;
+    /// On `session` when given (see [`Node::call_on`]), else on the polling circuit.
+    async fn check_spend(
+        &self,
+        i: usize,
+        spender: Txid,
+        outpoint: OutPoint,
+        session: Option<&Arc<dyn Source>>,
+    ) -> SpendCheck {
+        let fetched = match session {
+            Some(session) => {
+                self.call_on(i, session, |s| source_raw_tx(s, spender))
+                    .await
+            }
+            None => self.call(i, |s| source_raw_tx(s, spender)).await,
+        };
         // One spender it doesn't have isn't a lie: a mempool spender can be
         // replaced (RBF) or evicted between the outspend answer and this
         // request. Several in a row is.
@@ -4581,7 +5105,7 @@ impl Node {
             }
             match answer {
                 Ok(o) if o.spent => match o.txid {
-                    Some(spender) => match self.check_spend(i, spender, outpoint).await {
+                    Some(spender) => match self.check_spend(i, spender, outpoint, None).await {
                         SpendCheck::Proven => return Ok(None),
                         SpendCheck::Disproven => self.mark_bad(
                             i,
@@ -4664,14 +5188,22 @@ impl Node {
                 "txn-already-in-mempool"
             });
         }
+        // LND asks just before it publishes: these lookups get circuits of
+        // their own, like the POSTs, so they can't tie the transaction to a
+        // source's polling.
+        let sessions: Vec<_> = self
+            .usable_list()
+            .into_iter()
+            .filter_map(|i| Some((i, self.sources[i].source.clone().history_session().ok()?)))
+            .collect();
         for inp in &tx.input {
             let prev = inp.previous_output;
-            for i in self.usable_list() {
+            for (i, session) in &sessions {
+                let i = *i;
                 let Ok(o) = self
-                    .call(
-                        i,
-                        move |s| async move { s.outspend(prev.txid, prev.vout).await },
-                    )
+                    .call_on(i, session, move |s| async move {
+                        s.outspend(prev.txid, prev.vout).await
+                    })
                     .await
                 else {
                     continue;
@@ -4686,7 +5218,8 @@ impl Node {
                     // a fee bump's unconfirmed spender costs one request, not two.
                     if let Ok(Some((block, height))) = self.verified_confirmation(i, spender).await
                         && self.read_chain().hash_at(height) == Some(block)
-                        && let SpendCheck::Proven = self.check_spend(i, spender, prev).await
+                        && let SpendCheck::Proven =
+                            self.check_spend(i, spender, prev, Some(session)).await
                     {
                         return reject("bad-txns-inputs-missingorspent");
                     }
@@ -4708,21 +5241,26 @@ impl Node {
             runtime,
             node: Arc::downgrade(self),
             drains: Arc::new(tokio::sync::Semaphore::new(MAX_BROADCAST_DRAINS as usize)),
+            overflow: Default::default(),
         });
     }
 
     #[cfg(feature = "server")]
     pub async fn wait_for_broadcast_drains(&self) {
         if let Some(server) = self.broadcast_server.get() {
-            let live = MAX_BROADCAST_DRAINS as usize - server.drains.available_permits();
+            let mut overflow = std::mem::take(&mut *lock(&server.overflow));
+            let live =
+                MAX_BROADCAST_DRAINS as usize - server.drains.available_permits() + overflow.len();
             if live > 0 {
                 info!(live, "shutdown waiting for broadcast drains");
             }
-            let _ = tokio::time::timeout(
-                Duration::from_secs(30),
-                server.drains.acquire_many(MAX_BROADCAST_DRAINS),
-            )
-            .await;
+            let all = async {
+                let _ = server.drains.acquire_many(MAX_BROADCAST_DRAINS).await;
+                while overflow.join_next().await.is_some() {}
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(30), all).await;
+            // Past the wait they carry on like the others, rather than abort.
+            overflow.detach_all();
         }
     }
 
@@ -4771,7 +5309,17 @@ impl Node {
             && tokio::runtime::Handle::try_current().is_ok_and(|h| h.id() == server.runtime.id())
             && let Some(node) = server.node.upgrade()
         {
-            let Some(sends) = server.send(node, txid, &hex, &posts, &list, cutoff).await else {
+            let fanout = Fanout {
+                node,
+                txid,
+                hex: hex.clone(),
+                posts: posts.clone(),
+                submission,
+                watched,
+                pending: FuturesUnordered::new(),
+                answers: Vec::with_capacity(list.len()),
+            };
+            let Some(sends) = server.send(fanout, &list, cutoff).await else {
                 return self.watch_broadcast(txid, hex, posts, submission, watched);
             };
             sends
@@ -4780,6 +5328,19 @@ impl Node {
         };
         #[cfg(not(feature = "server"))]
         let sends = self.send_broadcast(txid, &hex, &posts, &list).await;
+        self.finish_broadcast(txid, hex, posts, submission, watched, sends)
+    }
+
+    /// Answer an explicit send from its POSTs, and watch it if any took it.
+    fn finish_broadcast(
+        &self,
+        txid: Txid,
+        hex: Arc<str>,
+        posts: Arc<BroadcastPosts>,
+        submission: u64,
+        watched: bool,
+        sends: BroadcastSends,
+    ) -> Result<Txid, RpcError> {
         info!(%txid, tried = sends.answered.len(), accepted = sends.accepted, "broadcast finished");
         if sends.accepted == 0 {
             if sends.already_confirmed >= MIN_AGREEING {
@@ -4897,6 +5458,128 @@ impl Node {
         Ok(txid)
     }
 
+    fn inputs_of(hex: &str) -> Vec<OutPoint> {
+        Vec::<u8>::from_hex(hex)
+            .ok()
+            .and_then(|raw| deserialize::<Transaction>(&raw).ok())
+            .map(|tx| tx.input.iter().map(|i| i.previous_output).collect())
+            .unwrap_or_default()
+    }
+
+    /// Our broadcasts that a newer one of ours replaced (RBF) or
+    /// double-spent: another entry, confirmed or sent later, spends one of
+    /// their inputs. Our broadcasts that spend their outputs go with them:
+    /// they can't confirm unless the replaced one does. They're still
+    /// followed and re-sent, because an explorer may have refused the newer
+    /// one, but their absence raises no alarm and they aren't listed as in
+    /// our mempool.
+    fn superseded(pending: &BTreeMap<Txid, Pending>) -> BTreeSet<Txid> {
+        let mut newest = HashMap::new();
+        let inputs: Vec<_> = pending
+            .iter()
+            .map(|(&txid, p)| {
+                let rank = (p.confirmation.is_some(), p.first_sent, p.generation, txid);
+                let inputs = Self::inputs_of(&p.hex);
+                for &o in &inputs {
+                    let best = newest.entry(o).or_insert(rank);
+                    *best = rank.max(*best);
+                }
+                (txid, inputs)
+            })
+            .collect();
+        let mut superseded: BTreeSet<Txid> = inputs
+            .iter()
+            .filter(|(txid, inputs)| inputs.iter().any(|o| newest[o].3 != *txid))
+            .map(|(txid, _)| *txid)
+            .collect();
+        loop {
+            let children: Vec<Txid> = inputs
+                .iter()
+                .filter(|(txid, inputs)| {
+                    !superseded.contains(txid)
+                        && inputs.iter().any(|o| superseded.contains(&o.txid))
+                })
+                .map(|(txid, _)| *txid)
+                .collect();
+            if children.is_empty() {
+                return superseded;
+            }
+            superseded.extend(children);
+        }
+    }
+
+    /// Stop following a broadcast that `by` replaced or double-spent in
+    /// best-chain block `block`, and our broadcasts that spend its outputs:
+    /// none of them can confirm while that block stands. No more re-sends
+    /// and no not-seen alarm. They're kept aside (and saved) until the block
+    /// is [`BROADCAST_WATCH_DEPTH`] deep: a reorg that drops it brings them
+    /// back (see [`Node::restore_replaced_broadcasts`]).
+    fn retire_broadcast(
+        &self,
+        pending: &mut BTreeMap<Txid, Pending>,
+        txid: Txid,
+        by: Txid,
+        block: BlockHash,
+    ) {
+        let mut replaced = lock(&self.replaced_broadcasts);
+        let mut retiring = vec![txid];
+        while let Some(old) = retiring.pop() {
+            let Some(p) = pending.remove(&old) else {
+                continue;
+            };
+            replaced.insert(old, (block, p));
+            if old == txid {
+                info!(%txid, spender = %by, %block, "broadcast replaced or double-spent by a confirmed transaction; no longer following it");
+            } else {
+                info!(txid = %old, replaced = %txid, "broadcast depends on a replaced one; no longer following it");
+            }
+            for alarm in [
+                "broadcast-not-seen",
+                "broadcast-forgotten",
+                "broadcast-gave-up",
+            ] {
+                self.clear_alarm(&format!("{alarm}:{old}"));
+            }
+            retiring.extend(
+                pending
+                    .iter()
+                    .filter(|(_, p)| Self::inputs_of(&p.hex).iter().any(|o| o.txid == old))
+                    .map(|(t, _)| *t),
+            );
+        }
+    }
+
+    /// Follow a retired broadcast again, like one of ours disconnected,
+    /// once the block with its conflict leaves our best chain. Forget it
+    /// once that block is [`BROADCAST_WATCH_DEPTH`] deep.
+    fn restore_replaced_broadcasts(&self) {
+        if lock(&self.replaced_broadcasts).is_empty() {
+            return;
+        }
+        // The same lock order as a tip switch, as in record_confirmation.
+        let chain = self.read_chain();
+        let mut pending = lock(&self.pending);
+        let mut replaced = lock(&self.replaced_broadcasts);
+        let disconnected: Vec<Txid> = replaced
+            .iter()
+            .filter(|(_, (block, _))| chain.confirmations(block).is_none())
+            .map(|(&txid, _)| txid)
+            .collect();
+        replaced.retain(|_, (block, _)| {
+            chain
+                .confirmations(block)
+                .is_none_or(|depth| depth < BROADCAST_WATCH_DEPTH)
+        });
+        for txid in disconnected {
+            let Some((block, mut p)) = replaced.remove(&txid) else {
+                continue;
+            };
+            info!(%txid, %block, "the block that replaced our broadcast was disconnected; resending");
+            self.schedule_disconnect(&mut p);
+            pending.entry(txid).or_insert(p);
+        }
+    }
+
     async fn send_broadcast(
         &self,
         txid: Txid,
@@ -4982,7 +5665,7 @@ impl Node {
 
     async fn post_once(&self, i: usize, txid: Txid, hex: &str) -> PostAnswer {
         let result = self
-            .call_source(i, None, RequestKind::Broadcast, |s| async move {
+            .call_source(i, None, RequestKind::Broadcast, None, |s| async move {
                 let answer = post_raw(s, hex).await;
                 if already_known(&answer) {
                     info!(%txid, source = %self.name(i), "explorer already had it");
@@ -5036,17 +5719,31 @@ impl Node {
 
     /// Claim each due generation once, including while waiting for a source slot.
     pub async fn recheck_broadcasts(&self) {
+        self.restore_replaced_broadcasts();
         let now = self.now();
         let ready = self.is_ready();
         let mut due = Vec::new();
         let mut resends = Vec::new();
+        let alarming = |p: &Pending| {
+            p.confirmation.is_none()
+                && p.last_seen < MIN_AGREEING
+                && now.saturating_sub(p.unseen_since) >= BROADCAST_ALARM_SECS
+        };
+        let superseded = {
+            let pending = lock(&self.pending);
+            if pending.values().any(&alarming) {
+                Self::superseded(&pending)
+            } else {
+                BTreeSet::new()
+            }
+        };
         for (&txid, p) in lock(&self.pending).iter_mut() {
             if p.confirmation.is_some() {
                 continue;
             }
-            let unseen_age = now.saturating_sub(p.unseen_since);
-            if p.last_seen < MIN_AGREEING && unseen_age >= BROADCAST_ALARM_SECS {
-                self.broadcast_alarm(txid, p.last_seen, unseen_age);
+            if alarming(&*p) {
+                let unseen_age = now.saturating_sub(p.unseen_since);
+                self.broadcast_alarm(txid, p.last_seen, unseen_age, superseded.contains(&txid));
             }
             if ready
                 && !p.needs_restore_check
@@ -5146,6 +5843,31 @@ impl Node {
         }));
         let resends = self.send_broadcast(txid, &hex, &posts, &resend);
         let (sends, sightings) = futures::join!(resends, checks);
+        let replaced =
+            check_sources
+                .iter()
+                .zip(&sightings)
+                .find_map(|(&i, sighting)| match sighting {
+                    Some(BroadcastSighting::Replaced { spender, block })
+                        if self.usable(i, self.now()) =>
+                    {
+                        Some((*spender, *block))
+                    }
+                    _ => None,
+                });
+        if let Some((spender, block)) = replaced {
+            // The same lock order as a tip switch, as in record_confirmation.
+            let chain = self.read_chain();
+            let mut pending = lock(&self.pending);
+            if chain.is_best(&block)
+                && pending
+                    .get(&txid)
+                    .is_some_and(|p| p.generation == generation && p.confirmation.is_none())
+            {
+                self.retire_broadcast(&mut pending, txid, spender, block);
+                return;
+            }
+        }
         let mut pending = lock(&self.pending);
         let Some(p) = pending
             .get_mut(&txid)
@@ -5184,7 +5906,8 @@ impl Node {
                     *count = count.saturating_add(u32::from(took));
                     seen += usize::from(took && !repeated);
                 }
-                Some(BroadcastSighting::Unverified) | None => {}
+                Some(BroadcastSighting::Unverified | BroadcastSighting::Replaced { .. }) | None => {
+                }
             }
         }
         p.unconfirmed_at_tip = (ready && !unconfirmed.is_empty()).then_some((tip, unconfirmed));
@@ -5245,18 +5968,23 @@ impl Node {
             }
         }
         p.last_seen = seen;
-        self.broadcast_alarm(txid, seen, self.now().saturating_sub(p.unseen_since));
+        let age = self.now().saturating_sub(p.unseen_since);
+        let superseded = seen < MIN_AGREEING && Self::superseded(&pending).contains(&txid);
+        self.broadcast_alarm(txid, seen, age, superseded);
     }
 
     /// A txid proof alone cannot identify the mined witness. Take the bytes
-    /// we will report and resend from the witness-verified block.
+    /// we will report and resend from the witness-verified block, fetched on
+    /// `session` when given (a follow-up's own circuit).
     async fn transaction_in_block(
         &self,
         i: usize,
         txid: Txid,
         block: BlockHash,
+        session: Option<&Arc<dyn Source>>,
     ) -> Option<Transaction> {
-        let Fetched::Verified(raw) = self.fetch_block_from(i, block).await else {
+        let dispatch = session.map_or(BlockDispatch::Ordinary, BlockDispatch::Isolated);
+        let Fetched::Verified(raw) = self.fetch_block_via(i, block, dispatch).await else {
             return None;
         };
         deserialize::<bitcoin::Block>(&raw)
@@ -5292,11 +6020,28 @@ impl Node {
         }
         self.clear_alarm(&format!("broadcast-not-seen:{txid}"));
         self.clear_alarm(&format!("broadcast-forgotten:{txid}"));
+        // Our earlier broadcasts that this one replaced or double-spent.
+        let replaced: Vec<Txid> = pending
+            .iter()
+            .filter(|(t, p)| {
+                **t != txid
+                    && p.confirmation.is_none()
+                    && Self::inputs_of(&p.hex)
+                        .iter()
+                        .any(|o| tx.input.iter().any(|i| i.previous_output == *o))
+            })
+            .map(|(&t, _)| t)
+            .collect();
+        for old in replaced {
+            self.retire_broadcast(&mut pending, old, txid, block);
+        }
     }
 
-    fn broadcast_alarm(&self, txid: Txid, seen: usize, age: u64) {
+    /// A newer broadcast of ours that took this one's place (`superseded`)
+    /// explains its absence: no alarm for that.
+    fn broadcast_alarm(&self, txid: Txid, seen: usize, age: u64, superseded: bool) {
         let code = format!("broadcast-not-seen:{txid}");
-        if seen >= MIN_AGREEING {
+        if seen >= MIN_AGREEING || superseded {
             self.clear_alarm(&code);
         } else if age >= BROADCAST_ALARM_SECS {
             self.set_alarm(
@@ -5338,10 +6083,17 @@ impl Node {
         posts: &BroadcastPosts,
         raw_only: bool,
     ) -> Option<BroadcastSighting> {
+        // Follow-ups get a circuit of their own, like the POSTs, so they
+        // can't tie this broadcast to the source's polling. Without one,
+        // this check is unknown.
+        let session = self.sources[i].source.clone().history_session().ok()?;
         let status = if raw_only {
             None
         } else {
-            Some(self.tx_status(i, txid).await)
+            Some(
+                self.call_on(i, &session, |s| source_tx_status(s, txid))
+                    .await,
+            )
         };
         let status_unconfirmed = matches!(&status, Some(Ok(st)) if !st.confirmed);
         let presence = match status {
@@ -5351,7 +6103,9 @@ impl Node {
                     && self.read_chain().is_best(&block)
                     && let Ok(raw) = Vec::<u8>::from_hex(hex)
                     && verify_tx(&raw, txid).is_ok()
-                    && let Some(tx) = self.transaction_in_block(i, txid, block).await
+                    && let Some(tx) = self
+                        .transaction_in_block(i, txid, block, Some(&session))
+                        .await
                 {
                     self.record_confirmation(txid, generation, block, tx);
                     return Some(BroadcastSighting::Held {
@@ -5362,10 +6116,10 @@ impl Node {
                 // our best chain, no valid proof) is only a claim: two lying
                 // explorers could otherwise hide the not-seen alarm. Check
                 // that it really has our transaction instead.
-                self.call(i, |s| source_raw_tx(s, txid)).await
+                self.call_on(i, &session, |s| source_raw_tx(s, txid)).await
             }
             // Esplora can report an unknown transaction as unconfirmed.
-            Some(Ok(_)) | None => self.call(i, |s| source_raw_tx(s, txid)).await,
+            Some(Ok(_)) | None => self.call_on(i, &session, |s| source_raw_tx(s, txid)).await,
             Some(Err(SourceError::NotFound)) => Err(SourceError::NotFound),
             // Unreachable for now (including a 5xx): unknown, not a "no".
             Some(Err(
@@ -5396,6 +6150,14 @@ impl Node {
                 let sends = self.send_broadcast(txid, hex, posts, &[i]).await;
                 if sends.accepted > 0 {
                     info!(%txid, source = %self.name(i), "re-sent broadcast to a source that didn't have it");
+                } else if sends.already_confirmed == 0
+                    && sends.answered.contains(&i)
+                    // Only "missing or spent inputs" can mean a mined conflict.
+                    && sends.errors.iter().any(|e| e.code == RPC_VERIFY_ERROR)
+                    && let Some((spender, block)) =
+                        self.confirmed_conflict(i, &session, txid, hex, posts).await
+                {
+                    return Some(BroadcastSighting::Replaced { spender, block });
                 }
                 // "Already in the block chain" means its node has it mined
                 // even if its index hasn't caught up.
@@ -5412,12 +6174,168 @@ impl Node {
         }
     }
 
+    /// [`Node::call`] on a broadcast follow-up's own session: the source's
+    /// budget, but never its polling circuit, and the answer doesn't count
+    /// toward that circuit's health (a fresh circuit failing to build says
+    /// nothing about it).
+    async fn call_on<T, F, Fut>(
+        &self,
+        i: usize,
+        session: &Arc<dyn Source>,
+        f: F,
+    ) -> Result<T, SourceError>
+    where
+        F: FnOnce(Arc<dyn Source>) -> Fut,
+        Fut: Future<Output = Result<T, SourceError>>,
+    {
+        self.call_source(i, None, RequestKind::Lookup, Some(session.clone()), f)
+            .await
+    }
+
+    /// After source `i` refused to take our transaction back: a different
+    /// transaction spending one of its inputs, proven in a best-chain block.
+    /// At most [`CONFLICT_LOOKUPS_PER_CHECK`] requests a check, so a sweep
+    /// of hundreds of inputs can't take the source's polling budget: the
+    /// rest wait for later checks, once per input per tip. An input whose
+    /// lookup got no answer is looked at again on the next check.
+    async fn confirmed_conflict(
+        &self,
+        i: usize,
+        session: &Arc<dyn Source>,
+        txid: Txid,
+        hex: &str,
+        posts: &BroadcastPosts,
+    ) -> Option<(Txid, BlockHash)> {
+        if !self.is_ready() {
+            return None;
+        }
+        let tip = self.read_chain().tip_hash();
+        let inputs = Self::inputs_of(hex);
+        let (mut next, left) = posts.conflict_scan(i, tip, inputs.len());
+        let mut budget = CONFLICT_LOOKUPS_PER_CHECK;
+        let mut answered = 0;
+        let mut found = None;
+        while answered < left {
+            next %= inputs.len();
+            match self
+                .input_conflict(i, session, txid, inputs[next], &mut budget)
+                .await
+            {
+                Ok(Some(conflict)) => {
+                    found = Some(conflict);
+                    break;
+                }
+                Ok(None) => {
+                    answered += 1;
+                    next += 1;
+                }
+                Err(Unanswered) => break,
+            }
+        }
+        posts.conflict_scanned(i, tip, next, answered);
+        found
+    }
+
+    /// Whether `prev` is spent by a transaction other than `txid` that is
+    /// proven in a best-chain block. A lie or a "no" from the source is an
+    /// answer (`None`); a request that failed for now isn't.
+    async fn input_conflict(
+        &self,
+        i: usize,
+        session: &Arc<dyn Source>,
+        txid: Txid,
+        prev: OutPoint,
+        budget: &mut usize,
+    ) -> Result<Option<(Txid, BlockHash)>, Unanswered> {
+        let Some(spent) = self
+            .conflict_lookup(i, session, budget, move |s| async move {
+                s.outspend(prev.txid, prev.vout).await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(spender) = spent.txid.filter(|&t| spent.spent && t != txid) else {
+            return Ok(None);
+        };
+        let Some(status) = self
+            .conflict_lookup(i, session, budget, |s| source_tx_status(s, spender))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(claimed) = status.block_hash.filter(|_| status.confirmed) else {
+            return Ok(None);
+        };
+        // The txid commits to the inputs, and the merkle proof to our headers.
+        let Some(raw) = self
+            .conflict_lookup(i, session, budget, |s| source_raw_tx(s, spender))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !verify_tx(&raw, spender)
+            .is_ok_and(|tx| tx.input.iter().any(|inp| inp.previous_output == prev))
+        {
+            return Ok(None);
+        }
+        let Some(proof) = self
+            .conflict_lookup(i, session, budget, |s| source_merkle(s, spender))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if status.block_height.is_some_and(|h| h != proof.block_height) {
+            return Ok(None);
+        }
+        let Some(header) = self.read_chain().header_at(proof.block_height) else {
+            return Ok(None);
+        };
+        Ok(self
+            .confirmation_in(i, spender, &proof, &header, claimed)
+            .filter(|block| self.read_chain().is_best(block))
+            .map(|block| (spender, block)))
+    }
+
+    /// One conflict lookup from `budget`. `None` is a "no" (not found, a
+    /// refusal); a failure that says nothing either way is [`Unanswered`].
+    async fn conflict_lookup<T, F, Fut>(
+        &self,
+        i: usize,
+        session: &Arc<dyn Source>,
+        budget: &mut usize,
+        f: F,
+    ) -> Result<Option<T>, Unanswered>
+    where
+        F: FnOnce(Arc<dyn Source>) -> Fut,
+        Fut: Future<Output = Result<T, SourceError>>,
+    {
+        let Some(left) = budget.checked_sub(1) else {
+            return Err(Unanswered);
+        };
+        *budget = left;
+        match self.call_on(i, session, f).await {
+            Ok(v) => Ok(Some(v)),
+            Err(
+                SourceError::Cooling
+                | SourceError::RateLimited { .. }
+                | SourceError::Transport(_)
+                | SourceError::Http {
+                    status: 500..=599, ..
+                },
+            ) => Err(Unanswered),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Which of our own unconfirmed broadcasts spends this output, if any.
     pub fn our_spender_of(&self, txid: Txid, vout: u32) -> Option<Txid> {
         let outpoint = OutPoint { txid, vout };
-        lock(&self.pending)
+        let pending = lock(&self.pending);
+        let superseded = Self::superseded(&pending);
+        pending
             .iter()
-            .filter(|(_, p)| p.confirmation.is_none())
+            .filter(|(t, p)| p.confirmation.is_none() && !superseded.contains(*t))
             .find_map(|(t, p)| {
                 let bytes = Vec::<u8>::from_hex(&p.hex).ok()?;
                 let tx: Transaction = deserialize(&bytes).ok()?;
@@ -5430,9 +6348,11 @@ impl Node {
 
     /// Our own unconfirmed broadcasts: the only "mempool" we show.
     pub fn our_mempool(&self) -> Vec<(Txid, usize)> {
-        lock(&self.pending)
+        let pending = lock(&self.pending);
+        let superseded = Self::superseded(&pending);
+        pending
             .iter()
-            .filter(|(_, p)| p.confirmation.is_none())
+            .filter(|(t, p)| p.confirmation.is_none() && !superseded.contains(*t))
             .map(|(t, p)| (*t, p.hex.len() / 2))
             .collect()
     }
@@ -5789,6 +6709,50 @@ mod tests {
             );
             assert!(node.alarms().contains_key("source-bad:alice"));
         }
+    }
+
+    #[cfg(all(feature = "server", feature = "signet-check"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_list_held_up_by_our_own_budget_isnt_held_against_the_source() {
+        use crate::demo::fakes::{FakeSource, build_chain};
+
+        let blocks = build_chain(1300, 1);
+        let top = blocks.len() - 1;
+        let s = FakeSource::honest("bulk", &blocks);
+        s.with(|st| st.bulk_page = Some(10));
+        let witness = FakeSource::honest("witness", &blocks);
+        witness.with(|st| st.tip_only = true);
+        // One request every 10 s at most, no burst.
+        let mut cfg = crate::demo::fakes::settings(Some((top as u32, blocks[top].block_hash())));
+        cfg.electrum_headers_from = Some(0);
+        cfg.requests_per_sec = 0.1;
+        cfg.burst = 1.0;
+        let clock = ManualClock::new(u64::from(blocks[top].header.time) + 60);
+        let sources: Vec<Arc<dyn Source>> = vec![s.clone(), witness];
+        let node = Node::new(cfg, sources, Arc::new(clock));
+        node.start().await.expect("start");
+        node.tick().await;
+        let walked = || node.with_chain(|c| c.walked_len());
+        let lists = || s.with(|st| st.bulk_calls);
+        let (before, sent) = (walked(), lists());
+        assert!(before > 0 && sent > 0);
+        // Other lookups have booked the source's budget 50 s ahead, past
+        // the wallet walk's 30 s round: the list is never sent.
+        {
+            let mut st = lock(&node.sources[0].state);
+            let now = Instant::now();
+            for _ in 0..5 {
+                st.bucket.take(now);
+            }
+        }
+        node.walk_back_deep(WALK_BACK_PER_TICK).await;
+        assert_eq!((walked(), lists()), (before, sent));
+        // Our own wait isn't the source being slow: once the budget has
+        // room again, it's asked for lists again.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        node.walk_back_deep(WALK_BACK_PER_TICK).await;
+        assert!(lists() > sent, "no list asked for after our own wait");
+        assert!(walked() > before);
     }
 
     fn settings(network: Network) -> Settings {

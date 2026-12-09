@@ -9,7 +9,6 @@ use std::time::Duration;
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::hex::FromHex;
 use bitcoin::{BlockHash, Txid};
-use futures::stream::{FuturesUnordered, StreamExt};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -183,6 +182,7 @@ struct Session {
     scripts: HashMap<[u8; 32], Subscription>,
     generation: u64,
     version_seen: bool,
+    bluewallet: bool,
     close: bool,
     last_header: Option<BlockHash>,
     subscriber_v2: bool,
@@ -212,6 +212,7 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
         scripts: HashMap::new(),
         generation: 0,
         version_seen: false,
+        bluewallet: false,
         close: false,
         last_header: None,
         subscriber_v2: false,
@@ -222,9 +223,13 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
     let mut last_tip = node.with_chain(|c| c.tip_hash());
     let mut tip_number = 0u64;
     let mut queue = VecDeque::new();
-    // At most one refresh per connection. Poll it beside the reader so a slow
-    // explorer cannot hold up pings, unsubscribes, partial frames or EOF.
-    let mut refresh = FuturesUnordered::new();
+    // At most one refresh per connection, in its own task so a slow explorer
+    // cannot hold up pings, unsubscribes, partial frames or EOF. It also keeps
+    // running while this connection answers a request, so it never sits on
+    // the shared refresh turn, the script's lookup or an explorer slot.
+    // Dropping the set on disconnect cancels it.
+    let mut refresh = JoinSet::new();
+    let mut refreshing = None;
     while !session.close {
         let mut deadline = session.idle_at;
         loop {
@@ -234,7 +239,9 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
                         continue;
                     };
                     let generation = sub.generation;
-                    refresh.push(async move {
+                    let node = node.clone();
+                    refreshing = Some(sh);
+                    refresh.spawn(async move {
                         let _turn = node.subscription_refresh.lock().await;
                         (
                             sh,
@@ -271,8 +278,8 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
                         session.last_header = Some(hash);
                     }
                 }
-                Some(result) = refresh.next(), if !refresh.is_empty() => {
-                    let (sh, generation, attempted_tip, answer) = result;
+                Some(result) = refresh.join_next(), if !refresh.is_empty() => {
+                    let Ok((sh, generation, attempted_tip, answer)) = result else { continue };
                     let Some(sub) = session.scripts.get_mut(&sh) else { continue };
                     if generation != sub.generation { continue; }
                     let current = attempted_tip == tip_number && node.with_chain(|c| c.tip_hash()) == last_tip;
@@ -309,6 +316,10 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         session.answer_line(node, &line, &mut writer).await?;
+        if refreshing.is_some_and(|sh| !session.scripts.contains_key(&sh)) {
+            // Unsubscribed: stop its refresh now.
+            refresh.abort_all();
+        }
         recycle_line(&mut line);
     }
     Ok(())
@@ -405,7 +416,7 @@ impl Session {
             let write_until = until + FRAME_TIMEOUT;
             match raw_batch(line) {
                 Err(_) => Some(parse_error()),
-                Ok(Some(batch)) if !batch.is_empty() => {
+                Ok(Some(batch)) if !batch.is_empty() && !self.bluewallet => {
                     let mut first = true;
                     for raw in batch {
                         let reply = match serde_json::from_str(raw.get()) {
@@ -436,13 +447,21 @@ impl Session {
                     }
                     None
                 }
+                Ok(Some(batch)) if batch.is_empty() => Some(response(
+                    true,
+                    &Value::Null,
+                    Err(RpcError::new(RPC_INVALID_REQUEST, "empty batch")),
+                )),
+                // BlueWallet's client only recovers from a reply containing this
+                // text. BlueWallet then sends the same requests one at a time,
+                // each with its own lookup time, so we refuse all its batches:
+                // a slow Tor round can't turn the tail of its 200 balances into
+                // errors, and a failed verbose transaction is left out instead
+                // of breaking its whole transaction list.
                 Ok(_) => Some(response(
                     true,
                     &Value::Null,
-                    Err(RpcError::new(
-                        RPC_INVALID_REQUEST,
-                        "batch must contain 1 to 100 requests",
-                    )),
+                    Err(RpcError::new(RPC_INVALID_REQUEST, "Batch limit exceeded")),
                 )),
             }
         } else {
@@ -556,6 +575,9 @@ impl Session {
                     None => Some("1.4"),
                 };
                 self.version_seen = true;
+                self.bluewallet = arg(0, "client_name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.to_ascii_lowercase().starts_with("bluewallet"));
                 match version {
                     Some(version) => Ok(json!([SERVER, version])),
                     None => {
@@ -584,7 +606,13 @@ impl Session {
             ))),
             "server.ping" => Ok(Value::Null),
             "server.donation_address" => Ok(json!("")),
-            "server.peers.subscribe" | "mempool.get_fee_histogram" => Ok(json!([])),
+            "server.peers.subscribe" => Ok(json!([])),
+            // We don't see the mempool, so we have no histogram. Electrum and
+            // Sparrow need a list here and take fees from estimatefee anyway.
+            // BlueWallet uses any list it gets (an empty one pins its fast fee
+            // near 2 sat/vB) and falls back to estimatefee only on null.
+            "mempool.get_fee_histogram" if self.bluewallet => Ok(Value::Null),
+            "mempool.get_fee_histogram" => Ok(json!([])),
             SUBSCRIBE => {
                 chain_ready(node)?;
                 Ok(node.with_chain(|chain| {
@@ -616,19 +644,17 @@ impl Session {
             }
             "blockchain.relayfee" => Ok(json!(fees::sat_vb_to_btc_kvb(fees::FLOOR_SAT_VB))),
             "blockchain.transaction.get" => {
-                match arg(1, "verbose").map(Value::as_bool) {
-                    Some(Some(true)) => {
-                        return Err(RpcError::new(
-                            1,
-                            "verbose transactions are currently unsupported",
-                        ));
-                    }
-                    None | Some(Some(false)) => {}
+                let verbose = match arg(1, "verbose").map(Value::as_bool) {
+                    Some(Some(verbose)) => verbose,
+                    None => false,
                     _ => return Err(bad_params()),
-                }
+                };
                 chain_ready(node)?;
-                let tx = node.get_tx_for_electrum(txid()?).await?;
-                Ok(json!(serialize_hex(&tx)))
+                if !verbose {
+                    let tx = node.get_tx_for_electrum(txid()?).await?;
+                    return Ok(json!(serialize_hex(&tx)));
+                }
+                verbose_tx(node, txid()?).await
             }
             "blockchain.transaction.get_merkle" => {
                 chain_ready(node)?;
@@ -726,6 +752,21 @@ fn chain_ready(node: &Node) -> Result<(), RpcError> {
     } else {
         Err(RpcError::new(1, "waiting for a starting checkpoint"))
     }
+}
+
+/// The same JSON as getrawtransaction's verbose answer, built here from the
+/// checked transaction. Block fields appear only for a proven position.
+async fn verbose_tx(node: &Node, txid: Txid) -> Result<Value, RpcError> {
+    let (tx, block) = node.verbose_tx_for_electrum(txid).await?;
+    let mut json = crate::rpc::tx_json(&tx, node.network());
+    json["hex"] = json!(serialize_hex(&tx));
+    if let Some((hash, confirmations, time)) = block {
+        json["blockhash"] = json!(hash.to_string());
+        json["confirmations"] = json!(confirmations);
+        json["time"] = json!(time);
+        json["blocktime"] = json!(time);
+    }
+    Ok(json)
 }
 
 fn negotiate(offer: &Value) -> Result<Option<&'static str>, RpcError> {

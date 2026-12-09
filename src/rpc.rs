@@ -2,17 +2,25 @@
 //! `bcli` and the platforms' sync screens call.
 //! No wallet calls exist at all.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::body::Body;
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, Extension, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::{IncomingStream, Listener};
 use base64::Engine;
 use bitcoin::address::AddressType;
 use bitcoin::block::Header;
@@ -20,7 +28,10 @@ use bitcoin::consensus::encode::{deserialize, serialize};
 use bitcoin::hashes::{Hash, cmp::fixed_time_eq, sha256};
 use bitcoin::hex::DisplayHex;
 use bitcoin::{Address, Block, BlockHash, Network, Transaction, Txid};
+use futures::task::AtomicWaker;
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::{Instant, Sleep};
 use tracing::{debug, warn};
 
 use crate::fees;
@@ -57,10 +68,11 @@ struct CredentialDigests {
 impl From<Auth> for CredentialDigests {
     fn from(auth: Auth) -> Self {
         let cookie = sha256::Hash::hash(format!("__cookie__:{}", auth.cookie_password).as_bytes());
-        // A Basic username cannot contain a colon. With no usable fixed
-        // login, check the cookie in both slots.
+        // A Basic username cannot contain a colon, and an empty password is
+        // no password (bitcoind then takes the cookie only, too). With no
+        // usable fixed login, check the cookie in both slots.
         let fixed = match (auth.user, auth.password) {
-            (Some(user), Some(pass)) if !user.contains(':') => {
+            (Some(user), Some(pass)) if !user.contains(':') && !pass.is_empty() => {
                 sha256::Hash::hash(format!("{user}:{pass}").as_bytes())
             }
             _ => cookie,
@@ -93,17 +105,323 @@ fn basic_credentials(headers: &HeaderMap) -> Option<Vec<u8>> {
 struct AppState {
     node: Arc<Node>,
     auth: Arc<CredentialDigests>,
+    peer_networks: Arc<[&'static str]>,
 }
 
 pub fn router(node: Arc<Node>, auth: Auth) -> Router {
+    router_with_peer_networks(node, auth, Vec::new())
+}
+
+/// [`router`], also telling `getpeerinfo` each source's network the way
+/// Bitcoin Core names it ("onion" or "not_publicly_routable"), in the
+/// config's order of sources.
+pub fn router_with_peer_networks(
+    node: Arc<Node>,
+    auth: Auth,
+    peer_networks: Vec<&'static str>,
+) -> Router {
     Router::new()
         .route("/", post(handle_rpc))
         .route("/status", get(handle_status))
         .route("/health", get(handle_health))
+        .layer(middleware::from_fn(mark_busy))
         .with_state(AppState {
             node,
             auth: Arc::new(auth.into()),
+            peer_networks: peer_networks.into(),
         })
+}
+
+/// Bitcoin Core's `-rpcservertimeout` default. A connection with no request
+/// being answered gets this long to send its next request in full, and a
+/// request body this long to arrive. An answer that takes longer (a
+/// broadcast can take a minute) is never cut.
+pub const RPC_IDLE_SECS: u64 = 30;
+
+/// Connections kept open that haven't logged in yet. Every connection is
+/// accepted, and a new one closes the oldest of these, so sockets that never
+/// log in can't keep LND out (bitcoind accepts every connection too).
+/// Silent ones go first: one that has sent us anything is closed only when
+/// no silent one is left, and one that turns out to have its request waiting
+/// keeps its place. Logged-in connections don't count; the idle timeout
+/// closes them.
+pub const RPC_MAX_UNAUTHENTICATED: usize = 64;
+
+/// The largest request body read (axum's own default limit).
+const MAX_BODY_BYTES: usize = 2 << 20;
+
+/// Serve the router on `listener` with the limits above, until `shutdown`.
+pub async fn serve<L>(
+    listener: L,
+    app: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()>
+where
+    L: Listener,
+    L::Addr: std::fmt::Debug,
+{
+    let listener = Limited {
+        inner: listener,
+        unauthenticated: VecDeque::new(),
+    };
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<ConnectionClock>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+}
+
+/// A listener that keeps at most [`RPC_MAX_UNAUTHENTICATED`] connections
+/// that haven't logged in, oldest first.
+struct Limited<L> {
+    inner: L,
+    unauthenticated: VecDeque<Weak<ClockState>>,
+}
+
+impl<L: Listener> Listener for Limited<L> {
+    type Io = Connection<L::Io>;
+    type Addr = L::Addr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (io, addr) = self.inner.accept().await;
+        let clock = ConnectionClock(Arc::new(ClockState {
+            busy: AtomicBool::new(false),
+            idle_since: Mutex::new(Instant::now()),
+            logged_in: AtomicBool::new(false),
+            spoke: AtomicBool::new(false),
+            evicted: AtomicU8::new(KEPT),
+            waker: AtomicWaker::new(),
+        }));
+        self.make_room();
+        self.unauthenticated.push_back(Arc::downgrade(&clock.0));
+        let deadline = Box::pin(tokio::time::sleep_until(clock.deadline()));
+        let io = Connection {
+            io,
+            clock,
+            deadline,
+        };
+        (io, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+impl<L> Limited<L> {
+    /// Pick connections to close until a new one fits under the cap. A
+    /// connection picked while silent may still have its request waiting
+    /// (its task hasn't run yet); it then keeps its place and counts again.
+    fn make_room(&mut self) {
+        // Gone, logged in, or closing whatever it says: no longer counted.
+        self.unauthenticated.retain(|c| {
+            c.upgrade().is_some_and(|c| {
+                !c.logged_in.load(Ordering::SeqCst) && c.evicted.load(Ordering::SeqCst) != CLOSE
+            })
+        });
+        let open: Vec<Arc<ClockState>> = self
+            .unauthenticated
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|c| c.evicted.load(Ordering::SeqCst) == KEPT)
+            .collect();
+        let excess = (open.len() + 1).saturating_sub(RPC_MAX_UNAUTHENTICATED);
+        if excess == 0 {
+            return;
+        }
+        // Oldest silent ones first, then the oldest that sent something but
+        // isn't being answered, then (only if every one is mid-request) the
+        // oldest of the rest.
+        let idle = |c: &&Arc<ClockState>| !c.busy.load(Ordering::SeqCst);
+        let silent = |c: &&Arc<ClockState>| !c.spoke.load(Ordering::SeqCst);
+        let order = open
+            .iter()
+            .filter(|c| idle(c) && silent(c))
+            .chain(open.iter().filter(|c| idle(c) && !silent(c)))
+            .chain(open.iter().filter(|c| !idle(c)));
+        for c in order.take(excess) {
+            let how = if c.spoke.load(Ordering::SeqCst) {
+                CLOSE
+            } else {
+                CLOSE_IF_SILENT
+            };
+            c.evicted.store(how, Ordering::SeqCst);
+            c.waker.wake();
+        }
+    }
+}
+
+/// [`ClockState::evicted`]: not picked.
+const KEPT: u8 = 0;
+/// Picked while it had sent nothing: closed if it still hasn't.
+const CLOSE_IF_SILENT: u8 = 1;
+/// Picked after it had sent something: closed unless it logs in first.
+const CLOSE: u8 = 2;
+
+/// When a connection last finished something, and whether a request on it
+/// is being answered right now. Requests see it through `ConnectInfo`.
+#[derive(Clone, Debug)]
+struct ConnectionClock(Arc<ClockState>);
+
+#[derive(Debug)]
+struct ClockState {
+    busy: AtomicBool,
+    idle_since: Mutex<Instant>,
+    logged_in: AtomicBool,
+    /// We've read at least one byte from it.
+    spoke: AtomicBool,
+    /// Picked to make room for a newer connection that hasn't logged in:
+    /// [`KEPT`], [`CLOSE_IF_SILENT`] or [`CLOSE`].
+    evicted: AtomicU8,
+    waker: AtomicWaker,
+}
+
+impl ConnectionClock {
+    fn log_in(&self) {
+        self.0.logged_in.store(true, Ordering::SeqCst);
+    }
+
+    fn touch(&self) {
+        *self.0.idle_since.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn deadline(&self) -> Instant {
+        *self.0.idle_since.lock().unwrap_or_else(|e| e.into_inner())
+            + Duration::from_secs(RPC_IDLE_SECS)
+    }
+}
+
+impl<L: Listener> Connected<IncomingStream<'_, Limited<L>>> for ConnectionClock {
+    fn connect_info(stream: IncomingStream<'_, Limited<L>>) -> Self {
+        stream.io().clock.clone()
+    }
+}
+
+/// Marks the connection busy while its request is answered.
+struct Busy(ConnectionClock);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.0.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn mark_busy(request: Request, next: Next) -> Response {
+    let _busy = request
+        .extensions()
+        .get::<ConnectInfo<ConnectionClock>>()
+        .map(|ConnectInfo(clock)| {
+            clock.0.busy.store(true, Ordering::SeqCst);
+            Busy(clock.clone())
+        });
+    next.run(request).await
+}
+
+/// One connection. Reads never move its deadline, so a request head sent a
+/// byte at a time still has to finish in time. Writes do: they're our
+/// answer going out.
+struct Connection<Io> {
+    io: Io,
+    clock: ConnectionClock,
+    deadline: Pin<Box<Sleep>>,
+}
+
+impl<Io> Connection<Io> {
+    /// An error once an idle connection's time is up, or once it's evicted.
+    /// Until then it arms the timer, so the server hears about it even if
+    /// the peer stays silent.
+    fn check_idle(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
+        let state = &self.clock.0;
+        state.waker.register(cx.waker());
+        if state.busy.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        // A connection that has logged in is never closed to make room.
+        if !state.logged_in.load(Ordering::SeqCst) {
+            if state.spoke.load(Ordering::SeqCst) {
+                // Picked before we'd read anything, but its request was
+                // waiting: it keeps its place (and counts again).
+                let _ = state.evicted.compare_exchange(
+                    CLOSE_IF_SILENT,
+                    KEPT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+            if state.evicted.load(Ordering::SeqCst) != KEPT {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "too many RPC connections without a login",
+                ));
+            }
+        }
+        let deadline = self.clock.deadline();
+        if self.deadline.deadline() != deadline {
+            self.deadline.as_mut().reset(deadline);
+        }
+        match self.deadline.as_mut().poll(cx) {
+            Poll::Ready(()) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "idle RPC connection",
+            )),
+            Poll::Pending => Ok(()),
+        }
+    }
+}
+
+impl<Io: AsyncRead + Unpin> AsyncRead for Connection<Io> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        let before = buf.filled().len();
+        match Pin::new(&mut this.io).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) if buf.filled().len() > before => {
+                this.clock.0.spoke.store(true, Ordering::SeqCst);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => {
+                this.check_idle(cx)?;
+                Poll::Pending
+            }
+            ready => ready,
+        }
+    }
+}
+
+impl<Io: AsyncWrite + Unpin> AsyncWrite for Connection<Io> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.io).poll_write(cx, data) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    this.clock.touch();
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Pending => {
+                this.check_idle(cx)?;
+                Poll::Pending
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 fn unauthorized() -> Response {
@@ -127,11 +445,42 @@ async fn handle_health(State(s): State<AppState>) -> Response {
     .into_response()
 }
 
-async fn handle_status(State(s): State<AppState>, headers: HeaderMap) -> Response {
+/// The connection a request came in on; absent when the router is called
+/// without [`serve`] (as in tests).
+type ThisConnection = Option<Extension<ConnectInfo<ConnectionClock>>>;
+
+fn logged_in(connection: ThisConnection) {
+    if let Some(Extension(ConnectInfo(clock))) = connection {
+        clock.log_in();
+    }
+}
+
+async fn handle_status(
+    State(s): State<AppState>,
+    connection: ThisConnection,
+    headers: HeaderMap,
+) -> Response {
     if !basic_credentials(&headers).is_some_and(|pair| s.auth.allows(&pair)) {
         return unauthorized();
     }
+    logged_in(connection);
     axum::Json(s.node.status()).into_response()
+}
+
+/// The whole request body: 413 past [`MAX_BODY_BYTES`], 400 if it breaks
+/// off (a short body, a dropped connection).
+async fn read_body(body: Body) -> Result<Vec<u8>, StatusCode> {
+    use futures::StreamExt;
+    let mut stream = body.into_data_stream();
+    let mut read = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if read.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        read.extend_from_slice(&chunk);
+    }
+    Ok(read)
 }
 
 struct StopAfterReply {
@@ -147,7 +496,13 @@ impl Drop for StopAfterReply {
     }
 }
 
-async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn handle_rpc(
+    State(s): State<AppState>,
+    connection: ThisConnection,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    // The login is in the headers: check it before reading any of the body.
     let Some(pair) = basic_credentials(&headers) else {
         return unauthorized();
     };
@@ -155,11 +510,24 @@ async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Bytes) 
         s.node.record_rpc_login_failure();
         return unauthorized();
     }
+    logged_in(connection);
+    let read = read_body(body);
+    let body = match tokio::time::timeout(Duration::from_secs(RPC_IDLE_SECS), read).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(status)) => return status.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
     let mut stop = StopAfterReply {
         node: s.node,
         requested: false,
     };
-    let (status, value) = process_request_body(&stop.node, &body, Some(&mut stop.requested)).await;
+    let (status, value) = process_request_body(
+        &stop.node,
+        &body,
+        Some(&mut stop.requested),
+        &s.peer_networks,
+    )
+    .await;
     let reply = to_core_json(&value);
     // The streamed stop reply still says its length, like every other reply.
     let length = stop.requested.then_some(reply.len());
@@ -253,13 +621,14 @@ pub const MAX_BATCH: usize = 256;
 /// Handle one HTTP body: a single request or a batch. Public so tests can
 /// drive it without a socket.
 pub async fn process_body(node: &Node, body: &[u8]) -> (StatusCode, Value) {
-    process_request_body(node, body, None).await
+    process_request_body(node, body, None, &[]).await
 }
 
 async fn process_request_body(
     node: &Node,
     body: &[u8],
     mut defer_stop: Option<&mut bool>,
+    peer_networks: &[&str],
 ) -> (StatusCode, Value) {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -287,11 +656,15 @@ async fn process_request_body(
         Value::Array(reqs) => {
             let mut out = Vec::with_capacity(reqs.len());
             for r in reqs {
-                out.push(process_one(node, r, defer_stop.as_deref_mut()).await.1);
+                out.push(
+                    process_one(node, r, defer_stop.as_deref_mut(), peer_networks)
+                        .await
+                        .1,
+                );
             }
             (StatusCode::OK, Value::Array(out))
         }
-        single => process_one(node, single, defer_stop).await,
+        single => process_one(node, single, defer_stop, peer_networks).await,
     }
 }
 
@@ -299,6 +672,7 @@ async fn process_one(
     node: &Node,
     req: Value,
     defer_stop: Option<&mut bool>,
+    peer_networks: &[&str],
 ) -> (StatusCode, Value) {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let Some(method) = req.get("method").and_then(Value::as_str) else {
@@ -317,9 +691,11 @@ async fn process_one(
     let clean_method = crate::node::rpc_method_label(method);
     debug!(method = %clean_method, "rpc call");
     // "Unsupported" is decided from our own list, before dispatch, so neither
-    // an upstream error code nor warm-up can change it.
-    let unsupported = !SUPPORTED.contains(&method);
-    let result = dispatch_request(node, method, &params, defer_stop).await;
+    // an upstream error code nor warm-up can change it. LND asks for getinfo
+    // (gone from Bitcoin Core since 0.16) at every start, and "Method not
+    // found" is what tells it this is bitcoind: expected, so not listed.
+    let unsupported = !SUPPORTED.contains(&method) && method != "getinfo";
+    let result = dispatch_request(node, method, &params, defer_stop, peer_networks).await;
     if unsupported && node.note_unsupported_rpc(clean_method) {
         warn!(
             method = %clean_method,
@@ -413,7 +789,7 @@ const WARMUP_OK: &[&str] = &[
 ];
 
 pub async fn dispatch(node: &Node, method: &str, params: &Value) -> Result<Value, RpcError> {
-    dispatch_request(node, method, params, None).await
+    dispatch_request(node, method, params, None, &[]).await
 }
 
 async fn dispatch_request(
@@ -421,6 +797,7 @@ async fn dispatch_request(
     method: &str,
     params: &Value,
     defer_stop: Option<&mut bool>,
+    peer_networks: &[&str],
 ) -> Result<Value, RpcError> {
     if !node.is_ready() && !WARMUP_OK.contains(&method) {
         return Err(RpcError::new(
@@ -440,10 +817,12 @@ async fn dispatch_request(
         ))),
         "pausesource" => {
             let name = req_str(params, 0, "name")?;
-            let minutes = param(params, 1, "minutes")
-                .map(|v| v.as_u64().ok_or_else(|| bad_param("minutes")))
-                .transpose()?
-                .unwrap_or(DEFAULT_PAUSE_MINUTES);
+            let minutes = match param(params, 1, "minutes") {
+                None => DEFAULT_PAUSE_MINUTES,
+                // bitcoin-cli sends the arguments of methods it doesn't know as text.
+                Some(Value::String(s)) => s.parse().map_err(|_| bad_param("minutes"))?,
+                Some(v) => v.as_u64().ok_or_else(|| bad_param("minutes"))?,
+            };
             let paused_until = node.pause_source(name, minutes)?;
             Ok(json!({"name": name, "paused_until": paused_until}))
         }
@@ -503,7 +882,7 @@ async fn dispatch_request(
             "warnings": warnings(node),
         })),
         "getconnectioncount" => Ok(json!(node.healthy_count())),
-        "getpeerinfo" => Ok(peer_info(node)),
+        "getpeerinfo" => Ok(peer_info(node, peer_networks)),
         "getblockchaininfo" => Ok(blockchain_info(node)),
         "getblockcount" => Ok(json!(node.with_chain(|c| c.tip_height()))),
         "getbestblockhash" => Ok(json!(node.with_chain(|c| c.tip_hash().to_string()))),
@@ -781,8 +1160,14 @@ fn warnings(node: &Node) -> String {
         .join("; ")
 }
 
-fn peer_info(node: &Node) -> Value {
+/// One healthy explorer per entry, with every field of Bitcoin Core's shape:
+/// NBitcoin (NBXplorer, BTCPay) reads them all without a fallback. Zero where
+/// we keep no count; the network only when the config told us.
+fn peer_info(node: &Node, networks: &[&str]) -> Value {
     let status = node.status();
+    let now = node.now();
+    // We talk to every explorer from the start.
+    let conntime = now.saturating_sub(node.uptime());
     let empty = vec![];
     let peers: Vec<Value> = status["sources"]
         .as_array()
@@ -791,11 +1176,23 @@ fn peer_info(node: &Node) -> Value {
         .enumerate()
         .filter(|(_, s)| s["healthy"].as_bool() == Some(true))
         .map(|(i, s)| {
-            json!({
-                "id": i, "addr": s["name"], "subver": "esplora", "inbound": false,
+            // Its last answer: we asked just before and heard back then.
+            let last = s["last_ok_secs_ago"]
+                .as_u64()
+                .map_or(0, |ago| now.saturating_sub(ago));
+            let mut peer = json!({
+                "id": i, "addr": s["name"], "services": "0000000000000000",
+                "servicesnames": [], "lastsend": last, "lastrecv": last,
+                "bytessent": 0, "bytesrecv": 0, "conntime": conntime, "timeoffset": 0,
+                "version": 0, "subver": "esplora", "inbound": false,
                 "synced_headers": s["tip_height"], "synced_blocks": s["tip_height"],
+                "inflight": [], "permissions": [],
                 "connection_type": "outbound-full-relay",
-            })
+            });
+            if let Some(network) = networks.get(i) {
+                peer["network"] = json!(network);
+            }
+            peer
         })
         .collect();
     Value::Array(peers)
@@ -954,7 +1351,7 @@ fn block_json(node: &Node, hash: &BlockHash, block: &Block, size: usize, level: 
     v
 }
 
-fn tx_json(tx: &Transaction, network: Network) -> Value {
+pub(crate) fn tx_json(tx: &Transaction, network: Network) -> Value {
     let vin: Vec<Value> = tx
         .input
         .iter()

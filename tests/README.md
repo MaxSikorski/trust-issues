@@ -174,7 +174,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_non_push_solution_without_any_valid_signature_is_a_provable_lie | A solution with a non-push opcode (`OP_NOP`, `OP_NOP OP_DUP`, `OP_0 OP_DROP`) and no valid signature anywhere, none at all, or a push cut short is a provable lie (6d5393f called it unsupported and blamed nobody); with the real signature it is still refused without blame
 | a_forged_signet_header_ahead_of_our_clock_is_still_blamed | A lone explorer serving the forged 331314 ten minutes past the two-hour limit is marked bad for its signature (4d7ea63 held it back unchecked and never blamed it); the real 331314 as far ahead is downloaded once and blames nobody, with `clock-behind` up |
 
-## proofs_fees_limits.rs: proofs, fees, politeness (14)
+## proofs_fees_limits.rs: proofs, fees, politeness (15)
 | Test | Checks |
 |---|---|
 | verified_block_must_match_hash_and_merkle_root | Wrong hash, edited transaction, garbage: all refused |
@@ -190,9 +190,10 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | backoff_doubles_from_five_seconds_to_a_ten_minute_cap | 5, 10, 20 … 600 s, plus jitter |
 | the_coinbase_height_matches_cores_bip34_encoding | BIP34 as Core writes `CScript() << height`: 0 as OP_0, 1 to 16 as OP_1..OP_16 (a one-byte push of them refused), 128 and 255 with a 0x00 sign byte, 32768 and 8388608, the real 331314; trailing bytes allowed, non-minimal or wrong pushes refused |
 | duplicated_merkle_nodes_only_prove_the_left_position | The last leaf in a three-transaction block proves position 2. Fabricated right children at leaf and interior levels and positions outside the tree fail |
+| quotes_below_the_floor_alone_are_not_a_disagreement | Quotes are compared after the 1 sat/vB floor, as served: 0.25 against 1 and 0.1 against 2 aren't a disagreement; 0.25 against 3 and 0.5 against 2.5 still are |
 | spare_tokens_preserve_the_reserve_and_never_book_future_slots | An idle one-token bucket at 0.25 req/s serves Electrum again after four seconds, and a bucket below 0.25 req/s never serves Electrum. In a two-token bucket, spare admissions preserve one ordinary token and leave tickets and refunds intact |
 
-## fee_coverage.rs: fee coverage and warnings (9)
+## fee_coverage.rs: fee coverage and warnings (10)
 
 | Test | Checks |
 |---|---|
@@ -205,6 +206,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | fee_sampling_has_the_same_request_budget_with_and_without_a_band | Positive and zero-claim chains match the original per-explorer call counts through poll, historical and repeated getblock, fee RPCs, status reads, a 429 and restore. Only twelve heights count. |
 | only_verified_bodies_on_the_current_best_branch_contribute | A verified losing branch leaves the band intact. Tip expiry or a winning fork drops the proposal from 80 to 50, and the new branch contributes its previously cached bodies. |
 | a_split_only_at_long_targets_raises_no_disagreement_alarm | Explorers agree for the next block and differ 9x at 144 blocks: no fee-disagreement alarm (urgent targets only, as before). |
+| quotes_below_the_relay_floor_dont_raise_a_disagreement | One explorer quotes 0.25 sat/vB (Core's newer 0.1 relay minimum), two quote 1: the node serves 1 and raises no fee-disagreement alarm. |
 
 ## config_rules.rs: safety rails (16)
 | Test | Checks |
@@ -470,7 +472,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_changed_cookie_path_is_left_for_reuse | If the path changes after the inode check, the replacement cookie survives. |
 | the_state_file_is_private_and_replaced_in_one_step | `state.bin` is written at 0600 through `state.bin.tmp` (a leftover is replaced) and swapped in whole |
 
-## src/esplora.rs: unit tests (5)
+## src/esplora.rs: unit tests (9)
 
 | Test | Checks |
 |---|---|
@@ -479,12 +481,42 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | retry_after_dates_and_malformed_headers_on_503_and_429 | Both statuses use the deadline in an HTTP date. A malformed header requests the default backoff. |
 | only_successful_body_bytes_mark_a_block_started_and_cancelled_bytes_count | A loopback 404 leaves the progress flag clear. The first body chunk of a 200 sets it, and cancelling the download retains its byte count. |
 | a_chunked_answer_is_cut_off_at_the_limit_while_streaming | A loopback HTTP server streams 64 MiB chunked with no length: refused as too large, and reading stops within one 64 KiB chunk past 8 MiB (counted on our side) |
+| a_block_list_rebuilds_each_header_byte_for_byte | A `/blocks/{height}` list written the way electrs writes it (extra fields included, a version with the top bit set as 3758096384, genesis with a null parent) rebuilds every 80-byte header exactly |
+| a_block_list_with_anything_wrong_is_refused_whole | Unknown fields are ignored. Refused whole: `bits` as a float or as hex, a negative or 33-bit version, no nonce, a merkle root or id that isn't hex, a changed field, another block's id, heights going up, skipped, repeated or off by one, no parent above genesis, an empty list, not a list, a list not starting at the height asked for, more blocks than allowed |
+| the_block_list_is_asked_for_by_height_and_cut_to_what_we_want | A loopback server sees `GET /blocks/12`; a list of 10 is cut to the 4 asked for |
+| an_oversized_block_list_is_cut_off_at_its_own_limit | A loopback server streams a chunked list with no length: refused as too large, and reading stops within one 16 KiB chunk past 256 KiB, far below the 8 MiB allowed for a block |
 
-## src/node.rs: unit tests (3, plus 1 in the browser build)
+## header_walk.rs: ten headers a request for the walk below the checkpoint (19)
+Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or have no list. Every walked header is checked against the real chain. Each node also has a `witness` source that only vouches for the tip (`tip_only`), so the node counts as synced (the wallet walk waits for that) while the witness stays out of the walk and its counts.
+
+| Test | Checks |
+|---|---|
+| a_round_proves_ten_times_the_headers_for_the_same_requests | One round of the wallet walk: one header a request proves 64 with 64 header requests (after one list request that finds no list); ten a request proves 640 with 64 list requests and no header requests; two more rounds reach genesis; nobody blamed |
+| the_walk_stops_at_its_floor_partway_through_a_list | From 39 down to a floor of 25: two lists, the second used only down to 25 and nothing below it |
+| the_required_walk_uses_lists_and_stops_where_the_rules_do | Regtest retargeting every 16: from a checkpoint at 31 the required walk proves 30 down to 16 with two lists and stops there |
+| a_list_with_a_changed_field_is_kept_only_up_to_it | A changed nonce or time at entry 3 or 6: exactly the entries before it are kept, the rest come one by one from the same source, nobody blamed, no list asked again for an hour (then asked again) |
+| a_list_in_the_wrong_order_is_kept_only_up_to_the_swap | Two entries swapped: the ones before are kept; a reversed list gives nothing and the step falls back to one header by hash |
+| a_list_with_a_gap_is_kept_only_up_to_it | A missing entry: only the ones before the gap are kept |
+| a_list_from_another_chain_gives_nothing_and_falls_back | A first entry that doesn't hash to the parent our lowest header names, or a valid run starting one block too low: nothing kept, one header by hash instead |
+| a_list_with_wrong_heights_is_kept_only_up_to_them | A wrong claimed height at entry 0 or 7: kept up to it |
+| an_unusable_list_falls_back_without_blame | A list answered as invalid, HTTP 400 or not found: the walk goes on one header at a time from the same source, nobody blamed |
+| a_list_that_fails_in_transit_means_single_headers_for_an_hour | A transport error on a list cools the only source down (nothing more that round); a minute later 64 single headers; after the hour lists prove the remaining 136 with 14 requests |
+| a_source_without_lists_falls_back_and_is_asked_again_after_an_hour | No list endpoint: asked once, then single headers only; asked again after an hour, then after two more hours |
+| another_source_lists_when_the_first_has_no_list | With one source without lists and one with: 640 headers a round, all from the one with lists |
+| a_lie_by_hash_after_a_bad_list_is_still_caught | A source whose list doesn't link and whose header by hash is from another chain is marked bad on the single path; the walk goes on from the honest source |
+| a_linked_header_from_a_list_still_needs_valid_pow | Block 5 misses its target although its children name it: the walk proves 19 down to 6 from two lists and stops at 5 |
+| a_list_route_that_keeps_failing_falls_back_to_single_headers | A `/blocks` route that always answers HTTP 502, always fails in transit, or always answers HTTP 429 (a limit on that route alone), while single headers work: polled every 11 minutes for six rounds, the first round proves nothing (the failure cools the source down), the next five prove 64 each one header at a time, with one list request in all; nobody blamed |
+| a_list_that_never_comes_falls_back_to_single_headers | A list that takes longer than the wallet walk's 30 s round: nothing that round, then 64 single headers in each of the next two rounds and no list asked again |
+| a_slow_list_cut_off_by_the_round_isnt_held_against_it | Lists taking 1.4 s each: 21 arrive in the 30 s round and the 22nd is cut off by the round's end; the next round asks for lists again (420 headers, 44 lists, no single headers) |
+| failed_lists_come_on_top_of_the_rounds_steps_once_an_hour | One source without lists and one whose list is from another chain: the round takes its 64 steps of one header each, and the two lists that proved nothing come on top (66 requests); the next round sends exactly 64 |
+| saved_headers_spliced_in_partway_through_a_list_end_it_quietly | A node walks down to 16, restarts much later at a fresh checkpoint (444), and its lists reach the saved headers partway through one (153 to 144, linking below 151): the rest of that list is dropped quietly, the saved headers 150 to 16 come in without a request, and two more lists reach the floor in the same round (32 lists, no single headers, every header the real one); saved again and restored, the 443 walked headers come back unchanged |
+
+## src/node.rs: unit tests (4, plus 1 in the browser build)
 | Test | Checks |
 |---|---|
 | historical_fee_summaries_cannot_evict_the_tip_window | Filling the 4,096-entry cache with historical summaries preserves all twelve current best-chain entries at the same capacity. |
 | hybrid_checks_eligibility_in_configured_order | Bob reports an already-confirmed transaction before Alice accepts. Disqualifying Alice between the two eligibility checks gives the same success with and without the server opt-in. |
+| a_list_held_up_by_our_own_budget_isnt_held_against_the_source | At 1 request every 10 s, other lookups have booked the source 50 s ahead, so the wallet walk's list isn't sent before the 30 s round ends: nothing is walked and nothing held against the source; a minute later it's asked for lists again (before the fix, our own wait counted as a slow list and lists stopped for an hour) |
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
@@ -646,7 +678,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-## src/zmq/tests.rs: publisher and RPC (12)
+## src/zmq/tests.rs: publisher and RPC (16)
 
 | Test | Checks |
 |---|---|
@@ -655,12 +687,16 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_wire_follows_connections_reorgs_and_first_acceptance | A real subscriber on a shared endpoint checks all three frames, independent counters, one announcement for two broadcasts, every block transaction (sent before its block, like bitcoind) and the connected branch after a fork wins. |
 | zmq_a_long_catch_up_announces_only_the_newest_blocks_ending_at_the_tip | 40 new blocks in one poll: only the newest 16 are announced, in order, ending at the tip. |
 | zmq_tampered_body_emits_neither_topic | Two fake sources alter a block. The next queued transaction reaches the subscriber at sequence zero, with no intervening block or transaction. |
-| zmq_separate_endpoints_work_without_a_subscriber | Binds two loopback PUB sockets with no subscriber, advances the chain and accepts a broadcast. |
+| zmq_separate_endpoints_work_without_a_subscriber | Binds two loopback PUB sockets (one publishing only rawblock, the other only rawtx) with no subscriber, advances the chain and accepts a broadcast. |
 | zmq_stalled_peer_hits_message_cap_and_recovers_with_a_gap | Holds a writer while its subscriber stops reading. Inspects all 1,000 outstanding messages including the in-flight write, checks the healthy subscriber's full stream, and verifies the stalled subscriber's FIFO and sequence gap. |
 | zmq_stalled_peer_hits_byte_cap_and_recovers_with_a_gap | Fills exactly 64 MiB including frame headers and the in-flight write, then checks both streams as in the message-cap test. |
 | zmq_refuses_malformed_greeting_and_wrong_socket_type | Closes invalid signature, version, NULL mechanism, role and filler, and rejects READY with the wrong or missing socket type. |
 | zmq_refuses_oversized_frames_and_subscription_tables | Rejects a 257-byte prefix in both formats, an oversized READY before reading the body, and a 65th subscription. |
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
+| zmq_full_endpoint_is_logged_once_a_minute | With all 16 slots held, two new connections are refused and the log gets one warning naming the endpoint and the 16-connection limit. A full rawtx-only endpoint warns about transactions, not blocks. With the interval shortened to 2 seconds, a refusal after it passes is logged again, so an endpoint that stays full doesn't go quiet. |
+| zmq_peers_that_want_nothing_or_stop_reading_lose_their_slot | With short test timeouts: peers subscribed to nothing, to an unpublished topic, or cancelled are closed; subscribe-all and rawblock peers stay and get the block. A peer that stops reading is closed once a write is stuck, and the others keep getting blocks. |
+| zmq_separate_endpoints_keep_only_peers_of_their_own_topic | With separate endpoints, a rawtx subscriber on the rawblock endpoint and a rawblock subscriber on the rawtx endpoint are closed (they would never be sent anything); a prefix of the endpoint's own topic stays and gets its notification. |
+| zmq_connections_use_tcp_keepalive | A subscriber connected through `PubSocket::bind` is held on a socket with TCP keepalive on, so one whose host vanishes without closing the connection is eventually dropped and its slot freed (Unix only). |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
 ## json_limits.rs: hostile JSON from the network (1)
@@ -669,4 +705,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 567 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 597 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

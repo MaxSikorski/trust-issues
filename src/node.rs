@@ -3471,15 +3471,16 @@ impl Node {
 
     /// One walk request to source `i` through [`Node::call`]. `None` if
     /// `deadline` has already passed; otherwise the answer (`None` if the
-    /// deadline came first) and how long the source took, timed inside the
-    /// request so a wait for the source's own budget doesn't count.
+    /// deadline came first) and how long the source took, timed from when
+    /// the request was sent so a wait for the source's own budget doesn't
+    /// count (`None` if it was never sent).
     #[cfg(feature = "signet-check")]
     async fn walk_call<T, F, Fut>(
         &self,
         i: usize,
         deadline: Instant,
         f: F,
-    ) -> Option<(Option<Result<T, SourceError>>, Duration)>
+    ) -> Option<(Option<Result<T, SourceError>>, Option<Duration>)>
     where
         F: FnOnce(Arc<dyn Source>) -> Fut,
         Fut: Future<Output = Result<T, SourceError>>,
@@ -3490,10 +3491,15 @@ impl Node {
         if left.is_zero() {
             return None;
         }
+        // When the request was sent (milliseconds after `started`) and how
+        // long it took; u64::MAX until then.
+        let sent_ms = AtomicU64::new(u64::MAX);
         let took_ms = AtomicU64::new(u64::MAX);
-        let took = &took_ms;
+        let (sent, took) = (&sent_ms, &took_ms);
         let fetch = self.call(i, move |s| async move {
             let t = Instant::now();
+            let after = t.saturating_duration_since(started).as_millis();
+            sent.store(after as u64, Ordering::Relaxed);
             let r = f(s).await;
             let ms = Instant::now().saturating_duration_since(t).as_millis();
             took.store(ms as u64, Ordering::Relaxed);
@@ -3512,9 +3518,17 @@ impl Node {
         } else {
             Some(fetch.await)
         };
-        let took = match took_ms.load(Ordering::Relaxed) {
-            u64::MAX => Instant::now().saturating_duration_since(started),
-            ms => Duration::from_millis(ms),
+        let took = match (
+            sent_ms.load(Ordering::Relaxed),
+            took_ms.load(Ordering::Relaxed),
+        ) {
+            (u64::MAX, _) => None,
+            // Cut off by the deadline while on the wire.
+            (sent, u64::MAX) => {
+                let at = started + Duration::from_millis(sent);
+                Some(Instant::now().saturating_duration_since(at))
+            }
+            (_, ms) => Some(Duration::from_millis(ms)),
         };
         Some((answer, took))
     }
@@ -3538,10 +3552,11 @@ impl Node {
     /// Asked by height, a list from another chain proves no lie, so nobody
     /// is blamed here: the header by hash (see [`Node::walk_header`]) is
     /// where a lie shows. A source with no such list, a list that doesn't
-    /// link in full, or a list route that fails or hangs, is asked for
-    /// single headers only for an hour, doubling to a day, so a broken
-    /// route never stops the walk from that source. A source that asks us
-    /// to slow down backs off as for a single header.
+    /// link in full, or a list route that fails, hangs or asks us to slow
+    /// down, is asked for single headers only for an hour, doubling to a
+    /// day, so a broken route never stops the walk from that source (an
+    /// explorer can rate-limit `/blocks` alone; [`Node::call`] already backs
+    /// the whole source off).
     #[cfg(feature = "signet-check")]
     async fn walk_bulk(
         &self,
@@ -3559,22 +3574,22 @@ impl Node {
             let mut st = lock(&self.sources[i].state);
             let list = match answer {
                 // Out of time for this round; the next one goes on.
+                // A wait for our own budget, with nothing sent, isn't held
+                // against the source.
                 None => {
-                    st.walk_took = Some(took);
-                    if took >= BULK_TOO_SLOW {
-                        Self::bulk_miss(&mut st);
+                    if let Some(took) = took {
+                        st.walk_took = Some(took);
+                        if took >= BULK_TOO_SLOW {
+                            Self::bulk_miss(&mut st);
+                        }
                     }
                     return None;
                 }
                 Some(Ok(list)) => {
-                    st.walk_took = Some(took);
+                    st.walk_took = took.or(st.walk_took);
                     list
                 }
                 Some(Err(SourceError::Cooling)) => continue,
-                Some(Err(SourceError::RateLimited { .. })) => {
-                    self.walk_miss(&mut st);
-                    continue;
-                }
                 Some(Err(_)) => {
                     Self::bulk_miss(&mut st);
                     continue;
@@ -3644,9 +3659,9 @@ impl Node {
                 .walk_call(i, deadline, move |s| async move { s.header(hash).await })
                 .await?;
             let mut st = lock(&self.sources[i].state);
-            // A local cooldown sent nothing, so it measured nothing.
-            if !matches!(answer, Some(Err(SourceError::Cooling))) {
-                st.walk_took = Some(took);
+            // Nothing sent (a local cooldown, say) measured nothing.
+            if took.is_some() {
+                st.walk_took = took;
             }
             match answer {
                 // Out of time for this round; the next one goes on.
@@ -5869,6 +5884,50 @@ mod tests {
             );
             assert!(node.alarms().contains_key("source-bad:alice"));
         }
+    }
+
+    #[cfg(all(feature = "server", feature = "signet-check"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_list_held_up_by_our_own_budget_isnt_held_against_the_source() {
+        use crate::demo::fakes::{FakeSource, build_chain};
+
+        let blocks = build_chain(1300, 1);
+        let top = blocks.len() - 1;
+        let s = FakeSource::honest("bulk", &blocks);
+        s.with(|st| st.bulk_page = Some(10));
+        let witness = FakeSource::honest("witness", &blocks);
+        witness.with(|st| st.tip_only = true);
+        // One request every 10 s at most, no burst.
+        let mut cfg = crate::demo::fakes::settings(Some((top as u32, blocks[top].block_hash())));
+        cfg.electrum_headers_from = Some(0);
+        cfg.requests_per_sec = 0.1;
+        cfg.burst = 1.0;
+        let clock = ManualClock::new(u64::from(blocks[top].header.time) + 60);
+        let sources: Vec<Arc<dyn Source>> = vec![s.clone(), witness];
+        let node = Node::new(cfg, sources, Arc::new(clock));
+        node.start().await.expect("start");
+        node.tick().await;
+        let walked = || node.with_chain(|c| c.walked_len());
+        let lists = || s.with(|st| st.bulk_calls);
+        let (before, sent) = (walked(), lists());
+        assert!(before > 0 && sent > 0);
+        // Other lookups have booked the source's budget 50 s ahead, past
+        // the wallet walk's 30 s round: the list is never sent.
+        {
+            let mut st = lock(&node.sources[0].state);
+            let now = Instant::now();
+            for _ in 0..5 {
+                st.bucket.take(now);
+            }
+        }
+        node.walk_back_deep(WALK_BACK_PER_TICK).await;
+        assert_eq!((walked(), lists()), (before, sent));
+        // Our own wait isn't the source being slow: once the budget has
+        // room again, it's asked for lists again.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        node.walk_back_deep(WALK_BACK_PER_TICK).await;
+        assert!(lists() > sent, "no list asked for after our own wait");
+        assert!(walked() > before);
     }
 
     fn settings(network: Network) -> Settings {

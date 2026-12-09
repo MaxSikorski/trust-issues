@@ -390,6 +390,9 @@ async fn a_list_route_that_keeps_failing_falls_back_to_single_headers() {
             body: "bad gateway".into(),
         },
         SourceError::Transport("circuit closed".into()),
+        // An explorer can rate-limit `/blocks` alone (a per-route nginx
+        // limit) while single headers keep coming.
+        SourceError::RateLimited { retry_after: None },
     ] {
         let (n, s) = a_broken_list_route(error.clone()).await;
         // The failed list cools the source down for the first round; then

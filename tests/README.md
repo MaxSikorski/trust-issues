@@ -287,7 +287,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | clean_text_removes_bidi_overrides_and_isolates | U+202A-202E, U+2066-2069 and direction marks are dropped |
 | clean_text_removes_zero_width_and_invisible_format_characters | Zero-width and invisible format characters are dropped; ordinary text survives |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (133)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (136)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -423,6 +423,9 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | idle_and_trickling_connections_are_closed_after_30_seconds | Over in-memory pipes with `rpc::serve`: a head trickled one line every 10 s is closed at 30 s; a kept-alive connection can send again at 29 s and is closed 30 s after its last answer |
 | a_slow_body_gets_408_but_a_slow_answer_is_not_cut | A logged-in client that stalls its body gets 408 at 30 s; a 40-second broadcast still gets its txid |
 | silent_connections_cannot_lock_a_logged_in_client_out | 264 connections that never send anything don't hold up LND: a new logged-in connection and one already open both answer at once (paused clock). The oldest silent connections are closed to make room; the newest 63 stay open |
+| a_client_picked_for_eviction_keeps_its_connection_once_it_logs_in | LND's request head is waiting when 64 silent connections arrive, so it's picked to make room before the server has read it. It still logs in, its body arrives later and it gets its 200, and the kept-alive connection answers again |
+| a_request_already_sent_survives_a_burst_of_silent_connections | A whole request (CLN's bitcoin-cli style) is waiting when 64 silent connections arrive: it's answered, and one more connection then closes only the oldest silent one, so the cap still holds |
+| a_body_cut_short_is_a_bad_request_not_too_large | A logged-in request whose body stops short (the client closes its side) gets 400, not 413 |
 
 ## saved_state.rs: restarts (24)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
@@ -669,4 +672,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 567 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 570 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

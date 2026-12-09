@@ -4468,3 +4468,91 @@ async fn silent_connections_cannot_lock_a_logged_in_client_out() {
         "still open"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_client_picked_for_eviction_keeps_its_connection_once_it_logs_in() {
+    use tokio::io::AsyncWriteExt;
+    use trust_issues::rpc::RPC_MAX_UNAUTHENTICATED;
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let server = PipeServer::start(node);
+    // LND's request head is already waiting when a burst of silent
+    // connections arrives, so the server picks LND as the oldest one before
+    // it has read a byte from it.
+    let mut lnd = server.connect();
+    let head = http_post("", COUNT_CALL.len());
+    lnd.write_all(head.as_bytes()).await.unwrap();
+    let _silent: Vec<_> = (0..RPC_MAX_UNAUTHENTICATED)
+        .map(|_| server.connect())
+        .collect();
+    // LND logs in and its body follows a moment later.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    lnd.write_all(COUNT_CALL.as_bytes()).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), http_reply(&mut lnd))
+        .await
+        .expect("an answer");
+    let (status, body) = reply.expect("a logged-in connection is never closed to make room");
+    assert_eq!(status, 200, "{body}");
+    // And the kept-alive connection still works afterwards.
+    lnd.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(http_reply(&mut lnd).await.unwrap().0, 200);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_already_sent_survives_a_burst_of_silent_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use trust_issues::rpc::RPC_MAX_UNAUTHENTICATED;
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let server = PipeServer::start(node);
+    // CLN's bitcoin-cli opens a new connection for every call and sends its
+    // whole request at once. A burst of silent sockets lands before the
+    // server gets to it.
+    let mut cln = server.connect();
+    cln.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    let mut silent: Vec<_> = (0..RPC_MAX_UNAUTHENTICATED)
+        .map(|_| server.connect())
+        .collect();
+    let reply = tokio::time::timeout(Duration::from_secs(5), http_reply(&mut cln))
+        .await
+        .expect("an answer");
+    assert_eq!(reply.expect("not closed to make room").0, 200);
+    // The cap still holds: CLN has logged in, so the 64 silent sockets fill
+    // it, and one more closes the oldest of them and nothing else.
+    let _one_more = server.connect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut buf = [0u8; 16];
+    let mut closed = Vec::new();
+    for (i, conn) in silent.iter_mut().enumerate() {
+        if let Ok(Ok(0) | Err(_)) =
+            tokio::time::timeout(Duration::from_millis(10), conn.read(&mut buf)).await
+        {
+            closed.push(i);
+        }
+    }
+    assert_eq!(closed, vec![0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_cut_short_is_a_bad_request_not_too_large() {
+    use tokio::io::AsyncWriteExt;
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let server = PipeServer::start(node);
+    let mut conn = server.connect();
+    conn.write_all(http_post("{\"id\":1,", 100).as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    conn.shutdown().await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), http_reply(&mut conn))
+        .await
+        .expect("an answer");
+    let (status, _) = reply.expect("a reply before the close");
+    assert_eq!(status, 400, "a short body isn't too large");
+}

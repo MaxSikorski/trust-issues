@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -141,7 +141,10 @@ pub const RPC_IDLE_SECS: u64 = 30;
 /// Connections kept open that haven't logged in yet. Every connection is
 /// accepted, and a new one closes the oldest of these, so sockets that never
 /// log in can't keep LND out (bitcoind accepts every connection too).
-/// Logged-in connections don't count; the idle timeout closes them.
+/// Silent ones go first: one that has sent us anything is closed only when
+/// no silent one is left, and one that turns out to have its request waiting
+/// keeps its place. Logged-in connections don't count; the idle timeout
+/// closes them.
 pub const RPC_MAX_UNAUTHENTICATED: usize = 64;
 
 /// The largest request body read (axum's own default limit).
@@ -186,19 +189,11 @@ impl<L: Listener> Listener for Limited<L> {
             busy: AtomicBool::new(false),
             idle_since: Mutex::new(Instant::now()),
             logged_in: AtomicBool::new(false),
-            evicted: AtomicBool::new(false),
+            spoke: AtomicBool::new(false),
+            evicted: AtomicU8::new(KEPT),
             waker: AtomicWaker::new(),
         }));
-        self.unauthenticated.retain(|c| {
-            c.upgrade()
-                .is_some_and(|c| !c.logged_in.load(Ordering::SeqCst))
-        });
-        while self.unauthenticated.len() >= RPC_MAX_UNAUTHENTICATED {
-            if let Some(oldest) = self.unauthenticated.pop_front().and_then(|c| c.upgrade()) {
-                oldest.evicted.store(true, Ordering::SeqCst);
-                oldest.waker.wake();
-            }
-        }
+        self.make_room();
         self.unauthenticated.push_back(Arc::downgrade(&clock.0));
         let deadline = Box::pin(tokio::time::sleep_until(clock.deadline()));
         let io = Connection {
@@ -214,6 +209,56 @@ impl<L: Listener> Listener for Limited<L> {
     }
 }
 
+impl<L> Limited<L> {
+    /// Pick connections to close until a new one fits under the cap. A
+    /// connection picked while silent may still have its request waiting
+    /// (its task hasn't run yet); it then keeps its place and counts again.
+    fn make_room(&mut self) {
+        // Gone, logged in, or closing whatever it says: no longer counted.
+        self.unauthenticated.retain(|c| {
+            c.upgrade().is_some_and(|c| {
+                !c.logged_in.load(Ordering::SeqCst) && c.evicted.load(Ordering::SeqCst) != CLOSE
+            })
+        });
+        let open: Vec<Arc<ClockState>> = self
+            .unauthenticated
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|c| c.evicted.load(Ordering::SeqCst) == KEPT)
+            .collect();
+        let excess = (open.len() + 1).saturating_sub(RPC_MAX_UNAUTHENTICATED);
+        if excess == 0 {
+            return;
+        }
+        // Oldest silent ones first, then the oldest that sent something but
+        // isn't being answered, then (only if every one is mid-request) the
+        // oldest of the rest.
+        let idle = |c: &&Arc<ClockState>| !c.busy.load(Ordering::SeqCst);
+        let silent = |c: &&Arc<ClockState>| !c.spoke.load(Ordering::SeqCst);
+        let order = open
+            .iter()
+            .filter(|c| idle(c) && silent(c))
+            .chain(open.iter().filter(|c| idle(c) && !silent(c)))
+            .chain(open.iter().filter(|c| !idle(c)));
+        for c in order.take(excess) {
+            let how = if c.spoke.load(Ordering::SeqCst) {
+                CLOSE
+            } else {
+                CLOSE_IF_SILENT
+            };
+            c.evicted.store(how, Ordering::SeqCst);
+            c.waker.wake();
+        }
+    }
+}
+
+/// [`ClockState::evicted`]: not picked.
+const KEPT: u8 = 0;
+/// Picked while it had sent nothing: closed if it still hasn't.
+const CLOSE_IF_SILENT: u8 = 1;
+/// Picked after it had sent something: closed unless it logs in first.
+const CLOSE: u8 = 2;
+
 /// When a connection last finished something, and whether a request on it
 /// is being answered right now. Requests see it through `ConnectInfo`.
 #[derive(Clone, Debug)]
@@ -224,8 +269,11 @@ struct ClockState {
     busy: AtomicBool,
     idle_since: Mutex<Instant>,
     logged_in: AtomicBool,
-    /// Closed to make room for a newer connection that hasn't logged in.
-    evicted: AtomicBool,
+    /// We've read at least one byte from it.
+    spoke: AtomicBool,
+    /// Picked to make room for a newer connection that hasn't logged in:
+    /// [`KEPT`], [`CLOSE_IF_SILENT`] or [`CLOSE`].
+    evicted: AtomicU8,
     waker: AtomicWaker,
 }
 
@@ -285,15 +333,29 @@ impl<Io> Connection<Io> {
     /// Until then it arms the timer, so the server hears about it even if
     /// the peer stays silent.
     fn check_idle(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
-        self.clock.0.waker.register(cx.waker());
-        if self.clock.0.evicted.load(Ordering::SeqCst) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::ConnectionAborted,
-                "too many RPC connections without a login",
-            ));
-        }
-        if self.clock.0.busy.load(Ordering::SeqCst) {
+        let state = &self.clock.0;
+        state.waker.register(cx.waker());
+        if state.busy.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        // A connection that has logged in is never closed to make room.
+        if !state.logged_in.load(Ordering::SeqCst) {
+            if state.spoke.load(Ordering::SeqCst) {
+                // Picked before we'd read anything, but its request was
+                // waiting: it keeps its place (and counts again).
+                let _ = state.evicted.compare_exchange(
+                    CLOSE_IF_SILENT,
+                    KEPT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+            if state.evicted.load(Ordering::SeqCst) != KEPT {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "too many RPC connections without a login",
+                ));
+            }
         }
         let deadline = self.clock.deadline();
         if self.deadline.deadline() != deadline {
@@ -316,7 +378,12 @@ impl<Io: AsyncRead + Unpin> AsyncRead for Connection<Io> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = &mut *self;
+        let before = buf.filled().len();
         match Pin::new(&mut this.io).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) if buf.filled().len() > before => {
+                this.clock.0.spoke.store(true, Ordering::SeqCst);
+                Poll::Ready(Ok(()))
+            }
             Poll::Pending => {
                 this.check_idle(cx)?;
                 Poll::Pending
@@ -400,6 +467,22 @@ async fn handle_status(
     axum::Json(s.node.status()).into_response()
 }
 
+/// The whole request body: 413 past [`MAX_BODY_BYTES`], 400 if it breaks
+/// off (a short body, a dropped connection).
+async fn read_body(body: Body) -> Result<Vec<u8>, StatusCode> {
+    use futures::StreamExt;
+    let mut stream = body.into_data_stream();
+    let mut read = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if read.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        read.extend_from_slice(&chunk);
+    }
+    Ok(read)
+}
+
 struct StopAfterReply {
     node: Arc<Node>,
     requested: bool,
@@ -428,10 +511,10 @@ async fn handle_rpc(
         return unauthorized();
     }
     logged_in(connection);
-    let read = axum::body::to_bytes(body, MAX_BODY_BYTES);
+    let read = read_body(body);
     let body = match tokio::time::timeout(Duration::from_secs(RPC_IDLE_SECS), read).await {
         Ok(Ok(body)) => body,
-        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Ok(Err(status)) => return status.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
     let mut stop = StopAfterReply {

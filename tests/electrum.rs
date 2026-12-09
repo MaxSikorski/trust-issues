@@ -908,11 +908,13 @@ async fn flood_with_lnd(history: bool) {
     let lnd_id = lnd_tx.compute_txid();
     // Both explorers know the transaction independently of this node.
     let (node, sources) = tight_node(0.5, 4.0).await;
+    // A running node has polled its explorers' tips: only explorers at our
+    // tip can call LND's transaction unconfirmed.
+    node.tick().await;
     if history {
-        node.tick().await;
         warm_recent_blocks(&node, &[genesis()]).await;
-        tokio::time::advance(Duration::from_secs(10)).await;
     }
+    tokio::time::advance(Duration::from_secs(10)).await;
     for source in &sources {
         if history {
             for tag in 1..=12 {

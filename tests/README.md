@@ -22,7 +22,7 @@ Run the wallet setup checks separately from Cargo.
 | the_demo_ends_not_synced_with_a_critical_tip_alarm | The last scene drops "synced" and raises the critical tip alarm |
 | the_demo_events_serialize_for_the_browser | The events become the JSON the web page reads |
 
-## service.rs: running as a service (6)
+## service.rs: running as a service (7)
 | Test | Checks |
 |---|---|
 | health_needs_no_login_and_says_only_up_and_synced | `/health` answers without a login with only up/ready/synced; `/status` still needs it; a source down 5+ minutes drops "synced" |
@@ -31,6 +31,7 @@ Run the wallet setup checks separately from Cargo.
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
 | systemd_hears_ready_only_once_the_checkpoint_is_agreed | No `READY=1` before the checkpoint is agreed. While starting and making progress, asks systemd for 90 s more every 30 s; stops asking once progress is older than the stall limit; the wait ends at the next check after the node is ready |
+| a_start_that_never_agrees_stops_holding_up_boot | With every explorer failing (each failed poll still counts as progress), six hours of polls a minute apart: the wait gives up at 30 minutes and no more start-up time is asked for after that, so boot isn't held up forever |
 
 ## chain_rules.rs: the header chain (98)
 | Test | Checks |
@@ -662,4 +663,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 565 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 566 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

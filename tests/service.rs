@@ -192,3 +192,61 @@ async fn systemd_hears_ready_only_once_the_checkpoint_is_agreed() {
         "READY=1 is the caller's to send"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_never_agrees_stops_holding_up_boot() {
+    // Tor still bootstrapping or every explorer down: each poll fails, but a
+    // failed poll still counts as progress. Units ordered after us (and the
+    // boot target that wants us) must not wait for that forever.
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::time::Instant;
+    use trust_issues::node::{ManualClock, Node};
+    use trust_issues::source::Source;
+    let blocks = build_chain(2, 1);
+    let (a, b) = (
+        FakeSource::honest("a", &blocks),
+        FakeSource::honest("b", &blocks),
+    );
+    for s in [&a, &b] {
+        s.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+    }
+    let sources: Vec<Arc<dyn Source>> = vec![a, b];
+    let clock = Arc::new(ManualClock::new(u64::from(blocks[2].header.time) + 60));
+    // A checkpoint above genesis, so starting needs the sources.
+    let node = Arc::new(Node::new(
+        settings(Some((1, blocks[1].block_hash()))),
+        sources,
+        clock.clone(),
+    ));
+    let start = Instant::now();
+    let sent = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let waiter = tokio::spawn({
+        let (node, sent) = (node.clone(), sent.clone());
+        async move {
+            systemd::wait_until_ready(&node, 60, |_| {
+                sent.lock().unwrap().push(start.elapsed().as_secs());
+                true
+            })
+            .await
+        }
+    });
+
+    // Six hours of polls, a minute apart, all failing.
+    for _ in 0..6 * 60 {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        clock.advance(60);
+        node.tick().await;
+    }
+    assert!(!node.is_ready());
+    assert!(waiter.is_finished(), "the wait gives up");
+    // It kept asking for more time up to the ceiling, and not after it.
+    let ceiling = systemd::START_CEILING_SECS;
+    assert_eq!(ceiling, 30 * 60);
+    let asked = sent.lock().unwrap().clone();
+    assert!(
+        asked.last().is_some_and(|&at| at >= ceiling - 60),
+        "{asked:?}"
+    );
+    assert!(asked.iter().all(|&at| at < ceiling), "{asked:?}");
+}

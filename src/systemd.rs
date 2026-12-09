@@ -8,7 +8,9 @@
 //!   checkpoint with its sources ([`wait_until_ready`]), so units ordered
 //!   after us (LND, Core Lightning) don't start talking to us too early.
 //!   Until then most calls answer -28 ("warming up"), and both quit on a
-//!   backend that keeps saying that.
+//!   backend that keeps saying that. We wait [`START_CEILING_SECS`] at most:
+//!   then we say ready anyway, so a boot that waits on us still finishes
+//!   while Tor or the explorers are down.
 //! - `EXTEND_TIMEOUT_USEC=...` while we wait for that, so a slow first start
 //!   over Tor isn't killed by `TimeoutStartSec=`, but only while the node is
 //!   making progress: a start that hangs still times out.
@@ -118,16 +120,25 @@ pub fn should_ping(seconds_since_progress: u64, poll_interval_secs: u64) -> bool
 const START_EXTENSION: &str = "EXTEND_TIMEOUT_USEC=90000000";
 const START_EXTENSION_EVERY_SECS: u32 = 30;
 
+/// The longest we hold back `READY=1`. A failed poll still counts as
+/// progress (explorers down isn't a hang), so without a ceiling a start
+/// with Tor or every explorer down would keep the unit "activating", and
+/// the boot target that wants it waiting, forever.
+pub const START_CEILING_SECS: u64 = 30 * 60;
+
 /// Wait, checking every second, until the node has agreed a checkpoint with
-/// its sources; the caller sends `READY=1` then. Meanwhile `send` asks
-/// systemd for more start-up time while the node is making progress.
+/// its sources, or for [`START_CEILING_SECS`] at most; the caller sends
+/// `READY=1` then. Meanwhile `send` asks systemd for more start-up time
+/// while the node is making progress.
 pub async fn wait_until_ready(
     node: &Node,
     poll_interval_secs: u64,
     mut send: impl FnMut(&str) -> bool,
 ) {
+    let started = tokio::time::Instant::now();
+    let ceiling = Duration::from_secs(START_CEILING_SECS);
     let mut checks: u32 = 0;
-    while !node.is_ready() {
+    while !node.is_ready() && started.elapsed() < ceiling {
         if checks.is_multiple_of(START_EXTENSION_EVERY_SECS)
             && should_ping(node.seconds_since_progress(), poll_interval_secs)
         {

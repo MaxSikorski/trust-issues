@@ -816,12 +816,22 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    // Ready for Lightning once the checkpoint is agreed, not when the port opens.
+    // Ready for Lightning once the checkpoint is agreed (or after 30 minutes
+    // at most), not when the port opens.
     let starting = node.clone();
     let (bind, poll_secs) = (cfg.rpc_bind, cfg.poll_interval_secs);
     tokio::spawn(async move {
         systemd::wait_until_ready(&starting, poll_secs, systemd::notify).await;
-        systemd::ready(&format!("listening on {bind}, {}", status_line(&starting)));
+        let state = if starting.is_ready() {
+            status_line(&starting)
+        } else {
+            warn!(
+                minutes = systemd::START_CEILING_SECS / 60,
+                "the sources haven't agreed a checkpoint yet; telling systemd we're ready anyway so the boot can finish. Calls answer \"warming up\" until they agree"
+            );
+            "still waiting for the sources to agree a checkpoint".into()
+        };
+        systemd::ready(&format!("listening on {bind}, {state}"));
     });
     let shutdown_node = node.clone();
     trust_issues::rpc::serve(listener, app, async move {

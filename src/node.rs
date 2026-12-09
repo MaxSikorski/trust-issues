@@ -55,9 +55,22 @@ const SHORT_WALK: usize = 6;
 /// puts the source on cooldown. Longer waits resume on the next eligible poll.
 const CATCH_UP_COOLDOWN_WAIT_MAX: Duration = Duration::from_secs(10);
 const MAX_STORED_STEPS: usize = 8;
-/// How many headers below the checkpoint each round's walk back proves at
-/// most (see [`Node::walk_back`]): 2015 take about 32 rounds.
+/// How many answered requests each round's walk back below the checkpoint
+/// makes at most (see [`Node::walk_back`]). One header per request, 2015
+/// take about 32 rounds; a source that lists 10 at a time proves up to 640
+/// a round with the same number of requests.
 pub const WALK_BACK_PER_TICK: usize = 64;
+/// The most headers the walk takes from one bulk answer (see
+/// [`Node::walk_bulk`]); Esplora lists 10.
+#[cfg(feature = "signet-check")]
+const WALK_BULK_MAX: usize = 100;
+/// How long a source whose bulk answer was missing or didn't link in full
+/// gets asked for single walk headers only; it doubles with each miss in a
+/// row, up to [`BULK_RETRY_MAX`].
+#[cfg(feature = "signet-check")]
+const BULK_RETRY_FIRST: Duration = Duration::from_secs(60 * 60);
+#[cfg(feature = "signet-check")]
+const BULK_RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long one round's walk back from the checkpoint may take, whatever
 /// the sources do. It runs before the fee refresh in the same
 /// round, so a slow source must not hold that up. 20 s keeps a round well
@@ -322,6 +335,12 @@ struct SourceState {
     walk_misses: u32,
     #[cfg_attr(not(feature = "signet-check"), allow(dead_code))]
     walk_retry_at: Option<Instant>,
+    /// Bulk walk answers it didn't have or that didn't link in full, in a
+    /// row, and when it may be asked for one again (see [`Node::walk_bulk`]).
+    #[cfg_attr(not(feature = "signet-check"), allow(dead_code))]
+    bulk_misses: u32,
+    #[cfg_attr(not(feature = "signet-check"), allow(dead_code))]
+    bulk_retry_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -1201,6 +1220,8 @@ impl Node {
                     walk_took: None,
                     walk_misses: 0,
                     walk_retry_at: None,
+                    bulk_misses: 0,
+                    bulk_retry_at: None,
                 }),
             })
             .collect();
@@ -3255,12 +3276,14 @@ impl Node {
         st.follows_us = false;
     }
 
-    /// Walk back from the checkpoint by up to `max` headers (see
+    /// Walk back from the checkpoint by up to `max` answered requests (see
     /// [`HeaderChain::walk_back_next_deep`]). Each header is fetched by its
     /// hash, through [`Node::call`] and so the sources' budgets, from the
     /// first usable source (rotating) that has it, and proven by hashing
     /// it: one honest source is enough, and a source serving a header with
-    /// another hash is marked bad (the next one is asked). Genesis is
+    /// another hash is marked bad (the next one is asked). A source that
+    /// lists blocks gives up to 10 a request instead, each proven the same
+    /// way (see [`Node::walk_bulk`]). Genesis is
     /// known here and never fetched. If no source has the next header
     /// right now, the walk stops and picks up there next round.
     ///
@@ -3289,27 +3312,16 @@ impl Node {
         };
         let limit = *lock(&self.walk_limit);
         let deadline = Instant::now() + limit;
+        // Answered requests, not headers: one answer can prove a run.
         let mut proved = 0;
         for _ in 0..max {
             let Some((height, hash)) = self.read_chain().walk_back_next() else {
                 break;
             };
-            let header = if height == 0 {
-                bitcoin::constants::genesis_block(self.settings.network).header
-            } else {
-                let Some(h) = self.walk_header(height, hash, deadline).await else {
-                    break;
-                };
-                h
+            let Some(run) = self.walk_run(height, hash, deadline).await else {
+                break;
             };
-            // Checked again under the lock: the chain may have been
-            // replaced meanwhile (then nobody is at fault).
-            let added = self
-                .chain
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .add_walked(header);
-            if let Err(why) = added {
+            if let Err((height, why)) = self.add_walked_run(height, &run, false) {
                 warn!(height, error = %why, "walk back from the checkpoint stopped");
                 break;
             }
@@ -3322,7 +3334,7 @@ impl Node {
         } else if proved == 0 {
             (limit * 2).min(WALK_BACK_ROUND_LIMIT_MAX)
         } else if proved == 1 {
-            // Just enough time for one header: keep it, or a steady slow
+            // Just enough time for one answer: keep it, or a steady slow
             // source would lose every other round.
             limit
         } else {
@@ -3362,40 +3374,80 @@ impl Node {
             let Some((height, hash)) = self.read_chain().walk_back_next_deep() else {
                 break;
             };
-            let header = if height == 0 {
-                bitcoin::constants::genesis_block(self.settings.network).header
-            } else {
-                let Some(h) = self.walk_header(height, hash, deadline).await else {
-                    break;
-                };
-                h
+            let Some(run) = self.walk_run(height, hash, deadline).await else {
+                break;
             };
-            let added = self
-                .chain
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .add_walked(header);
-            if let Err(why) = added {
+            if let Err((height, why)) = self.add_walked_run(height, &run, true) {
                 warn!(height, error = %why, "walk back for wallet headers stopped");
                 break;
             }
         }
     }
 
-    /// The walk-back header at `height`, which must hash to `hash`, from
-    /// the first source that has it, fastest last time first; `None` if
-    /// nobody has it now or `deadline` passes (see [`Node::walk_back`]).
+    /// The walk-back header at `height`, which must hash to `hash`, and as
+    /// many below it as one source's bulk answer proves, newest first (see
+    /// [`Node::walk_bulk`]); otherwise just that header (see
+    /// [`Node::walk_header`]). Genesis is known here and never fetched.
     #[cfg(feature = "signet-check")]
-    async fn walk_header(&self, height: u32, hash: BlockHash, deadline: Instant) -> Option<Header> {
-        use futures::future::{Either, select};
+    async fn walk_run(
+        &self,
+        height: u32,
+        hash: BlockHash,
+        deadline: Instant,
+    ) -> Option<Vec<Header>> {
+        if height == 0 {
+            let genesis = bitcoin::constants::genesis_block(self.settings.network);
+            return Some(vec![genesis.header]);
+        }
+        // One turn of the rotation a step, whichever way it's fetched.
+        let rotated = self.rotated();
+        if let Some(run) = self.walk_bulk(height, hash, deadline, &rotated).await {
+            return Some(run);
+        }
+        self.walk_header(height, hash, deadline, &rotated)
+            .await
+            .map(|h| vec![h])
+    }
+
+    /// Add a run from [`Node::walk_run`], its first header at `height`.
+    /// Each later one is added only while the walk still asks for exactly
+    /// it: partway through a run the floor may be reached or saved headers
+    /// spliced in, and the rest isn't needed. On a refusal, its height and why.
+    #[cfg(feature = "signet-check")]
+    fn add_walked_run(&self, height: u32, run: &[Header], deep: bool) -> Result<(), (u32, String)> {
+        let mut chain = self.chain.write().unwrap_or_else(|e| e.into_inner());
+        for (k, header) in run.iter().enumerate() {
+            let at = height - k as u32;
+            if k > 0 {
+                let wanted = if deep {
+                    chain.walk_back_next_deep()
+                } else {
+                    chain.walk_back_next()
+                };
+                if wanted != Some((at, header.block_hash())) {
+                    break;
+                }
+            }
+            // Checked again under the lock: the chain may have been
+            // replaced meanwhile (then nobody is at fault).
+            chain.add_walked(*header).map_err(|why| (at, why))?;
+        }
+        Ok(())
+    }
+
+    /// The `rotated` sources that may be asked for a walk request now,
+    /// fastest last time first; with `bulk`, only those not held back from
+    /// bulk answers.
+    #[cfg(feature = "signet-check")]
+    fn walk_order(&self, rotated: &[usize], bulk: bool) -> Vec<usize> {
         let now = Instant::now();
-        let mut order: Vec<usize> = self
-            .rotated()
-            .into_iter()
+        let mut order: Vec<usize> = rotated
+            .iter()
+            .copied()
             .filter(|&i| {
-                lock(&self.sources[i].state)
-                    .walk_retry_at
-                    .is_none_or(|t| t <= now)
+                let st = lock(&self.sources[i].state);
+                st.walk_retry_at.is_none_or(|t| t <= now)
+                    && !(bulk && st.bulk_retry_at.is_some_and(|t| t > now))
             })
             .collect();
         // Not asked yet counts as fastest, so every source gets measured.
@@ -3406,40 +3458,185 @@ impl Node {
             let st = lock(&self.sources[i].state);
             (st.walk_misses, st.walk_took.unwrap_or_default())
         });
-        for i in order {
-            let started = Instant::now();
-            let left = deadline.saturating_duration_since(started);
-            if left.is_zero() {
-                return None;
+        order
+    }
+
+    /// One walk request to source `i` through [`Node::call`]. `None` if
+    /// `deadline` has already passed; otherwise the answer (`None` if the
+    /// deadline came first) and how long the source took, timed inside the
+    /// request so a wait for the source's own budget doesn't count.
+    #[cfg(feature = "signet-check")]
+    async fn walk_call<T, F, Fut>(
+        &self,
+        i: usize,
+        deadline: Instant,
+        f: F,
+    ) -> Option<(Option<Result<T, SourceError>>, Duration)>
+    where
+        F: FnOnce(Arc<dyn Source>) -> Fut,
+        Fut: Future<Output = Result<T, SourceError>>,
+    {
+        use futures::future::{Either, select};
+        let started = Instant::now();
+        let left = deadline.saturating_duration_since(started);
+        if left.is_zero() {
+            return None;
+        }
+        let took_ms = AtomicU64::new(u64::MAX);
+        let took = &took_ms;
+        let fetch = self.call(i, move |s| async move {
+            let t = Instant::now();
+            let r = f(s).await;
+            let ms = Instant::now().saturating_duration_since(t).as_millis();
+            took.store(ms as u64, Ordering::Relaxed);
+            r
+        });
+        let answer = if crate::time::has_timer() {
+            match select(
+                std::pin::pin!(fetch),
+                std::pin::pin!(crate::time::sleep(left)),
+            )
+            .await
+            {
+                Either::Left((r, _)) => Some(r),
+                Either::Right(_) => None,
             }
-            // Timed inside the request, so a wait for the source's own
-            // budget doesn't count against it.
-            let took_ms = AtomicU64::new(u64::MAX);
-            let took = &took_ms;
-            let fetch = self.call(i, move |s| async move {
-                let t = Instant::now();
-                let r = s.header(hash).await;
-                let ms = Instant::now().saturating_duration_since(t).as_millis();
-                took.store(ms as u64, Ordering::Relaxed);
-                r
-            });
-            let answer = if crate::time::has_timer() {
-                match select(
-                    std::pin::pin!(fetch),
-                    std::pin::pin!(crate::time::sleep(left)),
-                )
-                .await
-                {
-                    Either::Left((r, _)) => Some(r),
-                    Either::Right(_) => None,
+        } else {
+            Some(fetch.await)
+        };
+        let took = match took_ms.load(Ordering::Relaxed) {
+            u64::MAX => Instant::now().saturating_duration_since(started),
+            ms => Duration::from_millis(ms),
+        };
+        Some((answer, took))
+    }
+
+    /// No blame, but not first in line for walk headers again until a
+    /// backoff runs out (see [`Node::walk_header`]).
+    #[cfg(feature = "signet-check")]
+    fn walk_miss(&self, st: &mut SourceState) {
+        st.walk_misses += 1;
+        let wait = backoff(st.walk_misses, (self.settings.jitter)());
+        st.walk_retry_at = Some(Instant::now() + wait);
+    }
+
+    /// The walk-back header at `height` and the ones below it from one
+    /// source's list of blocks (Esplora's `/blocks/{height}`, 10 a request):
+    /// the longest run that starts with `hash` and goes down one height at
+    /// a time, each header hashing to the parent its child names. That's
+    /// the same proof as for one header, and every header still goes
+    /// through [`HeaderChain::add_walked`].
+    ///
+    /// Asked by height, a list from another chain proves no lie, so nobody
+    /// is blamed here: the header by hash (see [`Node::walk_header`]) is
+    /// where a lie shows. A source with no such list, or whose list doesn't
+    /// link in full, is asked for single headers only for an hour, doubling
+    /// to a day; a source that's down or slowing us down backs off as for a
+    /// single header.
+    #[cfg(feature = "signet-check")]
+    async fn walk_bulk(
+        &self,
+        height: u32,
+        hash: BlockHash,
+        deadline: Instant,
+        rotated: &[usize],
+    ) -> Option<Vec<Header>> {
+        for i in self.walk_order(rotated, true) {
+            let (answer, took) = self
+                .walk_call(i, deadline, move |s| async move {
+                    s.headers_down_from(height, WALK_BULK_MAX).await
+                })
+                .await?;
+            let mut st = lock(&self.sources[i].state);
+            let list = match answer {
+                // Out of time for this round; the next one goes on.
+                None => {
+                    st.walk_took = Some(took);
+                    return None;
                 }
+                Some(Ok(list)) => {
+                    st.walk_took = Some(took);
+                    list
+                }
+                Some(Err(SourceError::Cooling)) => continue,
+                Some(Err(
+                    SourceError::NotFound
+                    | SourceError::Invalid(_)
+                    | SourceError::Http {
+                        status: 400..=499, ..
+                    },
+                )) => {
+                    Self::bulk_miss(&mut st);
+                    continue;
+                }
+                Some(Err(_)) => {
+                    self.walk_miss(&mut st);
+                    continue;
+                }
+            };
+            let run = Self::linked_run(height, hash, &list);
+            if run.is_empty() || run.len() < list.len() {
+                Self::bulk_miss(&mut st);
             } else {
-                Some(fetch.await)
+                st.bulk_misses = 0;
+                st.bulk_retry_at = None;
+                st.walk_misses = 0;
+                st.walk_retry_at = None;
+            }
+            if !run.is_empty() {
+                return Some(run);
+            }
+        }
+        None
+    }
+
+    /// The longest run of `list` that starts at `height` with a header
+    /// hashing to `hash`, then goes down one height at a time, each header
+    /// hashing to the parent the one before it names.
+    #[cfg(feature = "signet-check")]
+    fn linked_run(height: u32, hash: BlockHash, list: &[(u32, Header)]) -> Vec<Header> {
+        let mut want = (height, hash);
+        let mut run = Vec::new();
+        for &(at, header) in list {
+            if (at, header.block_hash()) != want {
+                break;
+            }
+            run.push(header);
+            let Some(below) = at.checked_sub(1) else {
+                break;
             };
-            let took = match took_ms.load(Ordering::Relaxed) {
-                u64::MAX => Instant::now().saturating_duration_since(started),
-                ms => Duration::from_millis(ms),
-            };
+            want = (below, header.prev_blockhash);
+        }
+        run
+    }
+
+    /// Single walk headers only from this source for an hour, doubling to
+    /// a day (see [`Node::walk_bulk`]).
+    #[cfg(feature = "signet-check")]
+    fn bulk_miss(st: &mut SourceState) {
+        st.bulk_misses += 1;
+        let wait = BULK_RETRY_FIRST
+            .saturating_mul(1 << (st.bulk_misses - 1).min(5))
+            .min(BULK_RETRY_MAX);
+        st.bulk_retry_at = Some(Instant::now() + wait);
+    }
+
+    /// The walk-back header at `height`, which must hash to `hash`, from
+    /// the first of the `rotated` sources that has it, fastest last time
+    /// first; `None` if nobody has it now or `deadline` passes (see
+    /// [`Node::walk_back`]).
+    #[cfg(feature = "signet-check")]
+    async fn walk_header(
+        &self,
+        height: u32,
+        hash: BlockHash,
+        deadline: Instant,
+        rotated: &[usize],
+    ) -> Option<Header> {
+        for i in self.walk_order(rotated, false) {
+            let (answer, took) = self
+                .walk_call(i, deadline, move |s| async move { s.header(hash).await })
+                .await?;
             let mut st = lock(&self.sources[i].state);
             // A local cooldown sent nothing, so it measured nothing.
             if !matches!(answer, Some(Err(SourceError::Cooling))) {
@@ -3468,11 +3665,7 @@ impl Node {
                 // keep pushing a slow honest source past the round's limit.
                 // Nothing was sent: not a miss.
                 Some(Err(SourceError::Cooling)) => {}
-                Some(Err(_)) => {
-                    st.walk_misses += 1;
-                    let wait = backoff(st.walk_misses, (self.settings.jitter)());
-                    st.walk_retry_at = Some(Instant::now() + wait);
-                }
+                Some(Err(_)) => self.walk_miss(&mut st),
             }
         }
         None

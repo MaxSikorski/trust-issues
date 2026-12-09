@@ -458,7 +458,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_changed_cookie_path_is_left_for_reuse | If the path changes after the inode check, the replacement cookie survives. |
 | the_state_file_is_private_and_replaced_in_one_step | `state.bin` is written at 0600 through `state.bin.tmp` (a leftover is replaced) and swapped in whole |
 
-## src/esplora.rs: unit tests (5)
+## src/esplora.rs: unit tests (9)
 
 | Test | Checks |
 |---|---|
@@ -467,6 +467,30 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | retry_after_dates_and_malformed_headers_on_503_and_429 | Both statuses use the deadline in an HTTP date. A malformed header requests the default backoff. |
 | only_successful_body_bytes_mark_a_block_started_and_cancelled_bytes_count | A loopback 404 leaves the progress flag clear. The first body chunk of a 200 sets it, and cancelling the download retains its byte count. |
 | a_chunked_answer_is_cut_off_at_the_limit_while_streaming | A loopback HTTP server streams 64 MiB chunked with no length: refused as too large, and reading stops within one 64 KiB chunk past 8 MiB (counted on our side) |
+| a_block_list_rebuilds_each_header_byte_for_byte | A `/blocks/{height}` list written the way electrs writes it (extra fields included, a version with the top bit set as 3758096384, genesis with a null parent) rebuilds every 80-byte header exactly |
+| a_block_list_with_anything_wrong_is_refused_whole | Unknown fields are ignored. Refused whole: `bits` as a float or as hex, a negative or 33-bit version, no nonce, a merkle root or id that isn't hex, a changed field, another block's id, heights going up, skipped, repeated or off by one, no parent above genesis, an empty list, not a list, a list not starting at the height asked for, more blocks than allowed |
+| the_block_list_is_asked_for_by_height_and_cut_to_what_we_want | A loopback server sees `GET /blocks/12`; a list of 10 is cut to the 4 asked for |
+| an_oversized_block_list_is_cut_off_at_its_own_limit | A loopback server streams a chunked list with no length: refused as too large, and reading stops within one 16 KiB chunk past 256 KiB, far below the 8 MiB allowed for a block |
+
+## header_walk.rs: ten headers a request for the walk below the checkpoint (14)
+Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or have no list. Every walked header is checked against the real chain.
+
+| Test | Checks |
+|---|---|
+| a_round_proves_ten_times_the_headers_for_the_same_requests | One round of the wallet walk: one header a request proves 64 with 64 header requests (after one list request that finds no list); ten a request proves 640 with 64 list requests and no header requests; two more rounds reach genesis; nobody blamed |
+| the_walk_stops_at_its_floor_partway_through_a_list | From 39 down to a floor of 25: two lists, the second used only down to 25 and nothing below it |
+| the_required_walk_uses_lists_and_stops_where_the_rules_do | Regtest retargeting every 16: from a checkpoint at 31 the required walk proves 30 down to 16 with two lists and stops there |
+| a_list_with_a_changed_field_is_kept_only_up_to_it | A changed nonce or time at entry 3 or 6: exactly the entries before it are kept, the rest come one by one from the same source, nobody blamed, no list asked again for an hour (then asked again) |
+| a_list_in_the_wrong_order_is_kept_only_up_to_the_swap | Two entries swapped: the ones before are kept; a reversed list gives nothing and the step falls back to one header by hash |
+| a_list_with_a_gap_is_kept_only_up_to_it | A missing entry: only the ones before the gap are kept |
+| a_list_from_another_chain_gives_nothing_and_falls_back | A first entry that doesn't hash to the parent our lowest header names, or a valid run starting one block too low: nothing kept, one header by hash instead |
+| a_list_with_wrong_heights_is_kept_only_up_to_them | A wrong claimed height at entry 0 or 7: kept up to it |
+| an_unusable_list_falls_back_without_blame | A list answered as invalid, HTTP 400 or not found: the walk goes on one header at a time from the same source, nobody blamed |
+| a_list_that_fails_in_transit_backs_off_like_a_single_header | A transport error on a list backs the source off like a failed single header (nothing walked that round from the only source); a minute later lists prove all 200 with 20 more requests |
+| a_source_without_lists_falls_back_and_is_asked_again_after_an_hour | No list endpoint: asked once, then single headers only; asked again after an hour, then after two more hours |
+| another_source_lists_when_the_first_has_no_list | With one source without lists and one with: 640 headers a round, all from the one with lists |
+| a_lie_by_hash_after_a_bad_list_is_still_caught | A source whose list doesn't link and whose header by hash is from another chain is marked bad on the single path; the walk goes on from the honest source |
+| a_linked_header_from_a_list_still_needs_valid_pow | Block 5 misses its target although its children name it: the walk proves 19 down to 6 from two lists and stops at 5 |
 
 ## src/node.rs: unit tests (3, plus 1 in the browser build)
 | Test | Checks |
@@ -650,4 +674,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 553 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 571 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

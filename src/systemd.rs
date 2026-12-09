@@ -128,7 +128,7 @@ pub async fn wait_until_ready(
 ) {
     let mut checks: u32 = 0;
     while !node.is_ready() {
-        if checks % START_EXTENSION_EVERY_SECS == 0
+        if checks.is_multiple_of(START_EXTENSION_EVERY_SECS)
             && should_ping(node.seconds_since_progress(), poll_interval_secs)
         {
             send(START_EXTENSION);

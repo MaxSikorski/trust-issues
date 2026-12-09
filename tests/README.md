@@ -421,7 +421,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_missing_login_is_refused_before_the_body_is_read | A stalled 2 MB body without a login gets 401 at once (paused clock) |
 | idle_and_trickling_connections_are_closed_after_30_seconds | Over in-memory pipes with `rpc::serve`: a head trickled one line every 10 s is closed at 30 s; a kept-alive connection can send again at 29 s and is closed 30 s after its last answer |
 | a_slow_body_gets_408_but_a_slow_answer_is_not_cut | A logged-in client that stalls its body gets 408 at 30 s; a 40-second broadcast still gets its txid |
-| connections_beyond_the_cap_wait_for_a_free_slot | With 63 idle connections the 64th answers at once; the 65th waits and is answered at 30 s, when the idle ones close |
+| silent_connections_cannot_lock_a_logged_in_client_out | 264 connections that never send anything don't hold up LND: a new logged-in connection and one already open both answer at once (paused clock). The oldest silent connections are closed to make room; the newest 63 stay open |
 
 ## saved_state.rs: restarts (24)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.

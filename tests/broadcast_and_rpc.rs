@@ -4421,31 +4421,50 @@ async fn a_slow_body_gets_408_but_a_slow_answer_is_not_cut() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn connections_beyond_the_cap_wait_for_a_free_slot() {
-    use tokio::io::AsyncWriteExt;
+async fn silent_connections_cannot_lock_a_logged_in_client_out() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::Instant;
-    use trust_issues::rpc::{RPC_IDLE_SECS, RPC_MAX_CONNECTIONS};
+    use trust_issues::rpc::RPC_MAX_UNAUTHENTICATED;
     let blocks = build_chain(2, 1);
     let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
     let server = PipeServer::start(node);
     let start = Instant::now();
-    let idle: Vec<_> = (0..RPC_MAX_CONNECTIONS - 1)
-        .map(|_| server.connect())
-        .collect();
-    // The last free slot answers at once.
-    let mut conn = server.connect();
-    conn.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+    // LND logs in on a kept-alive connection.
+    let mut lnd = server.connect();
+    lnd.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
         .await
         .unwrap();
-    assert_eq!(http_reply(&mut conn).await.unwrap().0, 200);
-    assert_eq!(start.elapsed().as_secs(), 0);
-    // One more waits until the idle ones are closed.
-    let mut extra = server.connect();
-    extra
+    assert_eq!(http_reply(&mut lnd).await.unwrap().0, 200);
+    // Anyone who can reach the port opens far more connections than the cap
+    // and sends nothing.
+    let mut silent: Vec<_> = (0..RPC_MAX_UNAUTHENTICATED + 200)
+        .map(|_| server.connect())
+        .collect();
+    // A new connection from LND is still answered at once, not after the
+    // silent ones time out.
+    let mut fresh = server.connect();
+    fresh
         .write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
         .await
         .unwrap();
-    assert_eq!(http_reply(&mut extra).await.unwrap().0, 200);
-    assert_eq!(start.elapsed().as_secs(), RPC_IDLE_SECS);
-    drop((idle, conn));
+    let reply = tokio::time::timeout(Duration::from_secs(5), http_reply(&mut fresh))
+        .await
+        .expect("a logged-in client must not queue behind silent sockets");
+    assert_eq!(reply.unwrap().0, 200);
+    // So is the connection it already had open.
+    lnd.write_all(http_post(COUNT_CALL, COUNT_CALL.len()).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(http_reply(&mut lnd).await.unwrap().0, 200);
+    assert_eq!(start.elapsed().as_secs(), 0);
+    // The oldest silent connections made room; the newest are still open.
+    let mut buf = [0u8; 16];
+    assert!(matches!(silent[0].read(&mut buf).await, Ok(0) | Err(_)));
+    let newest = silent.last_mut().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), newest.read(&mut buf))
+            .await
+            .is_err(),
+        "still open"
+    );
 }

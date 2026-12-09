@@ -2,19 +2,20 @@
 //! `bcli` and the platforms' sync screens call.
 //! No wallet calls exist at all.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::connect_info::Connected;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Extension, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -27,9 +28,9 @@ use bitcoin::consensus::encode::{deserialize, serialize};
 use bitcoin::hashes::{Hash, cmp::fixed_time_eq, sha256};
 use bitcoin::hex::DisplayHex;
 use bitcoin::{Address, Block, BlockHash, Network, Transaction, Txid};
+use futures::task::AtomicWaker;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, Sleep};
 use tracing::{debug, warn};
 
@@ -137,9 +138,11 @@ pub fn router_with_peer_networks(
 /// broadcast can take a minute) is never cut.
 pub const RPC_IDLE_SECS: u64 = 30;
 
-/// Connections served at once. More wait to be accepted until one closes.
-/// LND, Core Lightning and LDK use a handful at most.
-pub const RPC_MAX_CONNECTIONS: usize = 64;
+/// Connections kept open that haven't logged in yet. Every connection is
+/// accepted, and a new one closes the oldest of these, so sockets that never
+/// log in can't keep LND out (bitcoind accepts every connection too).
+/// Logged-in connections don't count; the idle timeout closes them.
+pub const RPC_MAX_UNAUTHENTICATED: usize = 64;
 
 /// The largest request body read (axum's own default limit).
 const MAX_BODY_BYTES: usize = 2 << 20;
@@ -156,7 +159,7 @@ where
 {
     let listener = Limited {
         inner: listener,
-        slots: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
+        unauthenticated: VecDeque::new(),
     };
     axum::serve(
         listener,
@@ -166,10 +169,11 @@ where
     .await
 }
 
-/// A listener that holds one of [`RPC_MAX_CONNECTIONS`] slots per connection.
+/// A listener that keeps at most [`RPC_MAX_UNAUTHENTICATED`] connections
+/// that haven't logged in, oldest first.
 struct Limited<L> {
     inner: L,
-    slots: Arc<Semaphore>,
+    unauthenticated: VecDeque<Weak<ClockState>>,
 }
 
 impl<L: Listener> Listener for Limited<L> {
@@ -177,23 +181,30 @@ impl<L: Listener> Listener for Limited<L> {
     type Addr = L::Addr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let slot = self
-            .slots
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("the semaphore is never closed");
         let (io, addr) = self.inner.accept().await;
         let clock = ConnectionClock(Arc::new(ClockState {
             busy: AtomicBool::new(false),
             idle_since: Mutex::new(Instant::now()),
+            logged_in: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
+            waker: AtomicWaker::new(),
         }));
+        self.unauthenticated.retain(|c| {
+            c.upgrade()
+                .is_some_and(|c| !c.logged_in.load(Ordering::SeqCst))
+        });
+        while self.unauthenticated.len() >= RPC_MAX_UNAUTHENTICATED {
+            if let Some(oldest) = self.unauthenticated.pop_front().and_then(|c| c.upgrade()) {
+                oldest.evicted.store(true, Ordering::SeqCst);
+                oldest.waker.wake();
+            }
+        }
+        self.unauthenticated.push_back(Arc::downgrade(&clock.0));
         let deadline = Box::pin(tokio::time::sleep_until(clock.deadline()));
         let io = Connection {
             io,
             clock,
             deadline,
-            _slot: slot,
         };
         (io, addr)
     }
@@ -212,9 +223,17 @@ struct ConnectionClock(Arc<ClockState>);
 struct ClockState {
     busy: AtomicBool,
     idle_since: Mutex<Instant>,
+    logged_in: AtomicBool,
+    /// Closed to make room for a newer connection that hasn't logged in.
+    evicted: AtomicBool,
+    waker: AtomicWaker,
 }
 
 impl ConnectionClock {
+    fn log_in(&self) {
+        self.0.logged_in.store(true, Ordering::SeqCst);
+    }
+
     fn touch(&self) {
         *self.0.idle_since.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
@@ -259,13 +278,20 @@ struct Connection<Io> {
     io: Io,
     clock: ConnectionClock,
     deadline: Pin<Box<Sleep>>,
-    _slot: OwnedSemaphorePermit,
 }
 
 impl<Io> Connection<Io> {
-    /// An error once an idle connection's time is up. Until then it arms the
-    /// timer, so the server hears about it even if the peer stays silent.
+    /// An error once an idle connection's time is up, or once it's evicted.
+    /// Until then it arms the timer, so the server hears about it even if
+    /// the peer stays silent.
     fn check_idle(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
+        self.clock.0.waker.register(cx.waker());
+        if self.clock.0.evicted.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "too many RPC connections without a login",
+            ));
+        }
         if self.clock.0.busy.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -352,10 +378,25 @@ async fn handle_health(State(s): State<AppState>) -> Response {
     .into_response()
 }
 
-async fn handle_status(State(s): State<AppState>, headers: HeaderMap) -> Response {
+/// The connection a request came in on; absent when the router is called
+/// without [`serve`] (as in tests).
+type ThisConnection = Option<Extension<ConnectInfo<ConnectionClock>>>;
+
+fn logged_in(connection: ThisConnection) {
+    if let Some(Extension(ConnectInfo(clock))) = connection {
+        clock.log_in();
+    }
+}
+
+async fn handle_status(
+    State(s): State<AppState>,
+    connection: ThisConnection,
+    headers: HeaderMap,
+) -> Response {
     if !basic_credentials(&headers).is_some_and(|pair| s.auth.allows(&pair)) {
         return unauthorized();
     }
+    logged_in(connection);
     axum::Json(s.node.status()).into_response()
 }
 
@@ -372,7 +413,12 @@ impl Drop for StopAfterReply {
     }
 }
 
-async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+async fn handle_rpc(
+    State(s): State<AppState>,
+    connection: ThisConnection,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     // The login is in the headers: check it before reading any of the body.
     let Some(pair) = basic_credentials(&headers) else {
         return unauthorized();
@@ -381,6 +427,7 @@ async fn handle_rpc(State(s): State<AppState>, headers: HeaderMap, body: Body) -
         s.node.record_rpc_login_failure();
         return unauthorized();
     }
+    logged_in(connection);
     let read = axum::body::to_bytes(body, MAX_BODY_BYTES);
     let body = match tokio::time::timeout(Duration::from_secs(RPC_IDLE_SECS), read).await {
         Ok(Ok(body)) => body,

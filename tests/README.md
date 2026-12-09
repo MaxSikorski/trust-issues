@@ -460,7 +460,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_changed_cookie_path_is_left_for_reuse | If the path changes after the inode check, the replacement cookie survives. |
 | the_state_file_is_private_and_replaced_in_one_step | `state.bin` is written at 0600 through `state.bin.tmp` (a leftover is replaced) and swapped in whole |
 
-## src/esplora.rs: unit tests (5)
+## src/esplora.rs: unit tests (9)
 
 | Test | Checks |
 |---|---|
@@ -469,12 +469,42 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | retry_after_dates_and_malformed_headers_on_503_and_429 | Both statuses use the deadline in an HTTP date. A malformed header requests the default backoff. |
 | only_successful_body_bytes_mark_a_block_started_and_cancelled_bytes_count | A loopback 404 leaves the progress flag clear. The first body chunk of a 200 sets it, and cancelling the download retains its byte count. |
 | a_chunked_answer_is_cut_off_at_the_limit_while_streaming | A loopback HTTP server streams 64 MiB chunked with no length: refused as too large, and reading stops within one 64 KiB chunk past 8 MiB (counted on our side) |
+| a_block_list_rebuilds_each_header_byte_for_byte | A `/blocks/{height}` list written the way electrs writes it (extra fields included, a version with the top bit set as 3758096384, genesis with a null parent) rebuilds every 80-byte header exactly |
+| a_block_list_with_anything_wrong_is_refused_whole | Unknown fields are ignored. Refused whole: `bits` as a float or as hex, a negative or 33-bit version, no nonce, a merkle root or id that isn't hex, a changed field, another block's id, heights going up, skipped, repeated or off by one, no parent above genesis, an empty list, not a list, a list not starting at the height asked for, more blocks than allowed |
+| the_block_list_is_asked_for_by_height_and_cut_to_what_we_want | A loopback server sees `GET /blocks/12`; a list of 10 is cut to the 4 asked for |
+| an_oversized_block_list_is_cut_off_at_its_own_limit | A loopback server streams a chunked list with no length: refused as too large, and reading stops within one 16 KiB chunk past 256 KiB, far below the 8 MiB allowed for a block |
 
-## src/node.rs: unit tests (3, plus 1 in the browser build)
+## header_walk.rs: ten headers a request for the walk below the checkpoint (19)
+Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or have no list. Every walked header is checked against the real chain. Each node also has a `witness` source that only vouches for the tip (`tip_only`), so the node counts as synced (the wallet walk waits for that) while the witness stays out of the walk and its counts.
+
+| Test | Checks |
+|---|---|
+| a_round_proves_ten_times_the_headers_for_the_same_requests | One round of the wallet walk: one header a request proves 64 with 64 header requests (after one list request that finds no list); ten a request proves 640 with 64 list requests and no header requests; two more rounds reach genesis; nobody blamed |
+| the_walk_stops_at_its_floor_partway_through_a_list | From 39 down to a floor of 25: two lists, the second used only down to 25 and nothing below it |
+| the_required_walk_uses_lists_and_stops_where_the_rules_do | Regtest retargeting every 16: from a checkpoint at 31 the required walk proves 30 down to 16 with two lists and stops there |
+| a_list_with_a_changed_field_is_kept_only_up_to_it | A changed nonce or time at entry 3 or 6: exactly the entries before it are kept, the rest come one by one from the same source, nobody blamed, no list asked again for an hour (then asked again) |
+| a_list_in_the_wrong_order_is_kept_only_up_to_the_swap | Two entries swapped: the ones before are kept; a reversed list gives nothing and the step falls back to one header by hash |
+| a_list_with_a_gap_is_kept_only_up_to_it | A missing entry: only the ones before the gap are kept |
+| a_list_from_another_chain_gives_nothing_and_falls_back | A first entry that doesn't hash to the parent our lowest header names, or a valid run starting one block too low: nothing kept, one header by hash instead |
+| a_list_with_wrong_heights_is_kept_only_up_to_them | A wrong claimed height at entry 0 or 7: kept up to it |
+| an_unusable_list_falls_back_without_blame | A list answered as invalid, HTTP 400 or not found: the walk goes on one header at a time from the same source, nobody blamed |
+| a_list_that_fails_in_transit_means_single_headers_for_an_hour | A transport error on a list cools the only source down (nothing more that round); a minute later 64 single headers; after the hour lists prove the remaining 136 with 14 requests |
+| a_source_without_lists_falls_back_and_is_asked_again_after_an_hour | No list endpoint: asked once, then single headers only; asked again after an hour, then after two more hours |
+| another_source_lists_when_the_first_has_no_list | With one source without lists and one with: 640 headers a round, all from the one with lists |
+| a_lie_by_hash_after_a_bad_list_is_still_caught | A source whose list doesn't link and whose header by hash is from another chain is marked bad on the single path; the walk goes on from the honest source |
+| a_linked_header_from_a_list_still_needs_valid_pow | Block 5 misses its target although its children name it: the walk proves 19 down to 6 from two lists and stops at 5 |
+| a_list_route_that_keeps_failing_falls_back_to_single_headers | A `/blocks` route that always answers HTTP 502, always fails in transit, or always answers HTTP 429 (a limit on that route alone), while single headers work: polled every 11 minutes for six rounds, the first round proves nothing (the failure cools the source down), the next five prove 64 each one header at a time, with one list request in all; nobody blamed |
+| a_list_that_never_comes_falls_back_to_single_headers | A list that takes longer than the wallet walk's 30 s round: nothing that round, then 64 single headers in each of the next two rounds and no list asked again |
+| a_slow_list_cut_off_by_the_round_isnt_held_against_it | Lists taking 1.4 s each: 21 arrive in the 30 s round and the 22nd is cut off by the round's end; the next round asks for lists again (420 headers, 44 lists, no single headers) |
+| failed_lists_come_on_top_of_the_rounds_steps_once_an_hour | One source without lists and one whose list is from another chain: the round takes its 64 steps of one header each, and the two lists that proved nothing come on top (66 requests); the next round sends exactly 64 |
+| saved_headers_spliced_in_partway_through_a_list_end_it_quietly | A node walks down to 16, restarts much later at a fresh checkpoint (444), and its lists reach the saved headers partway through one (153 to 144, linking below 151): the rest of that list is dropped quietly, the saved headers 150 to 16 come in without a request, and two more lists reach the floor in the same round (32 lists, no single headers, every header the real one); saved again and restored, the 443 walked headers come back unchanged |
+
+## src/node.rs: unit tests (4, plus 1 in the browser build)
 | Test | Checks |
 |---|---|
 | historical_fee_summaries_cannot_evict_the_tip_window | Filling the 4,096-entry cache with historical summaries preserves all twelve current best-chain entries at the same capacity. |
 | hybrid_checks_eligibility_in_configured_order | Bob reports an already-confirmed transaction before Alice accepts. Disqualifying Alice between the two eligibility checks gives the same success with and without the server opt-in. |
+| a_list_held_up_by_our_own_budget_isnt_held_against_the_source | At 1 request every 10 s, other lookups have booked the source 50 s ahead, so the wallet walk's list isn't sent before the 30 s round ends: nothing is walked and nothing held against the source; a minute later it's asked for lists again (before the fix, our own wait counted as a slow list and lists stopped for an hour) |
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
@@ -662,4 +692,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 560 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 584 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -439,3 +439,32 @@ fn zmq_settings_accept_only_private_tcp_endpoints_and_default_off() {
         }
     }
 }
+
+#[test]
+fn a_blank_rpc_password_or_user_is_refused() {
+    // bitcoind reads an empty rpcpassword as "cookie only"; here it would have
+    // become a real login with no password, so it is refused instead.
+    let sources = two_local_sources("http://localhost:3002", "http://localhost:3003");
+    for (user, password) in [
+        ("'fixture-user'", "''"),
+        ("'fixture-user'", "'  '"),
+        ("''", "'fixture-password'"),
+        ("' '", "''"),
+    ] {
+        let text = format!("rpc_user = {user}\nrpc_password = {password}\n{sources}");
+        let err = parse_config(&text).unwrap_err().to_string();
+        assert!(
+            err.contains("must not be empty or blank") && err.contains("rpc_"),
+            "{user} {password}: {err}"
+        );
+        assert!(!err.contains("fixture"), "{err}");
+    }
+    let err = parse_config(&format!("rpc_password = ''\n{sources}")).unwrap_err();
+    assert!(err.to_string().contains("rpc_password"), "{err}");
+    let ok = format!("rpc_user = 'fixture-user'\nrpc_password = ' fixture password '\n{sources}");
+    assert_eq!(
+        parse_config(&ok).unwrap().rpc_password.as_deref(),
+        Some(" fixture password "),
+        "a password with spaces in it is still a password, kept as written"
+    );
+}

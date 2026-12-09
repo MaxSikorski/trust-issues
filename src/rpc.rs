@@ -57,10 +57,11 @@ struct CredentialDigests {
 impl From<Auth> for CredentialDigests {
     fn from(auth: Auth) -> Self {
         let cookie = sha256::Hash::hash(format!("__cookie__:{}", auth.cookie_password).as_bytes());
-        // A Basic username cannot contain a colon. With no usable fixed
-        // login, check the cookie in both slots.
+        // A Basic username cannot contain a colon, and an empty password is
+        // no password (bitcoind then takes the cookie only, too). With no
+        // usable fixed login, check the cookie in both slots.
         let fixed = match (auth.user, auth.password) {
-            (Some(user), Some(pass)) if !user.contains(':') => {
+            (Some(user), Some(pass)) if !user.contains(':') && !pass.is_empty() => {
                 sha256::Hash::hash(format!("{user}:{pass}").as_bytes())
             }
             _ => cookie,

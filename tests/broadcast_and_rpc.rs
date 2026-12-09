@@ -4083,3 +4083,26 @@ async fn a_reorg_long_after_confirmation_doesnt_raise_an_instant_alarm() {
         "the clock starts again at the reorg"
     );
 }
+
+#[tokio::test]
+async fn an_empty_fixed_password_is_no_login_at_all() {
+    // Library callers bypass the config check, so the server refuses an empty
+    // password too: only the cookie works then, like bitcoind.
+    use http::{basic, request};
+    let blocks = build_chain(2, 1);
+    let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
+    let count = r#"{"id":1,"method":"getblockcount"}"#;
+    for (user, login) in [("fixture-lnd", &b"fixture-lnd:"[..]), ("", b":")] {
+        let app = router(
+            node.clone(),
+            Auth {
+                cookie_password: "c00k1e".into(),
+                user: Some(user.into()),
+                password: Some(String::new()),
+            },
+        );
+        assert_eq!(request(&app, "/", Some(&basic(login)), count).await.0, 401);
+        let (status, v) = request(&app, "/", Some(&basic(b"__cookie__:c00k1e")), count).await;
+        assert_eq!((status.as_u16(), &v["result"]), (200, &json!(2)));
+    }
+}

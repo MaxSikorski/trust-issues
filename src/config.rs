@@ -501,6 +501,16 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
                 .into(),
         ));
     }
+    // bitcoind reads an empty rpcpassword as "cookie only"; here it would be a
+    // real login with no password, so a blank one is refused.
+    for (setting, value) in [
+        ("rpc_user", &file.rpc_user),
+        ("rpc_password", &file.rpc_password),
+    ] {
+        if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            return Err(blank(setting));
+        }
+    }
     let requests_per_sec = match o.requests_per_sec.as_deref().map(str::trim) {
         Some("") => return Err(blank("requests_per_sec")),
         Some(t) => t

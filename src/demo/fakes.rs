@@ -143,6 +143,8 @@ pub struct FakeState {
     pub reject_body: Option<String>,
     /// Accept broadcasts but then forget them (drop their bytes).
     pub forget_broadcasts: bool,
+    /// Refuse a broadcast whose parent it doesn't have, like a real mempool.
+    pub refuse_orphans: bool,
     pub received: Vec<String>,
     /// Scripted pages can omit, add or lag entries, or fail at a specific cursor.
     pub chain_pages: ChainPages,
@@ -555,6 +557,17 @@ impl Source for FakeSource {
                 status: 400,
                 body: "TX decode failed".into(),
             })?;
+        if s.refuse_orphans
+            && tx
+                .input
+                .iter()
+                .any(|i| Self::find_tx(&s, i.previous_output.txid).is_none())
+        {
+            return Err(SourceError::Http {
+                status: 400,
+                body: r#"sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}"#.into(),
+            });
+        }
         let txid = tx.compute_txid();
         if !s.forget_broadcasts {
             s.mempool.insert(txid, tx);

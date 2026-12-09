@@ -4083,3 +4083,203 @@ async fn a_reorg_long_after_confirmation_doesnt_raise_an_instant_alarm() {
         "the clock starts again at the reorg"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_client_hanging_up_doesnt_stop_the_broadcast_or_its_watch() {
+    let pair = RelayPair::new().await;
+    pair.node
+        .enable_broadcast_drains(tokio::runtime::Handle::current());
+    pair.a
+        .with(|s| s.request_delay = Some(Duration::from_secs(1)));
+    pair.b
+        .with(|s| s.request_delay = Some(Duration::from_secs(10)));
+    // LDK Node gives a broadcast 5 seconds, and the RPC server drops the call
+    // when the client hangs up.
+    let call = rpc(&pair.node, "sendrawtransaction", json!([tx_hex(&pair.tx)]));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .is_err()
+    );
+    assert_eq!(pair.posts(), [1, 0]);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(pair.posts(), [1, 1], "the slow explorer still got it");
+    assert_eq!(
+        pair.node.our_mempool(),
+        vec![(pair.tx.compute_txid(), tx_hex(&pair.tx).len() / 2)],
+        "and it's watched"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broadcast_spent_by_a_confirmed_conflict_is_retired_quietly() {
+    let mut blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let original = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let txid = node.broadcast(&tx_hex(&original)).await.unwrap();
+    let conflict = spend(&blocks[1].txdata[0], 0, 3000, 9);
+    let tip = blocks[3].header;
+    blocks.push(mine(&tip, 4, vec![conflict.clone()], 1, REGTEST_BITS));
+    for s in [&a, &b] {
+        s.with(|st| {
+            st.blocks = blocks.clone();
+            st.visible = 4;
+            st.mempool.clear();
+            st.unknown_status_404 = true;
+            st.reject_body = Some(
+                r#"sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}"#
+                    .into(),
+            );
+        });
+    }
+    node.tick().await;
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    let polled = a.with(|s| s.calls - s.isolated_calls);
+    for _ in 0..6 {
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    assert!(!has_alarm(&node, "broadcast-"), "{:?}", alarm_codes(&node));
+    assert!(node.our_mempool().is_empty());
+    assert_eq!(
+        node.our_spender_of(blocks[1].txdata[0].compute_txid(), 0),
+        None
+    );
+    let posts = a.with(|s| s.received.len());
+    assert_eq!(posts, 2, "one refused re-send proves the conflict");
+    clock.advance(BROADCAST_RECHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert_eq!(a.with(|s| s.received.len()), posts);
+    assert_eq!(
+        a.with(|s| s.calls - s.isolated_calls),
+        polled,
+        "the conflict lookups stay off the polling circuit"
+    );
+    let log = sink.text();
+    assert!(log.lines().any(|l| l.contains(&txid.to_string())
+        && l.contains(&conflict.compute_txid().to_string())
+        && l.contains("replaced or double-spent")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_conflict_that_is_only_in_a_mempool_doesnt_retire_a_broadcast() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let original = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let txid = node.broadcast(&tx_hex(&original)).await.unwrap();
+    // Someone else's spend of the same output, unconfirmed: it could still
+    // lose, so we keep following ours.
+    let conflict = spend(&blocks[1].txdata[0], 0, 3000, 9);
+    for s in [&a, &b] {
+        s.with(|st| {
+            st.mempool.clear();
+            st.mempool.insert(conflict.compute_txid(), conflict.clone());
+            st.unknown_status_404 = true;
+            st.reject_body = Some("txn-mempool-conflict".into());
+        });
+    }
+    for _ in 0..6 {
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    assert_eq!(node.our_mempool()[0].0, txid);
+    assert!(has_alarm(&node, &format!("broadcast-not-seen:{txid}")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn our_own_replacement_retires_the_transaction_it_replaced() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let original = pair.tx.compute_txid();
+    let mut replacement = pair.tx.clone();
+    replacement.output[0].value = bitcoin::Amount::from_sat(3000);
+    let (_, v) = rpc(
+        &pair.node,
+        "sendrawtransaction",
+        json!([tx_hex(&replacement)]),
+    )
+    .await;
+    assert_eq!(v["result"], replacement.compute_txid().to_string());
+    assert_eq!(
+        pair.node
+            .our_mempool()
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>(),
+        vec![replacement.compute_txid()]
+    );
+    let prev = pair.tx.input[0].previous_output;
+    assert_eq!(
+        pair.node.our_spender_of(prev.txid, prev.vout),
+        Some(replacement.compute_txid())
+    );
+    // The explorers replaced it too, and refuse the original from now on.
+    for s in [&pair.a, &pair.b] {
+        s.with(|st| {
+            st.mempool.remove(&original);
+            st.unknown_status_404 = true;
+        });
+    }
+    let posts = pair.posts();
+    for _ in 0..6 {
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+    }
+    assert_eq!(pair.posts(), posts, "no re-sends of the replaced one");
+    assert!(!has_alarm(&pair.node, "broadcast-"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn broadcast_follow_ups_use_isolated_circuits() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let polled = pair.a.with(|s| s.calls - s.isolated_calls);
+    let sessions = pair.a.with(|s| s.history_isolations);
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(pair.a.with(|s| s.status_calls) > 0);
+    assert!(pair.a.with(|s| s.raw_tx_calls) > 0);
+    assert_eq!(pair.a.with(|s| s.history_isolations), sessions + 1);
+    assert_eq!(
+        pair.a.with(|s| s.calls - s.isolated_calls),
+        polled,
+        "the follow-up never used the polling circuit"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parent_and_child_sent_one_by_one_are_both_resent_to_a_source_that_dropped_them() {
+    // Zeus (LDK Node) and Core Lightning send an anchor CPFP as two
+    // sendrawtransaction calls, parent first.
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let (node, clock) = started_node(&[a.clone(), b.clone()], &blocks).await;
+    let parent = spend(&blocks[1].txdata[0], 0, 40_000, 8);
+    let child = spend(&parent, 0, 30_000, 9);
+    node.broadcast(&tx_hex(&parent)).await.unwrap();
+    node.broadcast(&tx_hex(&child)).await.unwrap();
+    // Explorer a forgets the parent, and the child goes with it.
+    for s in [&a, &b] {
+        s.with(|st| {
+            st.refuse_orphans = true;
+            st.unknown_status_404 = true;
+        });
+    }
+    a.with(|st| st.mempool.clear());
+    for _ in 0..(BROADCAST_ALARM_SECS / BROADCAST_FIRST_CHECK_SECS) {
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        node.recheck_broadcasts().await;
+    }
+    for tx in [&parent, &child] {
+        assert!(a.with(|st| st.mempool.contains_key(&tx.compute_txid())));
+        assert!(b.with(|st| st.mempool.contains_key(&tx.compute_txid())));
+    }
+    assert_eq!(node.our_mempool().len(), 2);
+    assert!(!has_alarm(&node, "broadcast-"), "{:?}", alarm_codes(&node));
+}

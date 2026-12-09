@@ -530,6 +530,11 @@ enum BroadcastSighting {
         accepted: bool,
         already_confirmed: bool,
     },
+    // Another transaction spending one of its inputs is proven on our best chain.
+    Replaced {
+        spender: Txid,
+        block: BlockHash,
+    },
 }
 
 struct BroadcastSends {
@@ -571,27 +576,84 @@ struct BroadcastServer {
     drains: Arc<tokio::sync::Semaphore>,
 }
 
+// One explicit send's POSTs. A client that hangs up (LDK Node gives a
+// broadcast 5 s) makes the RPC server drop its call. The POSTs still
+// outstanding then carry on in a drain, which also starts the watch.
+#[cfg(feature = "server")]
+struct Fanout {
+    node: Arc<Node>,
+    txid: Txid,
+    hex: Arc<str>,
+    posts: Arc<BroadcastPosts>,
+    submission: u64,
+    watched: bool,
+    pending: FuturesUnordered<futures::future::BoxFuture<'static, CompletedPost>>,
+    answers: Vec<CompletedPost>,
+}
+
+#[cfg(feature = "server")]
+impl Drop for Fanout {
+    fn drop(&mut self) {
+        // Empty once every POST has answered or a drain has taken the rest.
+        if self.pending.is_empty() {
+            return;
+        }
+        let Some(server) = self.node.broadcast_server.get() else {
+            return;
+        };
+        let permit = server.drains.clone().try_acquire_owned().ok();
+        let mut pending = std::mem::take(&mut self.pending);
+        let mut answers = std::mem::take(&mut self.answers);
+        let (node, txid, hex, posts) = (
+            self.node.clone(),
+            self.txid,
+            self.hex.clone(),
+            self.posts.clone(),
+        );
+        let (submission, watched) = (self.submission, self.watched);
+        info!(%txid, outstanding = pending.len(), "broadcast caller went away; finishing the send");
+        server.runtime.spawn(async move {
+            let _permit = permit;
+            while let Some(answer) = pending.next().await {
+                answers.push(answer);
+            }
+            answers.sort_unstable_by_key(|p| p.source);
+            let sends = node.count_broadcast_answers(answers);
+            let _ = node.finish_broadcast(txid, hex, posts, submission, watched, sends);
+        });
+    }
+}
+
 #[cfg(feature = "server")]
 impl BroadcastServer {
     /// None means a timely acceptance qualified and a drain owns the remaining POSTs.
     async fn send(
         &self,
-        node: Arc<Node>,
-        txid: Txid,
-        hex: &Arc<str>,
-        posts: &Arc<BroadcastPosts>,
+        mut fanout: Fanout,
         list: &[usize],
         cutoff: Instant,
     ) -> Option<BroadcastSends> {
-        let mut pending = FuturesUnordered::new();
         let mut slots = Vec::with_capacity(list.len());
         for &i in list {
-            let slot = posts.slot(i, hex);
+            let slot = fanout.posts.slot(i, &fanout.hex);
             slots.push(slot.clone());
-            let (node, hex, posts) = (node.clone(), hex.clone(), posts.clone());
-            pending.push(async move { node.post_to_source(txid, &hex, &posts, i, slot).await });
+            let (node, hex, posts) = (
+                fanout.node.clone(),
+                fanout.hex.clone(),
+                fanout.posts.clone(),
+            );
+            let txid = fanout.txid;
+            fanout.pending.push(
+                async move { node.post_to_source(txid, &hex, &posts, i, slot).await }.boxed(),
+            );
         }
-        let mut answers = Vec::with_capacity(list.len());
+        let Fanout {
+            node,
+            txid,
+            pending,
+            answers,
+            ..
+        } = &mut fanout;
         // Poll ready POSTs before the timer, including an answer at exactly 55 s.
         let collect = async {
             while let Some(answer) = pending.next().await {
@@ -611,6 +673,7 @@ impl BroadcastServer {
                 && let Ok(permit) = self.drains.clone().try_acquire_owned()
             {
                 info!(%txid, outstanding = pending.len(), "broadcast accepted at deadline");
+                let mut pending = std::mem::take(pending);
                 self.runtime.spawn(async move {
                     let _permit = permit;
                     while pending.next().await.is_some() {}
@@ -621,6 +684,7 @@ impl BroadcastServer {
                 answers.push(answer);
             }
         }
+        let mut answers = std::mem::take(answers);
         answers.sort_unstable_by_key(|p| p.source);
         Some(node.count_broadcast_answers(answers))
     }
@@ -4652,7 +4716,17 @@ impl Node {
             && tokio::runtime::Handle::try_current().is_ok_and(|h| h.id() == server.runtime.id())
             && let Some(node) = server.node.upgrade()
         {
-            let Some(sends) = server.send(node, txid, &hex, &posts, &list, cutoff).await else {
+            let fanout = Fanout {
+                node,
+                txid,
+                hex: hex.clone(),
+                posts: posts.clone(),
+                submission,
+                watched,
+                pending: FuturesUnordered::new(),
+                answers: Vec::with_capacity(list.len()),
+            };
+            let Some(sends) = server.send(fanout, &list, cutoff).await else {
                 return self.watch_broadcast(txid, hex, posts, submission, watched);
             };
             sends
@@ -4661,6 +4735,19 @@ impl Node {
         };
         #[cfg(not(feature = "server"))]
         let sends = self.send_broadcast(txid, &hex, &posts, &list).await;
+        self.finish_broadcast(txid, hex, posts, submission, watched, sends)
+    }
+
+    /// Answer an explicit send from its POSTs, and watch it if any took it.
+    fn finish_broadcast(
+        &self,
+        txid: Txid,
+        hex: Arc<str>,
+        posts: Arc<BroadcastPosts>,
+        submission: u64,
+        watched: bool,
+        sends: BroadcastSends,
+    ) -> Result<Txid, RpcError> {
         info!(%txid, tried = sends.answered.len(), accepted = sends.accepted, "broadcast finished");
         if sends.accepted == 0 {
             if sends.already_confirmed >= MIN_AGREEING {
@@ -4749,6 +4836,21 @@ impl Node {
                 publisher.accepted(&hex);
             }
         }
+        // An explorer took this one, so an earlier broadcast of ours that
+        // spends the same output was replaced (RBF) or double-spent.
+        let inputs = Self::inputs_of(&hex);
+        let replaced: Vec<Txid> = pending
+            .iter()
+            .filter(|(t, p)| {
+                **t != txid
+                    && p.confirmation.is_none()
+                    && Self::inputs_of(&p.hex).iter().any(|o| inputs.contains(o))
+            })
+            .map(|(t, _)| *t)
+            .collect();
+        for old in replaced {
+            self.retire_broadcast(&mut pending, old, txid, None);
+        }
         pending.insert(
             txid,
             Pending {
@@ -4776,6 +4878,56 @@ impl Node {
         }
         self.clear_alarm(&format!("broadcast-gave-up:{txid}"));
         Ok(txid)
+    }
+
+    fn inputs_of(hex: &str) -> Vec<OutPoint> {
+        Vec::<u8>::from_hex(hex)
+            .ok()
+            .and_then(|raw| deserialize::<Transaction>(&raw).ok())
+            .map(|tx| tx.input.iter().map(|i| i.previous_output).collect())
+            .unwrap_or_default()
+    }
+
+    /// Stop following a broadcast that `by` replaced or double-spent (proven
+    /// in `block`, when given), and our broadcasts that spend its outputs:
+    /// none of them can confirm now. No more re-sends and no not-seen alarm.
+    fn retire_broadcast(
+        &self,
+        pending: &mut BTreeMap<Txid, Pending>,
+        txid: Txid,
+        by: Txid,
+        block: Option<BlockHash>,
+    ) {
+        let mut retiring = vec![txid];
+        while let Some(old) = retiring.pop() {
+            if pending.remove(&old).is_none() {
+                continue;
+            }
+            match block {
+                _ if old != txid => {
+                    info!(txid = %old, replaced = %txid, "broadcast depends on a replaced one; no longer following it");
+                }
+                Some(block) => {
+                    info!(%txid, spender = %by, %block, "broadcast replaced or double-spent by a confirmed transaction; no longer following it");
+                }
+                None => {
+                    info!(%txid, replacement = %by, "broadcast replaced or double-spent by our newer broadcast; no longer following it");
+                }
+            }
+            for alarm in [
+                "broadcast-not-seen",
+                "broadcast-forgotten",
+                "broadcast-gave-up",
+            ] {
+                self.clear_alarm(&format!("{alarm}:{old}"));
+            }
+            retiring.extend(
+                pending
+                    .iter()
+                    .filter(|(_, p)| Self::inputs_of(&p.hex).iter().any(|o| o.txid == old))
+                    .map(|(t, _)| *t),
+            );
+        }
     }
 
     async fn send_broadcast(
@@ -5027,6 +5179,31 @@ impl Node {
         }));
         let resends = self.send_broadcast(txid, &hex, &posts, &resend);
         let (sends, sightings) = futures::join!(resends, checks);
+        let replaced =
+            check_sources
+                .iter()
+                .zip(&sightings)
+                .find_map(|(&i, sighting)| match sighting {
+                    Some(BroadcastSighting::Replaced { spender, block })
+                        if self.usable(i, self.now()) =>
+                    {
+                        Some((*spender, *block))
+                    }
+                    _ => None,
+                });
+        if let Some((spender, block)) = replaced {
+            // The same lock order as a tip switch, as in record_confirmation.
+            let chain = self.read_chain();
+            let mut pending = lock(&self.pending);
+            if chain.is_best(&block)
+                && pending
+                    .get(&txid)
+                    .is_some_and(|p| p.generation == generation && p.confirmation.is_none())
+            {
+                self.retire_broadcast(&mut pending, txid, spender, Some(block));
+                return;
+            }
+        }
         let mut pending = lock(&self.pending);
         let Some(p) = pending
             .get_mut(&txid)
@@ -5065,7 +5242,8 @@ impl Node {
                     *count = count.saturating_add(u32::from(took));
                     seen += usize::from(took && !repeated);
                 }
-                Some(BroadcastSighting::Unverified) | None => {}
+                Some(BroadcastSighting::Unverified | BroadcastSighting::Replaced { .. }) | None => {
+                }
             }
         }
         p.unconfirmed_at_tip = (ready && !unconfirmed.is_empty()).then_some((tip, unconfirmed));
@@ -5219,10 +5397,17 @@ impl Node {
         posts: &BroadcastPosts,
         raw_only: bool,
     ) -> Option<BroadcastSighting> {
+        // Follow-ups get a circuit of their own, like the POSTs, so they
+        // can't tie this broadcast to the source's polling. Without one,
+        // this check is unknown.
+        let session = self.sources[i].source.clone().history_session().ok()?;
         let status = if raw_only {
             None
         } else {
-            Some(self.tx_status(i, txid).await)
+            Some(
+                self.call_on(i, &session, |s| source_tx_status(s, txid))
+                    .await,
+            )
         };
         let status_unconfirmed = matches!(&status, Some(Ok(st)) if !st.confirmed);
         let presence = match status {
@@ -5243,10 +5428,10 @@ impl Node {
                 // our best chain, no valid proof) is only a claim: two lying
                 // explorers could otherwise hide the not-seen alarm. Check
                 // that it really has our transaction instead.
-                self.call(i, |s| source_raw_tx(s, txid)).await
+                self.call_on(i, &session, |s| source_raw_tx(s, txid)).await
             }
             // Esplora can report an unknown transaction as unconfirmed.
-            Some(Ok(_)) | None => self.call(i, |s| source_raw_tx(s, txid)).await,
+            Some(Ok(_)) | None => self.call_on(i, &session, |s| source_raw_tx(s, txid)).await,
             Some(Err(SourceError::NotFound)) => Err(SourceError::NotFound),
             // Unreachable for now (including a 5xx): unknown, not a "no".
             Some(Err(
@@ -5277,6 +5462,12 @@ impl Node {
                 let sends = self.send_broadcast(txid, hex, posts, &[i]).await;
                 if sends.accepted > 0 {
                     info!(%txid, source = %self.name(i), "re-sent broadcast to a source that didn't have it");
+                } else if sends.already_confirmed == 0
+                    && sends.answered.contains(&i)
+                    && let Some((spender, block)) =
+                        self.confirmed_conflict(i, &session, txid, hex).await
+                {
+                    return Some(BroadcastSighting::Replaced { spender, block });
                 }
                 // "Already in the block chain" means its node has it mined
                 // even if its index hasn't caught up.
@@ -5291,6 +5482,88 @@ impl Node {
             // A failed raw read (a timeout, a 5xx) says nothing either way.
             Err(_) => None,
         }
+    }
+
+    /// [`Node::call`] on a broadcast follow-up's own session: the same
+    /// budget and backoff, but never the source's polling circuit.
+    async fn call_on<T, F, Fut>(
+        &self,
+        i: usize,
+        session: &Arc<dyn Source>,
+        f: F,
+    ) -> Result<T, SourceError>
+    where
+        F: FnOnce(Arc<dyn Source>) -> Fut,
+        Fut: Future<Output = Result<T, SourceError>>,
+    {
+        let session = session.clone();
+        self.call(i, move |_| f(session)).await
+    }
+
+    /// After source `i` refused to take our transaction back: a different
+    /// transaction spending one of its inputs, proven in a best-chain block.
+    async fn confirmed_conflict(
+        &self,
+        i: usize,
+        session: &Arc<dyn Source>,
+        txid: Txid,
+        hex: &str,
+    ) -> Option<(Txid, BlockHash)> {
+        if !self.is_ready() {
+            return None;
+        }
+        for prev in Self::inputs_of(hex) {
+            let Ok(spent) = self
+                .call_on(i, session, move |s| async move {
+                    s.outspend(prev.txid, prev.vout).await
+                })
+                .await
+            else {
+                continue;
+            };
+            let Some(spender) = spent.txid.filter(|&t| spent.spent && t != txid) else {
+                continue;
+            };
+            let Ok(status) = self
+                .call_on(i, session, |s| source_tx_status(s, spender))
+                .await
+            else {
+                continue;
+            };
+            let Some(claimed) = status.block_hash.filter(|_| status.confirmed) else {
+                continue;
+            };
+            // The txid commits to the inputs, and the merkle proof to our headers.
+            let Ok(raw) = self
+                .call_on(i, session, |s| source_raw_tx(s, spender))
+                .await
+            else {
+                continue;
+            };
+            if !verify_tx(&raw, spender)
+                .is_ok_and(|tx| tx.input.iter().any(|inp| inp.previous_output == prev))
+            {
+                continue;
+            }
+            let Ok(proof) = self
+                .call_on(i, session, |s| source_merkle(s, spender))
+                .await
+            else {
+                continue;
+            };
+            if status.block_height.is_some_and(|h| h != proof.block_height) {
+                continue;
+            }
+            let Some(header) = self.read_chain().header_at(proof.block_height) else {
+                continue;
+            };
+            if let Some(block) = self.confirmation_in(i, spender, &proof, &header, claimed)
+                && self.read_chain().is_best(&block)
+            {
+                return Some((spender, block));
+            }
+        }
+        None
     }
 
     /// Which of our own unconfirmed broadcasts spends this output, if any.

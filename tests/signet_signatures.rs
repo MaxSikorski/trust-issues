@@ -1626,3 +1626,101 @@ async fn many_callers_across_many_explorers_make_at_most_three_downloads_of_a_bl
     );
     assert_eq!(node.in_flight_len(), 0);
 }
+
+#[test]
+fn a_non_push_solution_without_any_valid_signature_is_a_provable_lie() {
+    let b = block_314();
+    let sig = real_signature(&b);
+    let push = |data: &[u8]| {
+        let mut v = vec![data.len() as u8];
+        v.extend(data);
+        v
+    };
+    // One bit of S flipped: still strict DER, but it no longer verifies.
+    let mut bad = sig.clone();
+    let at = bad.len() - 2;
+    bad[at] ^= 0x01;
+    // No opcode can turn other data into a valid signature (OP_CAT and the
+    // other splicing opcodes are disabled), so Core refuses these too.
+    for prefix in [vec![0x61], vec![0x61, 0x76], vec![0x00, 0x75]] {
+        let mut s = prefix;
+        s.push(0x00);
+        s.extend(push(&bad));
+        assert_eq!(
+            check(&with_script_sig(&b, &s)),
+            Err(SignetError::BadSignature),
+            "{s:02x?}"
+        );
+    }
+    // No signature at all, just a non-push opcode.
+    assert_eq!(
+        check(&with_script_sig(&b, &[0x61, 0x00, 0x00])),
+        Err(SignetError::BadSignature)
+    );
+    // A push cut short after the opcode is a script error in Core.
+    assert_eq!(
+        check(&with_script_sig(&b, &[0x61, 0x00, 0x48, 0x30])),
+        Err(SignetError::BadSignature)
+    );
+    assert!(SignetError::BadSignature.proves_a_lie());
+    // With the real signature pushed, Core would accept it: still not blamed.
+    let mut real = vec![0x61, 0x00];
+    real.extend(push(&sig));
+    assert_eq!(
+        check(&with_script_sig(&b, &real)),
+        Err(SignetError::UnsupportedSolution)
+    );
+    assert_eq!(check(&nop_314()), Err(SignetError::UnsupportedSolution));
+}
+
+#[tokio::test]
+async fn a_forged_signet_header_ahead_of_our_clock_is_still_blamed() {
+    use trust_issues::chain::MAX_FUTURE_SECS;
+    let checkpoint = (331_313, header_313().block_hash());
+    // Ten minutes past the two-hour limit: a header too new for our clock
+    // used to be held back without its signature ever being checked.
+    let now = |b: &Block| b.header.time - MAX_FUTURE_SECS as u32 - 600 - 60;
+
+    // One liar: a forged signature is a lie whatever our clock says.
+    let forged = forged_314();
+    let a = signet_source_on("a", header_313(), &[]);
+    let b = signet_source_on("b", header_313(), &[]);
+    let c = signet_source("c", &forged);
+    let node = signet_node(&[a, b, c], checkpoint, now(&forged));
+    node.start().await.expect("start");
+    node.tick().await;
+    assert_eq!(node.with_chain(|ch| ch.tip_height()), 331_313);
+    let alarms = node.alarms();
+    let bad = alarms
+        .get("source-bad:c")
+        .unwrap_or_else(|| panic!("{alarms:?}"));
+    assert!(bad.message.contains("signet signature"), "{}", bad.message);
+    assert!(
+        !alarms.contains_key("source-bad:a") && !alarms.contains_key("source-bad:b"),
+        "{alarms:?}"
+    );
+    assert!(!alarms.contains_key("clock-behind"), "{alarms:?}");
+
+    // The real block, as far ahead of our clock: signed, so nobody is
+    // blamed, and it's downloaded once, not every round.
+    let real = block_314();
+    let a = signet_source("a", &real);
+    let b = signet_source("b", &real);
+    let node = signet_node(&[a.clone(), b.clone()], checkpoint, now(&real));
+    node.start().await.expect("start");
+    node.tick().await;
+    assert_eq!(node.with_chain(|ch| ch.tip_height()), 331_313);
+    let alarms = node.alarms();
+    assert!(
+        !alarms.keys().any(|k| k.starts_with("source-bad:")),
+        "{alarms:?}"
+    );
+    assert!(alarms.contains_key("clock-behind"), "{alarms:?}");
+    let downloads = a.with(|s| s.raw_block_calls) + b.with(|s| s.raw_block_calls);
+    assert_eq!(downloads, 1);
+    node.tick().await;
+    assert_eq!(
+        a.with(|s| s.raw_block_calls) + b.with(|s| s.raw_block_calls),
+        downloads
+    );
+}

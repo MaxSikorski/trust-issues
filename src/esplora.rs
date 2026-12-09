@@ -10,10 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitcoin::block::Header;
+use bitcoin::block::{Header, Version};
 use bitcoin::consensus::encode::deserialize;
+use bitcoin::hashes::Hash;
 use bitcoin::hex::{DisplayHex, FromHex};
-use bitcoin::{BlockHash, TxMerkleNode, Txid};
+use bitcoin::{BlockHash, CompactTarget, TxMerkleNode, Txid};
 use serde::Deserialize;
 
 use crate::config::{Route, SourceSpec};
@@ -24,6 +25,12 @@ use crate::source::{
 const TIMEOUT: Duration = Duration::from_secs(90);
 /// Signet and mainnet blocks are at most 4 MB; refuse anything far bigger.
 const MAX_BODY: usize = 8 * 1024 * 1024;
+/// A `/blocks/{height}` list is about 4.5 KB for the usual 10 blocks.
+const MAX_BLOCKS_BODY: usize = 256 * 1024;
+/// The most blocks one `/blocks/{height}` answer may list. Blockstream's
+/// electrs always lists 10; mempool's fork lists 10 unless its operator
+/// changes that.
+const MAX_BLOCKS_LISTED: usize = 100;
 const USER_AGENT: &str = "trust-issues/0.1";
 
 pub struct EsploraSource {
@@ -93,13 +100,22 @@ impl EsploraSource {
         path: &str,
         started: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, SourceError> {
+        self.get_bytes_up_to(path, started, MAX_BODY).await
+    }
+
+    async fn get_bytes_up_to(
+        &self,
+        path: &str,
+        started: Option<&AtomicBool>,
+        max: usize,
+    ) -> Result<Vec<u8>, SourceError> {
         let resp = self
             .client
             .get(format!("{}{}", self.base, path))
             .send()
             .await
             .map_err(|e| SourceError::Transport(error_chain(&e.without_url())))?;
-        read_body_counted(resp, &self.body_bytes, started, http_error).await
+        read_body_counted(resp, &self.body_bytes, started, max, http_error).await
     }
 
     async fn get_text(&self, path: &str) -> Result<String, SourceError> {
@@ -120,6 +136,7 @@ async fn read_body_counted(
     mut resp: reqwest::Response,
     taken: &AtomicU64,
     started: Option<&AtomicBool>,
+    max: usize,
     error: fn(u16, &str) -> SourceError,
 ) -> Result<Vec<u8>, SourceError> {
     let status = resp.status().as_u16();
@@ -137,7 +154,7 @@ async fn read_body_counted(
         });
         return Err(SourceError::RateLimited { retry_after });
     }
-    if resp.content_length().is_some_and(|l| l as usize > MAX_BODY) {
+    if resp.content_length().is_some_and(|l| l as usize > max) {
         return Err(SourceError::Invalid("answer too large".into()));
     }
     // Read piece by piece and stop as soon as it's too big: a chunked
@@ -155,7 +172,7 @@ async fn read_body_counted(
         {
             flag.store(true, Ordering::Relaxed);
         }
-        if body.len() + chunk.len() > MAX_BODY {
+        if body.len() + chunk.len() > max {
             return Err(SourceError::Invalid("answer too large".into()));
         }
         body.extend_from_slice(&chunk);
@@ -194,6 +211,7 @@ mod tests {
             response.body("").unwrap().into(),
             &AtomicU64::new(0),
             None,
+            MAX_BODY,
             http_error,
         )
         .await
@@ -418,6 +436,221 @@ mod tests {
         // socket buffers took before we hung up. Far less than all of it.
         assert!(sent < 24 * 1024 * 1024, "server sent {sent} bytes");
     }
+
+    /// A `/blocks/{height}` entry written the way electrs writes it, with
+    /// fields we don't use.
+    fn block_json(height: u32, header: &Header) -> serde_json::Value {
+        serde_json::json!({
+            "id": header.block_hash().to_string(),
+            "height": height,
+            "version": header.version.to_consensus() as u32,
+            "timestamp": header.time,
+            "tx_count": 1,
+            "size": 250,
+            "weight": 1000,
+            "merkle_root": header.merkle_root.to_string(),
+            "previousblockhash": (height > 0).then(|| header.prev_blockhash.to_string()),
+            "mediantime": header.time,
+            "nonce": header.nonce,
+            "bits": header.bits.to_consensus(),
+            "difficulty": 1.0,
+        })
+    }
+
+    /// Regtest headers `top` down to `low`, newest first, and their list.
+    fn block_list(top: u32, low: u32) -> (Vec<(u32, Header)>, Vec<serde_json::Value>) {
+        let chain = crate::demo::fakes::build_chain(top, 1);
+        let headers: Vec<_> = (low..=top)
+            .rev()
+            .map(|h| (h, chain[h as usize].header))
+            .collect();
+        let rows = headers.iter().map(|(h, b)| block_json(*h, b)).collect();
+        (headers, rows)
+    }
+
+    #[test]
+    fn a_block_list_rebuilds_each_header_byte_for_byte() {
+        use bitcoin::consensus::encode::serialize;
+        let (mut headers, _) = block_list(12, 0);
+        // A version with the top bit set is written as a large unsigned number.
+        headers[1].1.version = Version::from_consensus(0xe000_0000_u32 as i32);
+        let rows: Vec<_> = headers.iter().map(|(h, b)| block_json(*h, b)).collect();
+        assert_eq!(rows[1]["version"], 3_758_096_384_u32);
+        assert_eq!(rows[12]["previousblockhash"], serde_json::Value::Null);
+        let parsed = parse_blocks(&serde_json::to_vec(&rows).unwrap(), 12, 100).unwrap();
+        assert_eq!(parsed.len(), 13);
+        for ((h, want), (at, got)) in headers.iter().zip(&parsed) {
+            assert_eq!(at, h);
+            assert_eq!(serialize(got), serialize(want));
+        }
+    }
+
+    #[test]
+    fn a_block_list_with_anything_wrong_is_refused_whole() {
+        use serde_json::{Value, json};
+        let (_, rows) = block_list(12, 3);
+        let parse = |rows: &[Value], height, max| {
+            parse_blocks(&serde_json::to_vec(rows).unwrap(), height, max)
+        };
+        let mut extra = rows.clone();
+        extra[0]["extras"] = json!({"header": "00"});
+        assert_eq!(parse(&extra, 12, 100).unwrap().len(), 10);
+        let refused = |rows: &[Value], height, max| {
+            let r = parse(rows, height, max);
+            assert!(matches!(r, Err(SourceError::Invalid(_))), "{r:?}");
+        };
+        type Change = (&'static str, fn(&mut Vec<Value>));
+        let changes: [Change; 16] = [
+            ("bits as a float", |r| r[2]["bits"] = json!(1.5)),
+            ("bits as hex", |r| r[2]["bits"] = json!("207fffff")),
+            ("a negative version", |r| r[2]["version"] = json!(-1)),
+            ("a version past 32 bits", |r| {
+                r[2]["version"] = json!(1_u64 << 32)
+            }),
+            ("no nonce", |r| {
+                r[2].as_object_mut().unwrap().remove("nonce");
+            }),
+            ("a merkle root that isn't hex", |r| {
+                r[2]["merkle_root"] = json!("zz")
+            }),
+            ("an id that isn't hex", |r| r[2]["id"] = json!("zz")),
+            ("a field changed", |r| {
+                r[4]["nonce"] = json!(r[4]["nonce"].as_u64().unwrap() + 1);
+            }),
+            ("another block's id", |r| r[4]["id"] = r[5]["id"].clone()),
+            ("heights going up", |r| r.reverse()),
+            ("a skipped height", |r| {
+                r.remove(5);
+            }),
+            ("a repeated height", |r| r[5] = r[4].clone()),
+            ("no parent above genesis", |r| {
+                r[3]["previousblockhash"] = Value::Null;
+            }),
+            ("a missing parent above genesis", |r| {
+                r[3].as_object_mut().unwrap().remove("previousblockhash");
+            }),
+            ("no blocks", |r| r.clear()),
+            ("a claimed height off by one", |r| {
+                r[0]["height"] = json!(13)
+            }),
+        ];
+        for (why, change) in changes {
+            let mut bad = rows.clone();
+            change(&mut bad);
+            let r = parse(&bad, 12, 100);
+            assert!(matches!(r, Err(SourceError::Invalid(_))), "{why}: {r:?}");
+        }
+        // Not starting at the height asked for, or more blocks than allowed.
+        refused(&rows, 13, 100);
+        refused(&rows, 12, 9);
+        assert!(matches!(
+            parse_blocks(b"{}", 12, 100),
+            Err(SourceError::Invalid(_))
+        ));
+    }
+
+    /// One HTTP answer on loopback (no network): `write` sends it and says
+    /// how many body bytes it sent. Gives the URL and, at the end, the
+    /// request line and that count.
+    fn answer_once(
+        write: impl FnOnce(&mut std::net::TcpStream) -> usize + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<(String, usize)>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend(&buf[..n]),
+                }
+            }
+            let line = String::from_utf8_lossy(&req)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            (line, write(&mut s))
+        });
+        (url, server)
+    }
+
+    fn loopback(url: String) -> EsploraSource {
+        EsploraSource::new(&SourceSpec {
+            name: "loopback".into(),
+            url,
+            route: Route::Direct,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_block_list_is_asked_for_by_height_and_cut_to_what_we_want() {
+        use std::io::Write;
+        let (headers, rows) = block_list(12, 3);
+        let body = serde_json::to_vec(&rows).unwrap();
+        let (url, server) = answer_once(move |s| {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(&body).unwrap();
+            body.len()
+        });
+        let got = loopback(url).headers_down_from(12, 4).await.unwrap();
+        assert_eq!(got, headers[..4]);
+        let (line, _) = tokio::task::spawn_blocking(move || server.join().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(line, "GET /blocks/12 HTTP/1.1");
+    }
+
+    /// A list is a few kilobytes: a streamed answer stops being read soon
+    /// after 256 KiB, far below the 8 MiB allowed for a block.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_block_list_is_cut_off_at_its_own_limit() {
+        use std::io::Write;
+        const CHUNK: usize = 16 * 1024;
+        let (url, server) = answer_once(|s| {
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if s.write_all(head.as_bytes()).is_err() {
+                return 0;
+            }
+            let chunk = vec![b' '; CHUNK];
+            let size = format!("{CHUNK:x}\r\n");
+            let mut sent = 0;
+            while sent < 32 * 1024 * 1024 {
+                let ok = s.write_all(size.as_bytes()).is_ok()
+                    && s.write_all(&chunk).is_ok()
+                    && s.write_all(b"\r\n").is_ok();
+                if !ok {
+                    break;
+                }
+                sent += CHUNK;
+            }
+            let _ = s.write_all(b"0\r\n\r\n");
+            sent
+        });
+        let source = loopback(url);
+        let res = source.headers_down_from(12, 10).await;
+        assert!(
+            matches!(&res, Err(SourceError::Invalid(m)) if m.contains("too large")),
+            "{res:?}"
+        );
+        let taken = source.body_bytes.load(Ordering::Relaxed) as usize;
+        assert!(taken > MAX_BLOCKS_BODY, "took {taken} bytes");
+        assert!(taken <= MAX_BLOCKS_BODY + CHUNK, "took {taken} bytes");
+        drop(source);
+        let (_, sent) = tokio::task::spawn_blocking(move || server.join().unwrap())
+            .await
+            .unwrap();
+        assert!(sent < 32 * 1024 * 1024, "server sent {sent} bytes");
+    }
 }
 
 fn parse<T: FromStr>(s: &str, what: &str) -> Result<T, SourceError> {
@@ -465,6 +698,60 @@ fn parse_history(bytes: &[u8], chain: bool) -> Result<Vec<HistoryItem>, SourceEr
                     .map_err(|_| invalid())?,
                 fee: row.fee,
             })
+        })
+        .collect()
+}
+
+/// One block in a `/blocks/{height}` list: the six header fields, plus the
+/// hash and height the source gives it. Other fields are ignored.
+#[derive(Deserialize)]
+struct BlockJson {
+    id: String,
+    height: u32,
+    /// The header's signed version, written as the same 32 bits unsigned.
+    version: u32,
+    previousblockhash: Option<String>,
+    merkle_root: String,
+    timestamp: u32,
+    bits: u32,
+    nonce: u32,
+}
+
+/// A `/blocks/{height}` list as headers rebuilt byte for byte, newest
+/// first. The whole answer is refused unless it lists 1 to `max` blocks,
+/// starts at `height`, goes down one height at a time, names no parent
+/// only at height 0, and each rebuilt header hashes to its `id`. Whether
+/// they link to our chain is for the caller to prove.
+fn parse_blocks(bytes: &[u8], height: u32, max: usize) -> Result<Vec<(u32, Header)>, SourceError> {
+    let invalid = |why: &str| SourceError::Invalid(format!("block list: {why}"));
+    let rows: Vec<BlockJson> =
+        serde_json::from_slice(bytes).map_err(|_| invalid("not a list of blocks"))?;
+    if rows.is_empty() || rows.len() > max {
+        return Err(invalid("wrong number of blocks"));
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(k, b)| {
+            if height.checked_sub(k as u32) != Some(b.height) {
+                return Err(invalid("heights out of order"));
+            }
+            let prev_blockhash = match (b.previousblockhash, b.height) {
+                (Some(prev), _) => parse(&prev, "previous block hash")?,
+                (None, 0) => BlockHash::all_zeros(),
+                (None, _) => return Err(invalid("a block names no parent")),
+            };
+            let header = Header {
+                version: Version::from_consensus(b.version as i32),
+                prev_blockhash,
+                merkle_root: parse(&b.merkle_root, "merkle root")?,
+                time: b.timestamp,
+                bits: CompactTarget::from_consensus(b.bits),
+                nonce: b.nonce,
+            };
+            if header.block_hash() != parse::<BlockHash>(&b.id, "block hash")? {
+                return Err(invalid("a block doesn't hash to its id"));
+            }
+            Ok((b.height, header))
         })
         .collect()
 }
@@ -545,6 +832,23 @@ impl Source for EsploraSource {
             return Err(SourceError::Invalid("header is not 80 bytes".into()));
         }
         deserialize(&bytes).map_err(|_| SourceError::Invalid("header".into()))
+    }
+
+    /// Esplora's `GET /blocks/{height}`: the source walks its best chain down
+    /// from `height` by parent hash, so an honest list is contiguous. Never
+    /// mempool's `/api/v1/blocks`, which can make its server index whole
+    /// blocks.
+    async fn headers_down_from(
+        &self,
+        height: u32,
+        max: usize,
+    ) -> Result<Vec<(u32, Header)>, SourceError> {
+        let bytes = self
+            .get_bytes_up_to(&format!("/blocks/{height}"), None, MAX_BLOCKS_BODY)
+            .await?;
+        let mut headers = parse_blocks(&bytes, height, MAX_BLOCKS_LISTED)?;
+        headers.truncate(max);
+        Ok(headers)
     }
 
     async fn raw_block(&self, hash: BlockHash) -> Result<Vec<u8>, SourceError> {
@@ -641,6 +945,7 @@ impl Source for EsploraSource {
             resp,
             &self.body_bytes,
             None,
+            MAX_BODY,
             crate::node::broadcast_rejection,
         )
         .await?;

@@ -1986,6 +1986,12 @@ impl Node {
         let res = f(session.unwrap_or_else(|| h.source.clone())).await;
         self.mark_progress();
         let now = self.clock.now();
+        let clock_behind = matches!(
+            res,
+            Err(SourceError::RateLimited {
+                retry_after: Some(_)
+            })
+        ) && self.clock_looks_behind();
         let mut st = lock(&h.state);
         // A lookup already on the wire can finish. Preserve its cooldown,
         // but don't pass its answer to a caller while the source is paused.
@@ -2008,11 +2014,19 @@ impl Node {
                     st.failures = failures;
                     st.last_error = Some(e.to_string());
                 }
-                let d = retry_after
-                    .filter(|&s| s > 0)
-                    .map(Duration::from_secs)
-                    .unwrap_or_else(|| backoff(failures, (self.settings.jitter)()))
-                    .min(BACKOFF_CAP);
+                // Honour the explorer's own wait past our backoff cap, up to an
+                // hour. An HTTP-date Retry-After is read against our clock, so
+                // while that looks behind, a long wait may be our mistake.
+                const RETRY_AFTER_CAP: Duration = Duration::from_secs(60 * 60);
+                let cap = if clock_behind {
+                    BACKOFF_CAP
+                } else {
+                    RETRY_AFTER_CAP
+                };
+                let d = match retry_after.filter(|&s| s > 0) {
+                    Some(s) => Duration::from_secs(s).min(cap),
+                    None => backoff(failures, (self.settings.jitter)()).min(BACKOFF_CAP),
+                };
                 st.cooling_until = st.cooling_until.max(Some(Instant::now() + d));
                 warn!(source = %h.source.name(), wait_secs = d.as_secs(), "rate limited; backing off");
             }
@@ -2155,6 +2169,10 @@ impl Node {
 
     fn clear_alarm(&self, code: &str) {
         lock(&self.alarms).remove(code);
+    }
+
+    fn clock_looks_behind(&self) -> bool {
+        lock(&self.alarms).contains_key(CLOCK_BEHIND)
     }
 
     pub fn alarms(&self) -> BTreeMap<String, Alarm> {

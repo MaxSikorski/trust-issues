@@ -151,7 +151,7 @@ trust-issues health-check --config examples/signet.toml
 
 It exits 0 if the server answers. Add `--synced` to also require "synced".
 
-**systemd:** Trust Issues speaks systemd's notify protocol (no extra dependency). It reports ready once the RPC server is listening, shows its state in `systemctl status`, and pings the watchdog only while it's making progress. If it ever hangs, systemd restarts it instead of letting it quietly serve an old tip. Explorers being down isn't a hang: it keeps running and raises its alarms.
+**systemd:** Trust Issues speaks systemd's notify protocol (no extra dependency). It reports ready once its sources have agreed a checkpoint, so LND or Core Lightning ordered after it don't start against a backend that still answers "warming up". While it waits it asks systemd for more start-up time, so the first `systemctl start` can take a few minutes, and units with `After=` on it wait too. If the sources still haven't agreed after 30 minutes (Tor or the explorers down), it reports ready anyway so the boot can finish. It shows its state in `systemctl status`, and pings the watchdog only while it's making progress. If it ever hangs, systemd restarts it instead of letting it quietly serve an old tip. Explorers being down isn't a hang: it keeps running and raises its alarms.
 
 ```ini
 [Service]

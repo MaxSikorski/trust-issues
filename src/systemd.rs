@@ -13,7 +13,8 @@
 //!   while Tor or the explorers are down.
 //! - `EXTEND_TIMEOUT_USEC=...` while we wait for that, so a slow first start
 //!   over Tor isn't killed by `TimeoutStartSec=`, but only while the node is
-//!   making progress: a start that hangs still times out.
+//!   making progress: a start that hangs still times out. A shutdown ends
+//!   the wait, so neither is sent after `STOPPING=1`.
 //! - `STATUS=...` after every poll round, shown by `systemctl status`.
 //! - `WATCHDOG=1` only while the node is making progress
 //!   ([`Node::seconds_since_progress`](crate::node::Node::seconds_since_progress)).
@@ -127,25 +128,38 @@ const START_EXTENSION_EVERY_SECS: u32 = 30;
 pub const START_CEILING_SECS: u64 = 30 * 60;
 
 /// Wait, checking every second, until the node has agreed a checkpoint with
-/// its sources, or for [`START_CEILING_SECS`] at most; the caller sends
-/// `READY=1` then. Meanwhile `send` asks systemd for more start-up time
-/// while the node is making progress.
+/// its sources, or for [`START_CEILING_SECS`] at most; it returns true and
+/// the caller sends `READY=1` then. Meanwhile `send` asks systemd for more
+/// start-up time while the node is making progress. A shutdown
+/// ([`Node::request_shutdown`]) ends the wait at once and returns false:
+/// after `STOPPING=1`, more start-up time would stretch the stop timeout.
 pub async fn wait_until_ready(
     node: &Node,
     poll_interval_secs: u64,
     mut send: impl FnMut(&str) -> bool,
-) {
+) -> bool {
     let started = tokio::time::Instant::now();
     let ceiling = Duration::from_secs(START_CEILING_SECS);
     let mut checks: u32 = 0;
-    while !node.is_ready() && started.elapsed() < ceiling {
+    let mut shutdown = std::pin::pin!(node.wait_for_shutdown());
+    loop {
+        if futures::FutureExt::now_or_never(&mut shutdown).is_some() {
+            return false;
+        }
+        if node.is_ready() || started.elapsed() >= ceiling {
+            return true;
+        }
         if checks.is_multiple_of(START_EXTENSION_EVERY_SECS)
             && should_ping(node.seconds_since_progress(), poll_interval_secs)
         {
             send(START_EXTENSION);
         }
         checks = checks.wrapping_add(1);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => return false,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
     }
 }
 

@@ -335,6 +335,9 @@ async fn shutdown_signal(node: &Node) {
         _ = term => {},
         _ = node.wait_for_shutdown() => {},
     }
+    // Before STOPPING=1, so the start-up wait has ended (and sends nothing
+    // more) whichever way the shutdown came.
+    node.request_shutdown();
     systemd::stopping();
     info!("shutting down");
 }
@@ -821,7 +824,9 @@ async fn main() -> Result<()> {
     let starting = node.clone();
     let (bind, poll_secs) = (cfg.rpc_bind, cfg.poll_interval_secs);
     tokio::spawn(async move {
-        systemd::wait_until_ready(&starting, poll_secs, systemd::notify).await;
+        if !systemd::wait_until_ready(&starting, poll_secs, systemd::notify).await {
+            return;
+        }
         let state = if starting.is_ready() {
             status_line(&starting)
         } else {

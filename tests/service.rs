@@ -193,6 +193,75 @@ async fn systemd_hears_ready_only_once_the_checkpoint_is_agreed() {
     );
 }
 
+#[test]
+fn the_readme_says_when_systemd_hears_ready() {
+    // A unit that waits minutes in "activating" needs a documented reason.
+    let readme =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    let systemd = readme
+        .split("**systemd:**")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n").next())
+        .expect("the README's systemd paragraph");
+    assert!(!systemd.contains("ready once the RPC server is listening"));
+    assert!(systemd.contains("checkpoint"), "{systemd}");
+    let minutes = format!("{} minutes", systemd::START_CEILING_SECS / 60);
+    assert!(systemd.contains(&minutes), "{systemd}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_during_a_slow_start_stops_the_ready_wait() {
+    // SIGTERM or the stop RPC while the sources are still agreeing a
+    // checkpoint. After STOPPING=1, asking systemd for more time would
+    // stretch the stop timeout, and READY=1 would be noise in the journal.
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::time::Instant;
+    use trust_issues::node::{ManualClock, Node};
+    use trust_issues::source::Source;
+    let blocks = build_chain(2, 1);
+    let (a, b) = (
+        FakeSource::honest("a", &blocks),
+        FakeSource::honest("b", &blocks),
+    );
+    for s in [&a, &b] {
+        s.with(|st| st.fail = Some(SourceError::Transport("down".into())));
+    }
+    let sources: Vec<Arc<dyn Source>> = vec![a, b];
+    let clock = Arc::new(ManualClock::new(u64::from(blocks[2].header.time) + 60));
+    let node = Arc::new(Node::new(
+        settings(Some((1, blocks[1].block_hash()))),
+        sources,
+        clock.clone(),
+    ));
+    let start = Instant::now();
+    let sent = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let waiter = tokio::spawn({
+        let (node, sent) = (node.clone(), sent.clone());
+        async move {
+            systemd::wait_until_ready(&node, 60, |_| {
+                sent.lock().unwrap().push(start.elapsed().as_secs());
+                true
+            })
+            .await
+        }
+    });
+    // Still starting, and still polling (failed polls count as progress).
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(sent.lock().unwrap().len(), 3);
+    node.request_shutdown();
+    let stopped_at = start.elapsed().as_secs();
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        clock.advance(30);
+        node.tick().await;
+    }
+    assert!(waiter.is_finished(), "the wait ends with the shutdown");
+    assert!(!waiter.await.unwrap(), "and says it didn't get ready");
+    let asked = sent.lock().unwrap().clone();
+    assert!(asked.iter().all(|&at| at < stopped_at), "{asked:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_start_that_never_agrees_stops_holding_up_boot() {
     // Tor still bootstrapping or every explorer down: each poll fails, but a

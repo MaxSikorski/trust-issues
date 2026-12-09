@@ -22,7 +22,7 @@ Run the wallet setup checks separately from Cargo.
 | the_demo_ends_not_synced_with_a_critical_tip_alarm | The last scene drops "synced" and raises the critical tip alarm |
 | the_demo_events_serialize_for_the_browser | The events become the JSON the web page reads |
 
-## service.rs: running as a service (7)
+## service.rs: running as a service (9)
 | Test | Checks |
 |---|---|
 | health_needs_no_login_and_says_only_up_and_synced | `/health` answers without a login with only up/ready/synced; `/status` still needs it; a source down 5+ minutes drops "synced" |
@@ -32,6 +32,8 @@ Run the wallet setup checks separately from Cargo.
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
 | systemd_hears_ready_only_once_the_checkpoint_is_agreed | No `READY=1` before the checkpoint is agreed. While starting and making progress, asks systemd for 90 s more every 30 s; stops asking once progress is older than the stall limit; the wait ends at the next check after the node is ready |
 | a_start_that_never_agrees_stops_holding_up_boot | With every explorer failing (each failed poll still counts as progress), six hours of polls a minute apart: the wait gives up at 30 minutes and no more start-up time is asked for after that, so boot isn't held up forever |
+| a_shutdown_during_a_slow_start_stops_the_ready_wait | A shutdown requested while the sources are still agreeing a checkpoint ends the start-up wait at once: it returns "not ready" and asks systemd for no more start-up time after that, while polls keep running for two more minutes (paused clock) |
+| the_readme_says_when_systemd_hears_ready | The README's systemd paragraph says ready waits for the checkpoint and gives up after 30 minutes (`START_CEILING_SECS`), not that it comes when the port opens |
 
 ## chain_rules.rs: the header chain (98)
 | Test | Checks |
@@ -672,4 +674,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 570 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 572 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -321,6 +321,9 @@ struct SourceState {
     /// hold kept the newest ones back: polling the same tip again keeps
     /// `follows_us`.
     traced_tip: Option<BlockHash>,
+    /// Its latest tip runs past a header more than two hours ahead of our
+    /// clock (see [`Node::follow_tip`]).
+    ahead_of_clock: bool,
     /// After a walk fails to connect, keep trying nearby tips but give
     /// this explorer a break from long walks until our tip changes or
     /// the wait runs out.
@@ -986,6 +989,9 @@ pub const UNSUPPORTED_RPC_MAX: usize = 64;
 /// How many unjudgeable blocks to remember (forgotten all at once past this).
 const UNJUDGED_MAX: usize = 1024;
 
+/// Raised while blocks look more than two hours ahead of our clock.
+const CLOCK_BEHIND: &str = "clock-behind";
+
 /// What fetching a block from one source came to.
 /// Why a saved state wasn't resumed.
 enum Restore {
@@ -1218,6 +1224,7 @@ impl Node {
                     tip_height: None,
                     follows_us: false,
                     traced_tip: None,
+                    ahead_of_clock: false,
                     catch_up_backoff: None,
                     resume_tip_walk: false,
                     last_matched_step: None,
@@ -2008,6 +2015,12 @@ impl Node {
         let res = f(session.unwrap_or_else(|| h.source.clone())).await;
         self.mark_progress();
         let now = self.clock.now();
+        let clock_behind = matches!(
+            res,
+            Err(SourceError::RateLimited {
+                retry_after: Some(_)
+            })
+        ) && self.clock_looks_behind();
         let mut st = lock(&h.state);
         // A lookup already on the wire can finish. Preserve its cooldown,
         // but don't pass its answer to a caller while the source is paused.
@@ -2030,11 +2043,23 @@ impl Node {
                     st.failures = failures;
                     st.last_error = Some(e.to_string());
                 }
-                let d = retry_after
-                    .filter(|&s| s > 0)
-                    .map(Duration::from_secs)
-                    .unwrap_or_else(|| backoff(failures, (self.settings.jitter)()))
-                    .min(BACKOFF_CAP);
+                // Honour the explorer's own wait past our backoff cap, up to an
+                // hour. An HTTP-date Retry-After is read against our clock, so
+                // while that looks behind, a long wait may be our mistake.
+                // A wait sent to an isolated (wallet) circuit still cools the
+                // whole source, but only up to our own cap, so it can't stop
+                // our tip polls for an hour (or tie that wallet lookup to our
+                // polling circuit for that long).
+                const RETRY_AFTER_CAP: Duration = Duration::from_secs(60 * 60);
+                let cap = if clock_behind || isolated {
+                    BACKOFF_CAP
+                } else {
+                    RETRY_AFTER_CAP
+                };
+                let d = match retry_after.filter(|&s| s > 0) {
+                    Some(s) => Duration::from_secs(s).min(cap),
+                    None => backoff(failures, (self.settings.jitter)()).min(BACKOFF_CAP),
+                };
                 st.cooling_until = st.cooling_until.max(Some(Instant::now() + d));
                 warn!(source = %h.source.name(), wait_secs = d.as_secs(), "rate limited; backing off");
             }
@@ -2119,7 +2144,10 @@ impl Node {
 
     fn healthy(&self, i: usize, now: u64) -> bool {
         let st = lock(&self.sources[i].state);
+        // Its tip must be on our chain (or connect to it): a source whose
+        // tip never lands there can't vouch that we're current.
         st.usable(now)
+            && st.follows_us
             && !st.lagging
             && st
                 .last_ok
@@ -2174,6 +2202,10 @@ impl Node {
 
     fn clear_alarm(&self, code: &str) {
         lock(&self.alarms).remove(code);
+    }
+
+    fn clock_looks_behind(&self) -> bool {
+        lock(&self.alarms).contains_key(CLOCK_BEHIND)
     }
 
     pub fn alarms(&self) -> BTreeMap<String, Alarm> {
@@ -2376,28 +2408,34 @@ impl Node {
                 }
                 match self.restore_chain(&s) {
                     Ok(saved) => chain.reuse_ancestors(saved),
-                    Err(why) => self.discard_saved_state(&why),
+                    Err(Restore::Discard(why) | Restore::TryLater(_, why)) => {
+                        self.discard_saved_state(&why)
+                    }
                 }
                 self.install_starting_chain(chain);
                 self.clear_alarm("starting");
                 info!(height, "fresh checkpoint after a stale saved tip");
                 return Ok(());
             }
+        } else if stale {
+            s.best.clear();
+        }
+        // Our own checks first: they need no explorer, so a saved chain that
+        // waits for our clock doesn't ask every explorer again each round.
+        let mut chain = self.restore_chain(&s)?;
+        if self.settings.checkpoint.is_none() {
             match self.reprove_saved_base(&s).await {
                 Ok(()) => {}
                 Err(Reprove::TooFew(why)) => return Err(Restore::TryLater(Box::new(s), why)),
                 Err(Reprove::Refused(why)) => return Err(Restore::Discard(why)),
             }
-        } else if stale {
-            s.best.clear();
         }
-        let mut chain = self.restore_chain(&s).map_err(Restore::Discard)?;
         if !s.best.is_empty() && !self.fetch_verified_body(chain.tip_hash()).await {
             warn!(
                 "the saved tip's block couldn't be proven; keeping only the checkpoint and the walk"
             );
             s.best.clear();
-            chain = self.restore_chain(&s).map_err(Restore::Discard)?;
+            chain = self.restore_chain(&s)?;
         }
         let (height, tip) = (chain.tip_height(), chain.tip_hash());
         self.restored.store(true, Ordering::SeqCst);
@@ -2490,20 +2528,24 @@ impl Node {
     /// rules (links, proof of work, exact difficulty, median time). Signet
     /// signatures can't be checked again without the blocks; only headers
     /// that passed them were ever saved, and the file is ours (0600).
-    fn restore_chain(&self, s: &crate::state::SavedState) -> Result<HeaderChain, String> {
+    fn restore_chain(&self, s: &crate::state::SavedState) -> Result<HeaderChain, Restore> {
         let params = bitcoin::params::Params::new(self.settings.network);
         if !derive_target(s.base.bits, &params).is_some_and(|t| s.base.validate_pow(t).is_ok()) {
-            return Err("the saved checkpoint fails its proof of work".into());
+            return Err(Restore::Discard(
+                "the saved checkpoint fails its proof of work".into(),
+            ));
         }
         let mut chain = self.chain_at_checkpoint(s.base_height, s.base);
         let expected = u32::try_from(s.best.len())
             .ok()
             .and_then(|n| s.base_height.checked_add(n))
-            .ok_or_else(|| "the saved chain runs past the largest height".to_string())?;
+            .ok_or_else(|| {
+                Restore::Discard("the saved chain runs past the largest height".into())
+            })?;
         let saved_floor = u32::try_from(s.walked.len())
             .ok()
             .and_then(|n| s.base_height.checked_sub(n))
-            .ok_or("the saved walk runs below genesis")?;
+            .ok_or_else(|| Restore::Discard("the saved walk runs below genesis".into()))?;
         chain.set_walk_floor(
             self.settings
                 .electrum_headers_from
@@ -2511,15 +2553,29 @@ impl Node {
                 .min(saved_floor),
         );
         for w in &s.walked {
-            chain.add_walked(*w)?;
+            chain.add_walked(*w).map_err(Restore::Discard)?;
         }
         if !s.best.is_empty() {
             let now = self.clock.now();
-            chain.check(&s.best, now).map_err(|e| e.to_string())?;
-            chain.connect(&s.best, now).map_err(|e| e.to_string())?;
+            match chain.check(&s.best, now) {
+                Ok(()) => {}
+                // Our own saved headers ahead of our clock: the clock went
+                // back. Keep them until it catches up.
+                Err(e @ ChainError::TimeTooNew { .. }) => {
+                    let why = format!("our clock may be behind: the saved chain's {e}");
+                    self.set_alarm(CLOCK_BEHIND, AlarmLevel::Warning, why.clone());
+                    return Err(Restore::TryLater(Box::new(s.clone()), why));
+                }
+                Err(e) => return Err(Restore::Discard(e.to_string())),
+            }
+            chain
+                .connect(&s.best, now)
+                .map_err(|e| Restore::Discard(e.to_string()))?;
         }
         if chain.tip_height() != expected {
-            return Err("the saved best chain doesn't connect end to end".into());
+            return Err(Restore::Discard(
+                "the saved best chain doesn't connect end to end".into(),
+            ));
         }
         Ok(chain)
     }
@@ -2899,6 +2955,9 @@ impl Node {
 
     async fn poll_tip(&self, i: usize) {
         let Ok(tip) = self.call(i, |s| async move { s.tip_hash().await }).await else {
+            // No tip this round, so no say on our clock: only sources that
+            // answered now count towards the clock-behind warning.
+            lock(&self.sources[i].state).ahead_of_clock = false;
             return;
         };
         self.follow_tip(i, tip).await;
@@ -2914,6 +2973,7 @@ impl Node {
                 st.tip_height = Some(h);
                 st.follows_us = true;
                 st.traced_tip = Some(tip);
+                st.ahead_of_clock = false;
             }
             self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
             return;
@@ -2924,25 +2984,27 @@ impl Node {
         {
             let mut st = lock(&self.sources[i].state);
             st.follows_us = st.traced_tip == Some(tip);
+            st.ahead_of_clock = false;
         }
         // Held just below a retarget until the walk back proves its
         // period's first header: nothing past it can be followed yet, so
         // fetching headers up to it would only spend the source's budget.
-        let waiting = {
-            let chain = self.read_chain();
-            lock(&self.retarget_hold)
-                .is_some_and(|at| chain.tip_height() + 1 >= at && !chain.walk_back_done())
-        };
-        if waiting {
+        if self.held_below_retarget() {
             return;
         }
         let Some((mut headers, from_tip)) = self.headers_to_our_chain(i, tip).await else {
+            // Its tip doesn't connect to our chain (yet): it has no height
+            // on it, so the lag check reports it as off our chain.
+            lock(&self.sources[i].state).tip_height = None;
             return;
         };
         let now = self.clock.now();
         // The cheap checks first (links, proof of work, difficulty, times),
         // so a bad header never costs us a block download.
         let checked = self.read_chain().check(&headers, now);
+        let mut ahead_of_clock = false;
+        // Where a header too new for our clock sits, if one does.
+        let mut too_new = None;
         match checked {
             Ok(()) => {}
             Err(ChainError::NeedPeriodStart { height, at }) => {
@@ -2967,19 +3029,34 @@ impl Node {
                     return;
                 }
             }
+            Err(ChainError::TimeTooNew { hash }) => {
+                // Too far ahead of *our* clock, which may be the one that's
+                // wrong (Core doesn't blame peers for this either): follow
+                // the headers before it, blame nobody, and try again next
+                // round. On signet its block's signature is still checked
+                // below: a forged one is a lie whatever our clock says.
+                ahead_of_clock = true;
+                lock(&self.sources[i].state).ahead_of_clock = true;
+                let at = headers.iter().position(|h| h.block_hash() == hash);
+                too_new = at;
+                headers.truncate(at.map_or(0, |at| at + 1));
+            }
             Err(e) => {
                 self.mark_bad(i, e.to_string());
                 return;
             }
         }
-        if self.settings.network == Network::Signet {
+        if self.settings.network == Network::Signet && !headers.is_empty() {
             match self.signed_prefix(i, &headers).await {
                 Some(n) => headers.truncate(n),
                 None => return,
             }
-            if headers.is_empty() {
-                return;
-            }
+        }
+        if let Some(at) = too_new {
+            headers.truncate(at);
+        }
+        if headers.is_empty() {
+            return;
         }
         let (result, added_headers) = {
             let mut chain = self.chain.write().unwrap_or_else(|e| e.into_inner());
@@ -3030,7 +3107,8 @@ impl Node {
                     }
                 }
                 let h = self.read_chain().height_of(&tip);
-                let follows_us = from_tip || h.is_some();
+                // Not while a header we hold back for our clock is in the way.
+                let follows_us = !ahead_of_clock && (from_tip || h.is_some());
                 {
                     let mut st = lock(&self.sources[i].state);
                     if added_headers {
@@ -3779,6 +3857,14 @@ impl Node {
         }
     }
 
+    /// Our tip is held just below a retarget until the walk back proves its
+    /// period's first header (see [`Node::hold_retarget`]).
+    fn held_below_retarget(&self) -> bool {
+        let chain = self.read_chain();
+        lock(&self.retarget_hold)
+            .is_some_and(|at| chain.tip_height() + 1 >= at && !chain.walk_back_done())
+    }
+
     /// Hold back the retarget header at `at`, with a warning saying why.
     /// The warning is about our best chain only: once it is past `at`, a
     /// header someone offers there on another branch changes nothing.
@@ -3948,17 +4034,23 @@ impl Node {
 
     fn update_lag(&self, now: u64) {
         let best = self.read_chain().tip_height();
+        let held = self.held_below_retarget();
         for h in &self.sources {
             let mut st = lock(&h.state);
-            match st.tip_height {
-                Some(t) if st.allows_request(now, RequestKind::Lookup) && best > t + LAG_BLOCKS => {
-                    let since = *st.behind_since.get_or_insert(now);
-                    st.lagging = now.saturating_sub(since) >= LAG_SECS;
-                }
-                _ => {
-                    st.behind_since = None;
-                    st.lagging = false;
-                }
+            let behind = st.allows_request(now, RequestKind::Lookup)
+                && match st.tip_height {
+                    Some(t) => best > t + LAG_BLOCKS,
+                    // It answers, but its tip never lands on our chain. One
+                    // held back for our clock is reported apart, and while
+                    // our own retarget hold stops us, no new tip can land.
+                    None => !held && !st.follows_us && !st.ahead_of_clock && st.last_ok.is_some(),
+                };
+            if behind {
+                let since = *st.behind_since.get_or_insert(now);
+                st.lagging = now.saturating_sub(since) >= LAG_SECS;
+            } else {
+                st.behind_since = None;
+                st.lagging = false;
             }
         }
     }
@@ -4032,23 +4124,47 @@ impl Node {
             self.clear_alarm("too-few-sources");
         }
 
+        // One source could be lying about the time; two agreeing on a block
+        // from our future point at our clock.
+        let ahead = (0..self.sources.len())
+            .filter(|&i| {
+                let st = lock(&self.sources[i].state);
+                st.usable(now) && st.ahead_of_clock
+            })
+            .count();
+        if ahead >= MIN_AGREEING {
+            self.set_alarm(
+                CLOCK_BEHIND,
+                AlarmLevel::Warning,
+                format!(
+                    "our clock may be behind: {ahead} sources offer a block more than two hours ahead of it; we'll follow it once our clock gets there (check NTP)"
+                ),
+            );
+        } else {
+            self.clear_alarm(CLOCK_BEHIND);
+        }
+
         for i in 0..self.sources.len() {
             let name = self.name(i);
-            let (lagging, bad_expired) = {
+            let (lagging, off_chain, bad_expired) = {
                 let mut st = lock(&self.sources[i].state);
                 let expired = st.bad_reason.is_some() && st.bad_until <= now;
                 if expired {
                     st.bad_reason = None;
                 }
-                (st.lagging, expired)
+                (st.lagging, st.tip_height.is_none(), expired)
             };
             if lagging {
                 self.set_alarm(
                     &format!("source-lagging:{name}"),
                     AlarmLevel::Warning,
-                    format!(
-                        "{name} has been more than {LAG_BLOCKS} blocks behind for over 30 minutes"
-                    ),
+                    if off_chain {
+                        format!("{name}'s tip hasn't been on our chain for over 30 minutes")
+                    } else {
+                        format!(
+                            "{name} has been more than {LAG_BLOCKS} blocks behind for over 30 minutes"
+                        )
+                    },
                 );
             } else {
                 self.clear_alarm(&format!("source-lagging:{name}"));

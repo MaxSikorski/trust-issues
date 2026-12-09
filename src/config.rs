@@ -240,6 +240,12 @@ fn host_port(url: &str) -> Option<(String, u16)> {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
+    // Tor ignores the labels in front of an onion's service id, and every
+    // port of one onion reaches the same operator: one onion, one explorer.
+    if let Some(rest) = host.strip_suffix(".onion") {
+        let service = rest.rsplit('.').next().unwrap_or(rest);
+        return Some((format!("{service}.onion"), 0));
+    }
     // Every spelling of "this machine" is one machine: localhost, 127.0.0.0/8,
     // ::1 and the IPv4-mapped form.
     let loopback = host == "localhost"
@@ -489,10 +495,12 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
             t.parse::<u32>()
                 .map_err(|_| number_error("electrum_headers_from"))?,
         ),
-        // Sparrow keeps its own signet headers from this height and asks for them when a payment confirms.
+        // Wallets keep their own signet headers up to a height and ask us for
+        // the rest: Electrum desktop 4.8.4 from 316512 (its checkpoints end at
+        // 316511), Sparrow from 318528. 316512 is 157 x 2016, a whole chunk.
         None => file
             .electrum_headers_from
-            .or((network == Network::Signet && electrum_bind.is_some()).then_some(318_528)),
+            .or((network == Network::Signet && electrum_bind.is_some()).then_some(316_512)),
     };
 
     if file.rpc_user.as_deref().is_some_and(|u| u.contains(':')) {
@@ -500,6 +508,16 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
             "rpc_user cannot contain ':' because it separates the Basic username and password"
                 .into(),
         ));
+    }
+    // bitcoind reads an empty rpcpassword as "cookie only"; here it would be a
+    // real login with no password, so a blank one is refused.
+    for (setting, value) in [
+        ("rpc_user", &file.rpc_user),
+        ("rpc_password", &file.rpc_password),
+    ] {
+        if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            return Err(blank(setting));
+        }
     }
     let requests_per_sec = match o.requests_per_sec.as_deref().map(str::trim) {
         Some("") => return Err(blank("requests_per_sec")),
@@ -575,6 +593,12 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
     };
     let mut sources: Vec<SourceSpec> = Vec::new();
     for (name, url) in raw_sources {
+        // Alarms and pausesource find a source by its name.
+        if sources.iter().any(|p| p.name == name) {
+            return Err(ConfigError::BadValue(format!(
+                "two sources are named {name:?}; give each source its own name"
+            )));
+        }
         let route = route_for(&url, tor_socks).map_err(|e| match e {
             // Say which source it was, since the URL itself isn't shown.
             ConfigError::UrlHasLogin(_) => ConfigError::BadValue(format!(
@@ -590,7 +614,7 @@ pub fn load_config(file_text: Option<&str>, o: &Overrides) -> Result<Config, Con
         let key = host_port(&url);
         if let Some(prev) = sources.iter().find(|p| host_port(&p.url) == key) {
             return Err(ConfigError::BadValue(format!(
-                "sources {:?} and {name:?} use the same host and port; one explorer can only be one source",
+                "sources {:?} and {name:?} use the same host and port (or the same onion); one explorer can only be one source",
                 prev.name
             )));
         }

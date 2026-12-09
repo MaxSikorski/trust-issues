@@ -11,6 +11,9 @@ services:
   trust-issues:
     environment:
       TRUST_ISSUES_ELECTRUM_BIND: 0.0.0.0:50001
+      # The header floor is 316512 by default (Electrum desktop's signet
+      # checkpoints end at 316511). Lower it only for older wallet history:
+      # TRUST_ISSUES_ELECTRUM_HEADERS_FROM: "316512"
     networks:
       backend: {ipv4_address: 172.31.250.243}
 

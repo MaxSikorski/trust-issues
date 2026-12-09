@@ -860,3 +860,66 @@ async fn saved_ancestors_the_walk_will_never_reach_are_released() {
         assert_eq!(c.saved_ancestors_len(), 0);
     });
 }
+
+#[tokio::test]
+async fn a_retired_broadcast_survives_a_restart_and_comes_back_after_a_reorg() {
+    use trust_issues::node::BROADCAST_FIRST_CHECK_SECS;
+    let blocks = slow_chain(30);
+    let (a, b) = (source("a", &blocks), source("b", &blocks));
+    let (node, clock) = node_over(&[a.clone(), b.clone()], &blocks, 20);
+    node.start().await.unwrap();
+    node.tick().await;
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let txid = node.broadcast(&tx_hex(&tx)).await.unwrap();
+    // Someone else's spend of the same input is mined at 31.
+    let conflict = spend(&blocks[1].txdata[0], 0, 3000, 9);
+    let mut mined = blocks.clone();
+    mined.push(mine(
+        &blocks[30].header,
+        31,
+        vec![conflict],
+        1,
+        REGTEST_BITS,
+    ));
+    for s in [&a, &b] {
+        s.set_chain(&mined);
+        s.with(|st| {
+            st.mempool.clear();
+            st.unknown_status_404 = true;
+            st.reject_body = Some(
+                r#"sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}"#
+                    .into(),
+            );
+        });
+    }
+    node.tick().await;
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert!(node.our_mempool().is_empty(), "retired");
+    let saved = node.save_state().unwrap();
+
+    let (again, clock) = node_over(&[a.clone(), b.clone()], &mined, 20);
+    again.load_state(&saved).unwrap();
+    again.start().await.unwrap();
+    again.tick().await;
+    clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    again.recheck_broadcasts().await;
+    assert!(again.our_mempool().is_empty(), "retired again");
+    assert!(
+        alarm_codes(&again)
+            .iter()
+            .all(|c| !c.starts_with("broadcast-")),
+        "{:?}",
+        alarm_codes(&again)
+    );
+    // A longer branch from 30 without the conflict: ours is valid again.
+    let other = fork(&mined, 30, 2, 2);
+    for s in [&a, &b] {
+        s.set_chain(&other);
+        s.with(|st| st.reject_body = None);
+    }
+    again.tick().await;
+    again.recheck_broadcasts().await;
+    assert_eq!(again.our_mempool(), vec![(txid, tx_hex(&tx).len() / 2)]);
+    assert!(a.with(|st| st.mempool.contains_key(&txid)), "re-sent");
+}

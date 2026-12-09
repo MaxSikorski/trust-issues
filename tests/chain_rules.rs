@@ -653,6 +653,46 @@ async fn a_retarget_proceeds_while_the_deep_walk_is_still_in_progress() {
     assert!(!node.alarms().contains_key("retarget-held"));
 }
 
+#[tokio::test]
+async fn an_honest_source_isnt_called_off_our_chain_while_our_retarget_hold_lasts() {
+    use std::sync::Arc;
+    use trust_issues::node::{LAG_SECS, ManualClock, Node};
+
+    let blocks = slow_chain(34);
+    let a = indexed_source("a", &blocks[..=33]);
+    let b = indexed_source("b", &blocks[..=33]);
+    // Nobody serves the header just below the checkpoint yet, so the walk
+    // back to the period's first header (at 16) stays unfinished.
+    for s in [&a, &b] {
+        s.with(|st| st.missing_header = Some(blocks[19].block_hash()));
+    }
+    let clock = Arc::new(ManualClock::new(now_after(&blocks)));
+    let node = Node::new(
+        settings(Some((20, blocks[20].block_hash()))),
+        vec![a.clone(), b.clone()],
+        clock.clone(),
+    )
+    .with_chain_params(retargeting_regtest());
+    node.start().await.expect("start");
+    node.tick().await;
+    assert!(node.alarms().contains_key("retarget-held"));
+    assert_eq!(node.with_chain(|c| c.tip_height()), 31);
+    // A new block: their tip moves on while we're still held at 31.
+    for s in [&a, &b] {
+        s.set_chain(&blocks);
+    }
+    for _ in 0..LAG_SECS / 60 + 2 {
+        clock.advance(60);
+        node.tick().await;
+    }
+    let alarms = node.alarms();
+    assert!(alarms.contains_key("retarget-held"), "{alarms:?}");
+    assert!(
+        !alarms.keys().any(|k| k.starts_with("source-lagging:")),
+        "the hold is ours, not theirs: {alarms:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn catching_up_more_than_2016_blocks_after_explorers_come_back() {
     let blocks = slow_chain(2100);

@@ -15,7 +15,7 @@ use trust_issues::config::{Config, Overrides, Route, load_config};
 use trust_issues::esplora::EsploraSource;
 use trust_issues::limits::{DEFAULT_BURST, os_jitter};
 use trust_issues::node::{Node, Settings, SystemClock};
-use trust_issues::rpc::{Auth, router};
+use trust_issues::rpc::{Auth, router_with_peer_networks};
 use trust_issues::source::Source;
 use trust_issues::systemd;
 
@@ -335,6 +335,9 @@ async fn shutdown_signal(node: &Node) {
         _ = term => {},
         _ = node.wait_for_shutdown() => {},
     }
+    // Before STOPPING=1, so the start-up wait has ended (and sends nothing
+    // more) whichever way the shutdown came.
+    node.request_shutdown();
     systemd::stopping();
     info!("shutting down");
 }
@@ -778,13 +781,20 @@ async fn main() -> Result<()> {
         info!(ping_every_secs = every.as_secs(), "systemd watchdog on");
     }
 
-    let app = router(
+    let app = router_with_peer_networks(
         node.clone(),
         Auth {
             cookie_password,
             user: cfg.rpc_user.clone(),
             password: cfg.rpc_password.clone(),
         },
+        cfg.sources
+            .iter()
+            .map(|s| match s.route {
+                Route::Tor(_) => "onion",
+                Route::Direct => "not_publicly_routable",
+            })
+            .collect(),
     );
     let listener = tokio::net::TcpListener::bind(cfg.rpc_bind)
         .await
@@ -809,21 +819,34 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    systemd::ready(&format!(
-        "listening on {}, {}",
-        cfg.rpc_bind,
-        status_line(&node)
-    ));
+    // Ready for Lightning once the checkpoint is agreed (or after 30 minutes
+    // at most), not when the port opens.
+    let starting = node.clone();
+    let (bind, poll_secs) = (cfg.rpc_bind, cfg.poll_interval_secs);
+    tokio::spawn(async move {
+        if !systemd::wait_until_ready(&starting, poll_secs, systemd::notify).await {
+            return;
+        }
+        let state = if starting.is_ready() {
+            status_line(&starting)
+        } else {
+            warn!(
+                minutes = systemd::START_CEILING_SECS / 60,
+                "the sources haven't agreed a checkpoint yet; telling systemd we're ready anyway so the boot can finish. Calls answer \"warming up\" until they agree"
+            );
+            "still waiting for the sources to agree a checkpoint".into()
+        };
+        systemd::ready(&format!("listening on {bind}, {state}"));
+    });
     let shutdown_node = node.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal(&shutdown_node).await;
-            if let Some(task) = electrum {
-                task.abort();
-                let _ = task.await;
-            }
-        })
-        .await?;
+    trust_issues::rpc::serve(listener, app, async move {
+        shutdown_signal(&shutdown_node).await;
+        if let Some(task) = electrum {
+            task.abort();
+            let _ = task.await;
+        }
+    })
+    .await?;
     drain_and_save(&node, &cfg.data_dir, &on_disk).await
 }
 
@@ -858,6 +881,8 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use trust_issues::demo::fakes::{FakeSource, build_chain, started_node};
+    #[cfg(unix)]
+    use trust_issues::rpc::router;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(

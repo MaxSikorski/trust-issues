@@ -115,6 +115,17 @@ pub trait Source: Send + Sync {
     async fn tip_height(&self) -> Result<u32, SourceError>;
     async fn block_hash_at(&self, height: u32) -> Result<BlockHash, SourceError>;
     async fn header(&self, hash: BlockHash) -> Result<Header, SourceError>;
+    /// Up to `max` consecutive headers going down from `height` on the
+    /// source's best chain, `height` first, each with the height it claims.
+    /// Unproven: the caller checks every hash. A source without a bulk
+    /// endpoint keeps this default.
+    async fn headers_down_from(
+        &self,
+        _height: u32,
+        _max: usize,
+    ) -> Result<Vec<(u32, Header)>, SourceError> {
+        Err(SourceError::NotFound)
+    }
     async fn raw_block(&self, hash: BlockHash) -> Result<Vec<u8>, SourceError>;
     /// Set `started` on the first body bytes so an old-block lookup can
     /// give an active download time to finish. Buffered sources can just

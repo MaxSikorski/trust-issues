@@ -171,7 +171,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | two_stalled_downloads_dont_hold_up_a_third_ready_source | Paused time, three explorers, two stalled on the download: the ready one has the block followed within the 10 s wait plus a second, at most 3 downloads (c8b7481 waited behind both) |
 | many_callers_across_many_explorers_make_at_most_three_downloads_of_a_block | Paused time: 20 `getblock` calls for one block across 5 slow explorers (whose own limits would allow 10) make at most 3 downloads |
 
-## proofs_fees_limits.rs: proofs, fees, politeness (14)
+## proofs_fees_limits.rs: proofs, fees, politeness (15)
 | Test | Checks |
 |---|---|
 | verified_block_must_match_hash_and_merkle_root | Wrong hash, edited transaction, garbage: all refused |
@@ -187,9 +187,10 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | backoff_doubles_from_five_seconds_to_a_ten_minute_cap | 5, 10, 20 … 600 s, plus jitter |
 | the_coinbase_height_matches_cores_bip34_encoding | BIP34 as Core writes `CScript() << height`: 0 as OP_0, 1 to 16 as OP_1..OP_16 (a one-byte push of them refused), 128 and 255 with a 0x00 sign byte, 32768 and 8388608, the real 331314; trailing bytes allowed, non-minimal or wrong pushes refused |
 | duplicated_merkle_nodes_only_prove_the_left_position | The last leaf in a three-transaction block proves position 2. Fabricated right children at leaf and interior levels and positions outside the tree fail |
+| quotes_below_the_floor_alone_are_not_a_disagreement | Quotes are compared after the 1 sat/vB floor, as served: 0.25 against 1 and 0.1 against 2 aren't a disagreement; 0.25 against 3 and 0.5 against 2.5 still are |
 | spare_tokens_preserve_the_reserve_and_never_book_future_slots | An idle one-token bucket at 0.25 req/s serves Electrum again after four seconds, and a bucket below 0.25 req/s never serves Electrum. In a two-token bucket, spare admissions preserve one ordinary token and leave tickets and refunds intact |
 
-## fee_coverage.rs: fee coverage and warnings (9)
+## fee_coverage.rs: fee coverage and warnings (10)
 
 | Test | Checks |
 |---|---|
@@ -202,6 +203,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | fee_sampling_has_the_same_request_budget_with_and_without_a_band | Positive and zero-claim chains match the original per-explorer call counts through poll, historical and repeated getblock, fee RPCs, status reads, a 429 and restore. Only twelve heights count. |
 | only_verified_bodies_on_the_current_best_branch_contribute | A verified losing branch leaves the band intact. Tip expiry or a winning fork drops the proposal from 80 to 50, and the new branch contributes its previously cached bodies. |
 | a_split_only_at_long_targets_raises_no_disagreement_alarm | Explorers agree for the next block and differ 9x at 144 blocks: no fee-disagreement alarm (urgent targets only, as before). |
+| quotes_below_the_relay_floor_dont_raise_a_disagreement | One explorer quotes 0.25 sat/vB (Core's newer 0.1 relay minimum), two quote 1: the node serves 1 and raises no fee-disagreement alarm. |
 
 ## config_rules.rs: safety rails (16)
 | Test | Checks |
@@ -650,4 +652,4 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 553 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 555 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -325,3 +325,19 @@ fn spare_tokens_preserve_the_reserve_and_never_book_future_slots() {
     assert!(b.try_take_spare(now + Duration::from_secs(4)));
     assert_eq!(b.take(now + Duration::from_secs(4)), Duration::ZERO);
 }
+
+#[test]
+fn quotes_below_the_floor_alone_are_not_a_disagreement() {
+    // 0.25 and 1.0 both serve 1 sat/vB, so there is nothing to warn about.
+    let d = fees::decision(&[0.25, 1.0, 1.0], 2, 1000.0, None);
+    assert_eq!(d.served, Some(1.0));
+    assert!(!d.disagreement());
+    assert!(!fees::disagree(&[0.25, 1.0]));
+    // Two sources: 0.1 and 2.0 are 1 and 2 once floored, exactly twice.
+    let d = fees::decision(&[0.1, 2.0], 2, 1000.0, None);
+    assert_eq!(d.served, Some(2.0));
+    assert!(!d.disagreement());
+    // A real split above the floor still counts.
+    assert!(fees::decision(&[0.25, 1.0, 3.0], 2, 1000.0, None).disagreement());
+    assert!(fees::disagree(&[0.5, 2.5]));
+}

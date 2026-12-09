@@ -22,7 +22,7 @@ Run the wallet setup checks separately from Cargo.
 | the_demo_ends_not_synced_with_a_critical_tip_alarm | The last scene drops "synced" and raises the critical tip alarm |
 | the_demo_events_serialize_for_the_browser | The events become the JSON the web page reads |
 
-## service.rs: running as a service (5)
+## service.rs: running as a service (9)
 | Test | Checks |
 |---|---|
 | health_needs_no_login_and_says_only_up_and_synced | `/health` answers without a login with only up/ready/synced; `/status` still needs it; a source down 5+ minutes drops "synced" |
@@ -30,6 +30,10 @@ Run the wallet setup checks separately from Cargo.
 | the_watchdog_pings_only_while_the_node_makes_progress | No ping once progress is older than one poll interval plus 180 s |
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
 | notify_sends_one_datagram_to_the_socket | One datagram to the socket; abstract `@` sockets refused |
+| systemd_hears_ready_only_once_the_checkpoint_is_agreed | No `READY=1` before the checkpoint is agreed. While starting and making progress, asks systemd for 90 s more every 30 s; stops asking once progress is older than the stall limit; the wait ends at the next check after the node is ready |
+| a_start_that_never_agrees_stops_holding_up_boot | With every explorer failing (each failed poll still counts as progress), six hours of polls a minute apart: the wait gives up at 30 minutes and no more start-up time is asked for after that, so boot isn't held up forever |
+| a_shutdown_during_a_slow_start_stops_the_ready_wait | A shutdown requested while the sources are still agreeing a checkpoint ends the start-up wait at once: it returns "not ready" and asks systemd for no more start-up time after that, while polls keep running for two more minutes (paused clock) |
+| the_readme_says_when_systemd_hears_ready | The README's systemd paragraph says ready waits for the checkpoint and gives up after 30 minutes (`START_CEILING_SECS`), not that it comes when the port opens |
 
 ## chain_rules.rs: the header chain (99)
 | Test | Checks |
@@ -208,7 +212,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_split_only_at_long_targets_raises_no_disagreement_alarm | Explorers agree for the next block and differ 9x at 144 blocks: no fee-disagreement alarm (urgent targets only, as before). |
 | quotes_below_the_relay_floor_dont_raise_a_disagreement | One explorer quotes 0.25 sat/vB (Core's newer 0.1 relay minimum), two quote 1: the node serves 1 and raises no fee-disagreement alarm. |
 
-## config_rules.rs: safety rails (16)
+## config_rules.rs: safety rails (19)
 | Test | Checks |
 |---|---|
 | only_signet_and_regtest_are_allowed | Mainnet, testnet and testnet4 are refused |
@@ -227,14 +231,18 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | config_debug_omits_credentials | Both Debug formats omit the configured username and password. |
 | rpc_user_cannot_contain_a_colon | Loading a username with a colon reports the field and delimiter without echoing the login. A colon in the password is accepted. |
 | zmq_settings_accept_only_private_tcp_endpoints_and_default_off | Both topics default off, accept loopback and private IPv4/IPv6 endpoints, and reject public, wildcard and malformed endpoints. |
+| a_blank_rpc_password_or_user_is_refused | A blank or whitespace-only `rpc_user` or `rpc_password` is refused by name, without echoing the other value; a password with spaces inside is kept as written |
+| two_sources_with_one_name_are_refused | Two sources with one name (after trimming) are refused, from the file and from the list; different names load |
+| an_onion_is_one_explorer_whatever_its_subdomain_or_port | `www.`, `a.b.`, another port or upper case in front of the same onion is the same explorer; two different onions are two |
 
-## config_env.rs: settings from flags and environment variables (23)
+## config_env.rs: settings from flags and environment variables (24)
 | Test | Checks |
 |---|---|
 | environment_variables_alone_are_enough | No file needed: network, Tor, bind and data dir from the environment, default onion sources |
 | flags_beat_environment_variables_which_beat_the_file | Precedence: flag, then environment variable, then file |
 | electrum_is_opt_in_and_uses_flag_env_file_precedence | The real binary shows Electrum off by default, accepts file, environment and flag overrides in order, and rejects an invalid address |
-| electrum_header_floor_defaults_only_for_a_signet_listener | Checks the default with the listener on and off for signet and regtest. |
+| electrum_header_floor_defaults_only_for_a_signet_listener | Checks the default (316512, where Electrum desktop's signet checkpoints end) with the listener on and off for signet and regtest. |
+| the_public_docs_give_the_same_electrum_header_floor | README.md and examples/signet.toml both name 316512 and no longer tell Electrum desktop users to set 0 (a walk back to genesis) or call 318528 the default. |
 | electrum_header_floor_accepts_genesis_and_requires_a_block_height | The environment overrides the TOML height. Genesis is accepted, malformed and out-of-range heights are refused. |
 | neither_a_flag_nor_an_environment_variable_can_pick_mainnet | Mainnet and testnets are refused from both routes |
 | sources_from_the_environment_follow_the_same_rules | Clearnet, a single source and malformed entries (each next to two good ones) are refused; onion plus a home machine is routed correctly |
@@ -296,7 +304,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_source_that_leaves_our_chain_is_flagged_as_off_it | An explorer that followed us to 12 and switches to a tip it can't serve is flagged after 30 min with "hasn't been on our chain" (on 4d7ea63 its old height hid it) |
 | the_clock_behind_warning_goes_when_the_sources_that_raised_it_stop_answering | Three explorers raise `clock-behind`; NTP fixes the clock as two of them stop answering, and the warning goes (on 4d7ea63 their stale flags kept it up) |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (145)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (156)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -444,6 +452,17 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_failed_conflict_lookup_is_retried_on_the_same_tip | A conflict is mined but the first lookup's circuit fails on both explorers. The next check, with no new block, looks again and retires the broadcast quietly. |
 | testmempoolaccept_uses_an_isolated_circuit | `testmempoolaccept` looks up its inputs on one fresh circuit per explorer, never the polling one. |
 | a_follow_up_fetches_the_confirming_block_off_the_polling_circuit | When a follow-up proves our transaction mined in a block polling couldn't fetch, it fetches that block on its own circuit. |
+| pausesource_takes_minutes_as_text_the_way_bitcoin_cli_sends_them | Minutes as a numeric string work (positional and named), with the same 1-1440 range; blank, padded, fractional, negative, word and overflowing strings get -8 |
+| lnds_getinfo_probe_gets_method_not_found_without_a_warning | `getinfo` gets -32601 and HTTP 404 with no WARN and no `/status` listing; other unknown methods still warn and are listed |
+| an_empty_fixed_password_is_no_login_at_all | With an empty fixed password (built directly, past the config check), `user:` and `:` get 401 and the cookie still works |
+| getpeerinfo_has_every_field_bitcoin_cores_readers_expect | Each healthy explorer has Core's full shape (services, last send/receive at its last answer, conntime at start, zero counters, empty inflight and permissions) with the old fields unchanged; `network` only when the server was given the sources' routes |
+| a_missing_login_is_refused_before_the_body_is_read | A stalled 2 MB body without a login gets 401 at once (paused clock) |
+| idle_and_trickling_connections_are_closed_after_30_seconds | Over in-memory pipes with `rpc::serve`: a head trickled one line every 10 s is closed at 30 s; a kept-alive connection can send again at 29 s and is closed 30 s after its last answer |
+| a_slow_body_gets_408_but_a_slow_answer_is_not_cut | A logged-in client that stalls its body gets 408 at 30 s; a 40-second broadcast still gets its txid |
+| silent_connections_cannot_lock_a_logged_in_client_out | 264 connections that never send anything don't hold up LND: a new logged-in connection and one already open both answer at once (paused clock). The oldest silent connections are closed to make room; the newest 63 stay open |
+| a_client_picked_for_eviction_keeps_its_connection_once_it_logs_in | LND's request head is waiting when 64 silent connections arrive, so it's picked to make room before the server has read it. It still logs in, its body arrives later and it gets its 200, and the kept-alive connection answers again |
+| a_request_already_sent_survives_a_burst_of_silent_connections | A whole request (CLN's bitcoin-cli style) is waiting when 64 silent connections arrive: it's answered, and one more connection then closes only the oldest silent one, so the cap still holds |
+| a_body_cut_short_is_a_bad_request_not_too_large | A logged-in request whose body stops short (the client closes its side) gets 400, not 413 |
 
 ## saved_state.rs: restarts (25)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
@@ -739,4 +758,4 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 631 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 650 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

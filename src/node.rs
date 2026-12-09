@@ -1989,12 +1989,14 @@ impl Node {
         self.clock.now_millis()
     }
 
+    /// Start a graceful shutdown: the `stop` RPC, or a signal to the
+    /// process. Everything waiting in [`Node::wait_for_shutdown`] hears it.
     #[cfg(feature = "server")]
-    pub(crate) fn request_shutdown(&self) {
+    pub fn request_shutdown(&self) {
         self.shutdown_requested.send_replace(true);
     }
 
-    /// Wait for an RPC to request graceful shutdown, even if it already did.
+    /// Wait for a graceful shutdown to be requested, even if it already was.
     #[cfg(feature = "server")]
     pub async fn wait_for_shutdown(&self) {
         self.shutdown_requested

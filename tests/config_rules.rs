@@ -439,3 +439,100 @@ fn zmq_settings_accept_only_private_tcp_endpoints_and_default_off() {
         }
     }
 }
+
+#[test]
+fn a_blank_rpc_password_or_user_is_refused() {
+    // bitcoind reads an empty rpcpassword as "cookie only"; here it would have
+    // become a real login with no password, so it is refused instead.
+    let sources = two_local_sources("http://localhost:3002", "http://localhost:3003");
+    for (user, password) in [
+        ("'fixture-user'", "''"),
+        ("'fixture-user'", "'  '"),
+        ("''", "'fixture-password'"),
+        ("' '", "''"),
+    ] {
+        let text = format!("rpc_user = {user}\nrpc_password = {password}\n{sources}");
+        let err = parse_config(&text).unwrap_err().to_string();
+        assert!(
+            err.contains("must not be empty or blank") && err.contains("rpc_"),
+            "{user} {password}: {err}"
+        );
+        assert!(!err.contains("fixture"), "{err}");
+    }
+    let err = parse_config(&format!("rpc_password = ''\n{sources}")).unwrap_err();
+    assert!(err.to_string().contains("rpc_password"), "{err}");
+    let ok = format!("rpc_user = 'fixture-user'\nrpc_password = ' fixture password '\n{sources}");
+    assert_eq!(
+        parse_config(&ok).unwrap().rpc_password.as_deref(),
+        Some(" fixture password "),
+        "a password with spaces in it is still a password, kept as written"
+    );
+}
+
+#[test]
+fn two_sources_with_one_name_are_refused() {
+    // Alarms and pausesource find a source by its name, so two sources with
+    // one name would clear each other's alarms.
+    let text = two_local_sources("http://127.0.0.1:3002", "http://127.0.0.1:3003")
+        .replace("name = \"b\"", "name = \" a \"");
+    let err = parse_config(&text).unwrap_err().to_string();
+    assert!(err.contains("two sources are named \"a\""), "{err}");
+    let o = Overrides {
+        sources: Some("x=http://127.0.0.1:3002,x=http://127.0.0.1:3003".into()),
+        ..Overrides::default()
+    };
+    let err = load_config(Some("network = \"regtest\"\n"), &o).unwrap_err();
+    assert!(
+        err.to_string().contains("two sources are named \"x\""),
+        "{err}"
+    );
+    let o = Overrides {
+        sources: Some("x=http://127.0.0.1:3002,y=http://127.0.0.1:3003".into()),
+        ..Overrides::default()
+    };
+    assert_eq!(
+        load_config(Some("network = \"regtest\"\n"), &o)
+            .unwrap()
+            .sources
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn an_onion_is_one_explorer_whatever_its_subdomain_or_port() {
+    // Tor ignores the labels in front of a v3 onion address, and every port
+    // of one onion reaches the same operator.
+    let host = MEMPOOL_ONION.trim_start_matches("http://");
+    for other in [
+        format!("http://www.{host}"),
+        format!("http://a.b.{host}"),
+        format!("http://{host}:8080"),
+        format!("http://WWW.{}", host.to_uppercase()),
+    ] {
+        let o = Overrides {
+            tor_socks: Some("127.0.0.1:9050".into()),
+            sources: Some(format!("a={MEMPOOL_ONION}/signet/api,b={other}/signet/api")),
+            ..Overrides::default()
+        };
+        let err = load_config(Some("network = \"signet\"\n"), &o).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("one explorer can only be one source"),
+            "{other}: {err}"
+        );
+    }
+    let o = Overrides {
+        tor_socks: Some("127.0.0.1:9050".into()),
+        sources: Some(format!(
+            "a={MEMPOOL_ONION}/signet/api,b={EMZY_ONION}/signet/api"
+        )),
+        ..Overrides::default()
+    };
+    let cfg = load_config(Some("network = \"signet\"\n"), &o).unwrap();
+    assert_eq!(
+        cfg.sources.len(),
+        2,
+        "two different onions are two explorers"
+    );
+}

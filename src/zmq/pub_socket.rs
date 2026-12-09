@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::Notify,
     task::{JoinHandle, JoinSet},
 };
@@ -35,6 +35,9 @@ pub(super) struct Timeouts {
     pub(super) unsubscribed: Duration,
     /// Closed if one write takes this long: it has stopped reading. It loses
     /// what was queued, like any reconnect, and LND fills the gap over RPC.
+    /// Small writes land in the kernel's buffers, so a peer that stops reading
+    /// is only noticed once those fill. A peer whose host vanished is left to
+    /// TCP keepalive (see `listen`).
     pub(super) stalled_write: Duration,
 }
 
@@ -112,7 +115,7 @@ impl PubSocket {
         timeouts: Timeouts,
         topics: Topics,
     ) -> io::Result<(Self, SocketAddr)> {
-        let listener = TcpListener::bind(addr).await?;
+        let listener = listen(addr)?;
         let bound = listener.local_addr()?;
         let peers = Peers::default();
         let listener = tokio::spawn(accept(listener, bound, peers.clone(), timeouts, topics));
@@ -184,6 +187,24 @@ impl PubSocket {
             .write_gate = Some(gate.clone());
         gate
     }
+}
+
+/// Like `TcpListener::bind`, with TCP keepalive on: accepted connections
+/// inherit it, so the OS drops a subscriber whose host vanished without a FIN
+/// or reset, which may never make a write block. It uses the OS's timing
+/// (about two hours of silence on Linux and macOS by default).
+pub(super) fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    // As TcpListener::bind does, so a restart can rebind at once.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.set_keepalive(true)?;
+    socket.bind(addr)?;
+    socket.listen(128)
 }
 
 impl Drop for PubSocket {

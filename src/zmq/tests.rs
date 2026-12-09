@@ -663,3 +663,16 @@ async fn zmq_separate_endpoints_keep_only_peers_of_their_own_topic() {
     expect_wire(&mut lnd_blocks, b"rawblock", b"block", 0).await;
     expect_wire(&mut lnd_txs, b"rawtx", b"tx", 0).await;
 }
+
+#[tokio::test]
+async fn zmq_connections_use_tcp_keepalive() {
+    // A subscriber whose host vanishes without a FIN or reset may never make a
+    // write block, so only TCP keepalive notices it and frees the slot.
+    let listener = pub_socket::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    let accepted = tokio::net::TcpSocket::from_std_stream(accepted.into_std().unwrap());
+    assert!(accepted.keepalive().unwrap());
+}

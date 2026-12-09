@@ -635,7 +635,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-## src/zmq/tests.rs: publisher and RPC (15)
+## src/zmq/tests.rs: publisher and RPC (16)
 
 | Test | Checks |
 |---|---|
@@ -653,6 +653,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | zmq_full_endpoint_is_logged_once_a_minute | With all 16 slots held, two new connections are refused and the log gets one warning naming the endpoint and the 16-connection limit. A full rawtx-only endpoint warns about transactions, not blocks. |
 | zmq_peers_that_want_nothing_or_stop_reading_lose_their_slot | With short test timeouts: peers subscribed to nothing, to an unpublished topic, or cancelled are closed; subscribe-all and rawblock peers stay and get the block. A peer that stops reading is closed once a write is stuck, and the others keep getting blocks. |
 | zmq_separate_endpoints_keep_only_peers_of_their_own_topic | With separate endpoints, a rawtx subscriber on the rawblock endpoint and a rawblock subscriber on the rawtx endpoint are closed (they would never be sent anything); a prefix of the endpoint's own topic stays and gets its notification. |
+| zmq_connections_use_tcp_keepalive | Connections accepted by the publisher's listener have TCP keepalive on, so a subscriber whose host vanishes without closing the connection is eventually dropped and its slot freed. |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
-**Total: 558 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 559 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -171,7 +171,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | two_stalled_downloads_dont_hold_up_a_third_ready_source | Paused time, three explorers, two stalled on the download: the ready one has the block followed within the 10 s wait plus a second, at most 3 downloads (c8b7481 waited behind both) |
 | many_callers_across_many_explorers_make_at_most_three_downloads_of_a_block | Paused time: 20 `getblock` calls for one block across 5 slow explorers (whose own limits would allow 10) make at most 3 downloads |
 
-## proofs_fees_limits.rs: proofs, fees, politeness (14)
+## proofs_fees_limits.rs: proofs, fees, politeness (15)
 | Test | Checks |
 |---|---|
 | verified_block_must_match_hash_and_merkle_root | Wrong hash, edited transaction, garbage: all refused |
@@ -187,9 +187,10 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | backoff_doubles_from_five_seconds_to_a_ten_minute_cap | 5, 10, 20 … 600 s, plus jitter |
 | the_coinbase_height_matches_cores_bip34_encoding | BIP34 as Core writes `CScript() << height`: 0 as OP_0, 1 to 16 as OP_1..OP_16 (a one-byte push of them refused), 128 and 255 with a 0x00 sign byte, 32768 and 8388608, the real 331314; trailing bytes allowed, non-minimal or wrong pushes refused |
 | duplicated_merkle_nodes_only_prove_the_left_position | The last leaf in a three-transaction block proves position 2. Fabricated right children at leaf and interior levels and positions outside the tree fail |
+| quotes_below_the_floor_alone_are_not_a_disagreement | Quotes are compared after the 1 sat/vB floor, as served: 0.25 against 1 and 0.1 against 2 aren't a disagreement; 0.25 against 3 and 0.5 against 2.5 still are |
 | spare_tokens_preserve_the_reserve_and_never_book_future_slots | An idle one-token bucket at 0.25 req/s serves Electrum again after four seconds, and a bucket below 0.25 req/s never serves Electrum. In a two-token bucket, spare admissions preserve one ordinary token and leave tickets and refunds intact |
 
-## fee_coverage.rs: fee coverage and warnings (9)
+## fee_coverage.rs: fee coverage and warnings (10)
 
 | Test | Checks |
 |---|---|
@@ -202,6 +203,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | fee_sampling_has_the_same_request_budget_with_and_without_a_band | Positive and zero-claim chains match the original per-explorer call counts through poll, historical and repeated getblock, fee RPCs, status reads, a 429 and restore. Only twelve heights count. |
 | only_verified_bodies_on_the_current_best_branch_contribute | A verified losing branch leaves the band intact. Tip expiry or a winning fork drops the proposal from 80 to 50, and the new branch contributes its previously cached bodies. |
 | a_split_only_at_long_targets_raises_no_disagreement_alarm | Explorers agree for the next block and differ 9x at 144 blocks: no fee-disagreement alarm (urgent targets only, as before). |
+| quotes_below_the_relay_floor_dont_raise_a_disagreement | One explorer quotes 0.25 sat/vB (Core's newer 0.1 relay minimum), two quote 1: the node serves 1 and raises no fee-disagreement alarm. |
 
 ## config_rules.rs: safety rails (16)
 | Test | Checks |
@@ -663,7 +665,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-## src/zmq/tests.rs: publisher and RPC (12)
+## src/zmq/tests.rs: publisher and RPC (16)
 
 | Test | Checks |
 |---|---|
@@ -672,12 +674,16 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | zmq_wire_follows_connections_reorgs_and_first_acceptance | A real subscriber on a shared endpoint checks all three frames, independent counters, one announcement for two broadcasts, every block transaction (sent before its block, like bitcoind) and the connected branch after a fork wins. |
 | zmq_a_long_catch_up_announces_only_the_newest_blocks_ending_at_the_tip | 40 new blocks in one poll: only the newest 16 are announced, in order, ending at the tip. |
 | zmq_tampered_body_emits_neither_topic | Two fake sources alter a block. The next queued transaction reaches the subscriber at sequence zero, with no intervening block or transaction. |
-| zmq_separate_endpoints_work_without_a_subscriber | Binds two loopback PUB sockets with no subscriber, advances the chain and accepts a broadcast. |
+| zmq_separate_endpoints_work_without_a_subscriber | Binds two loopback PUB sockets (one publishing only rawblock, the other only rawtx) with no subscriber, advances the chain and accepts a broadcast. |
 | zmq_stalled_peer_hits_message_cap_and_recovers_with_a_gap | Holds a writer while its subscriber stops reading. Inspects all 1,000 outstanding messages including the in-flight write, checks the healthy subscriber's full stream, and verifies the stalled subscriber's FIFO and sequence gap. |
 | zmq_stalled_peer_hits_byte_cap_and_recovers_with_a_gap | Fills exactly 64 MiB including frame headers and the in-flight write, then checks both streams as in the message-cap test. |
 | zmq_refuses_malformed_greeting_and_wrong_socket_type | Closes invalid signature, version, NULL mechanism, role and filler, and rejects READY with the wrong or missing socket type. |
 | zmq_refuses_oversized_frames_and_subscription_tables | Rejects a 257-byte prefix in both formats, an oversized READY before reading the body, and a 65th subscription. |
 | zmq_peer_cap_includes_handshakes_and_releases_on_disconnect | Refuses a 17th connection while the 16th is still handshaking, frees a stalled peer's slot and accounting on disconnect, and closes the remaining streams on publisher shutdown. |
+| zmq_full_endpoint_is_logged_once_a_minute | With all 16 slots held, two new connections are refused and the log gets one warning naming the endpoint and the 16-connection limit. A full rawtx-only endpoint warns about transactions, not blocks. With the interval shortened to 2 seconds, a refusal after it passes is logged again, so an endpoint that stays full doesn't go quiet. |
+| zmq_peers_that_want_nothing_or_stop_reading_lose_their_slot | With short test timeouts: peers subscribed to nothing, to an unpublished topic, or cancelled are closed; subscribe-all and rawblock peers stay and get the block. A peer that stops reading is closed once a write is stuck, and the others keep getting blocks. |
+| zmq_separate_endpoints_keep_only_peers_of_their_own_topic | With separate endpoints, a rawtx subscriber on the rawblock endpoint and a rawblock subscriber on the rawtx endpoint are closed (they would never be sent anything); a prefix of the endpoint's own topic stays and gets its notification. |
+| zmq_connections_use_tcp_keepalive | A subscriber connected through `PubSocket::bind` is held on a socket with TCP keepalive on, so one whose host vanishes without closing the connection is eventually dropped and its slot freed (Unix only). |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
 
 ## json_limits.rs: hostile JSON from the network (1)
@@ -686,4 +692,4 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 578 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 584 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

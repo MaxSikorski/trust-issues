@@ -1178,6 +1178,58 @@ async fn the_unsupported_solution_warning_stays_until_that_block_is_superseded()
     );
 }
 
+#[tokio::test]
+async fn an_unreadable_signet_block_holds_the_tip_without_blame_until_superseded() {
+    let h312 = header_hex(include_str!("fixtures/signet-331312-header.hex"));
+    let b313 = hex_block(include_str!("fixtures/signet-331313-block.hex"));
+    // Two competing headers have valid proof of work. Only the second
+    // body decodes, and its signet solution is one we don't model.
+    let sibling = forged_314();
+    let a = signet_source_on("a", h312, &[b313.clone(), sibling.clone()]);
+    a.with(|s| {
+        s.raw_block_bytes
+            .insert(sibling.block_hash(), unreadable_block(&sibling));
+    });
+    let b = signet_source_on("b", h312, &[b313.clone(), nop_314()]);
+    let sources = [a, b];
+    let node = signet_node(&sources, (331_312, h312.block_hash()), sibling.header.time);
+    node.start().await.expect("start");
+
+    // Neither following the signed prefix nor polling again should
+    // clear either warning or turn a refusal into an accusation.
+    let mut downloads = None;
+    for _ in 0..2 {
+        node.tick().await;
+        let calls = sources[0].with(|s| s.raw_block_calls);
+        assert_eq!(*downloads.get_or_insert(calls), calls);
+        assert_eq!(node.with_chain(|c| c.tip_hash()), b313.block_hash());
+        assert!(bad_sources(&node).is_empty());
+        let alarms = node.alarms();
+        let unreadable = &alarms["undecodable-block"];
+        assert_eq!(unreadable.level, AlarmLevel::Warning);
+        assert!(
+            unreadable
+                .message
+                .contains(&sibling.block_hash().to_string())
+        );
+        let unjudged = &alarms["signet-unjudged"];
+        assert_eq!(unjudged.level, AlarmLevel::Warning);
+        assert!(unjudged.message.contains("doesn't model"));
+    }
+
+    // The real 331314 now matches the work on both refused branches.
+    let chain = [header_only(h312), b313, block_314()];
+    for s in sources {
+        s.set_chain(&chain);
+    }
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), chain[2].block_hash());
+    assert!(bad_sources(&node).is_empty());
+    let alarms = node.alarms();
+    assert!(!alarms.contains_key("undecodable-block"));
+    assert!(!alarms.contains_key("signet-unjudged"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stalled_download_doesnt_hold_up_a_ready_source() {
     let real = block_314();

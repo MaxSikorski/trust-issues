@@ -219,16 +219,23 @@ impl<'a> Spare<'a> {
         let mut sources = self.node.rotated();
         let mut not_found = Vec::new();
         let mut unanimous = true;
-        while let Some((i, answer)) = self
-            .call_next(&mut sources, |s| source_raw_tx(s, txid))
-            .await?
-        {
+        let mut lookup =
+            (!self.address_lookup).then(|| CopyLookup::new(self.node, DataId::Tx(txid)));
+        loop {
+            // Another wallet may have received a refusal while we waited.
+            if let Some(lookup) = &mut lookup {
+                sources.retain(|&i| !lookup.remembered(i));
+                unanimous &= !lookup.refused;
+            }
+            let Some((i, answer)) = self
+                .call_next(&mut sources, |s| source_raw_tx(s, txid))
+                .await?
+            else {
+                break;
+            };
             match answer {
                 Ok(raw) => {
-                    if let Some(tx) = self
-                        .node
-                        .check_source_tx(i, txid, &raw, !self.address_lookup)
-                    {
+                    if let Some(tx) = self.node.check_tx_copy(i, txid, &raw, lookup.as_mut()) {
                         return Ok((Some(tx), false));
                     }
                     unanimous = false;
@@ -247,12 +254,22 @@ impl<'a> Spare<'a> {
         }
         let now = self.node.now();
         not_found.retain(|&i| !self.node.paused(i, now));
+        if !self.address_lookup && self.node.unreadable_warning(DataId::Tx(txid)) {
+            unanimous = false;
+        }
         Ok((None, unanimous && not_found.len() >= MIN_AGREEING))
     }
 
     async fn raw_tx(&self, txid: Txid) -> Result<Transaction, RpcError> {
         self.fetch_raw_tx(txid).await?.0.ok_or_else(|| {
-            RpcError::new(RPC_NOT_FOUND, "No such mempool or blockchain transaction")
+            if !self.address_lookup && self.node.unreadable_warning(DataId::Tx(txid)) {
+                RpcError::new(
+                    RPC_MISC_ERROR,
+                    "We cannot decode this transaction. Please try again",
+                )
+            } else {
+                RpcError::new(RPC_NOT_FOUND, "No such mempool or blockchain transaction")
+            }
         })
     }
 
@@ -374,26 +391,31 @@ impl<'a> Spare<'a> {
 
     async fn block(&self, hash: BlockHash) -> Result<Fetched, RpcError> {
         let node = self.node;
+        let mut lookup = CopyLookup::new(node, DataId::Block(hash));
         let entry = InFlightEntry::join(&node.in_flight, hash);
         let slot = entry.slot();
         let sessions = self.sessions.as_ref().expect("transaction sessions");
         let mut sources = node.rotated();
         sources.retain(|i| sessions.contains_key(i));
         loop {
-            if let Some(fetched) = node.cached_block(hash) {
+            if let Some(fetched) = lookup.cached_block(hash) {
                 return Ok(fetched);
             }
-            sources.retain(|&i| node.usable(i, node.now()));
+            sources.retain(|&i| node.usable(i, node.now()) && !lookup.remembered(i));
             if sources.is_empty() {
-                return Ok(Fetched::Missing);
+                return Ok(lookup.unavailable_block());
             }
             // Join any existing download. Hold neither turn while waiting for
             // spare capacity, so an ordinary fetch of this hash can start immediately.
             if let Some(_turn) = slot.first.try_lock() {
                 let next = {
                     let mut progress = lock(&slot.progress);
-                    if let Some(fetched) = node.cached_block(hash) {
-                        return Ok(fetched);
+                    if let Some(cached) = node.cached_block(hash) {
+                        drop(progress);
+                        if matches!(cached, Fetched::Verified(_)) {
+                            lookup.proven();
+                        }
+                        return Ok(cached);
                     }
                     // An ordinary fallback may still be downloading in an extra turn.
                     sources.iter().enumerate().find_map(|(at, &i)| {
@@ -417,7 +439,7 @@ impl<'a> Spare<'a> {
                             &attempt.started,
                         )
                         .await;
-                    if !matches!(fetched, Fetched::Missing | Fetched::Lied) {
+                    if let Some(fetched) = lookup.block_reply(Some(i), fetched) {
                         return Ok(fetched);
                     }
                     continue;

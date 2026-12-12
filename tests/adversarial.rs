@@ -425,6 +425,190 @@ async fn an_unconfirmed_output_is_answered_as_null() {
     );
 }
 
+// ---------- transactions we cannot decode ----------
+
+#[tokio::test]
+async fn two_sources_serving_the_same_unreadable_transaction_blame_nobody_and_raise_the_alarm() {
+    let (mut blocks, funding) = chain_with_funding();
+    let txid = funding.compute_txid();
+    let sources = [
+        FakeSource::honest("a", &blocks),
+        FakeSource::honest("b", &blocks),
+    ];
+    for source in &sources {
+        source.with(|s| s.raw_tx_bytes.insert(txid, vec![1, 2, 3]));
+    }
+    let (node, clock) = started_node(&sources, &blocks).await;
+    assert!(node.get_raw_tx(txid).await.is_err());
+    assert!(!has_alarm(&node, "source-bad:"));
+    let alarms = node.alarms();
+    let alarm = &alarms["undecodable-tx"];
+    assert_eq!(alarm.level, trust_issues::node::AlarmLevel::Warning);
+    assert!(alarm.message.contains(&txid.to_string()));
+    assert!(alarm.message.contains("same bytes"));
+    assert!(!alarm.message.contains("not the same bytes"));
+    assert!(alarm.message.contains("Trust Issues"));
+
+    extend(&mut blocks, 1, 1);
+    for source in &sources {
+        source.set_chain(&blocks);
+    }
+    clock.set(blocks.last().unwrap().header.time.into());
+    node.tick().await;
+    assert!(!has_alarm(&node, "undecodable-tx"));
+    assert!(node.get_raw_tx(txid).await.is_err());
+    assert!(has_alarm(&node, "undecodable-tx"));
+    assert!(!has_alarm(&node, "source-bad:"));
+}
+
+#[tokio::test]
+async fn one_source_alone_serving_an_unreadable_transaction_is_not_banned() {
+    let (blocks, funding) = chain_with_funding();
+    let pending = spend(&funding, 0, 900_000, 5);
+    let txid = pending.compute_txid();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    a.with(|s| s.raw_tx_bytes.insert(txid, vec![1, 2, 3]));
+    let (node, _) = started_node(&[a, b.clone()], &blocks).await;
+    assert!(node.get_raw_tx(txid).await.is_err());
+    assert!(has_alarm(&node, "undecodable-tx"));
+    assert!(!has_alarm(&node, "source-bad:"));
+
+    // A proof on a later lookup can clear the warning but cannot blame A.
+    b.with(|s| s.mempool.insert(txid, pending));
+    assert_eq!(node.get_raw_tx(txid).await.unwrap().compute_txid(), txid);
+    assert!(!has_alarm(&node, "undecodable-tx"));
+    assert!(!has_alarm(&node, "source-bad:"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_transaction_beside_a_matching_copy_bans_nobody() {
+    let (blocks, funding) = chain_with_funding();
+    matching_transaction_bans_nobody(&blocks, &funding, &[1, 2, 3]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stripped_transaction_cannot_disprove_an_unreadable_witness() {
+    let (blocks, stripped) = chain_with_funding();
+    let mut tx = stripped.clone();
+    tx.input[0].witness = bitcoin::Witness::from_slice(&[[1; 32]]);
+    assert_eq!(tx.compute_txid(), stripped.compute_txid());
+    let mut raw = bitcoin::consensus::serialize(&tx);
+    raw[5] = 0x02;
+    matching_transaction_bans_nobody(&blocks, &stripped, &raw).await;
+}
+
+async fn matching_transaction_bans_nobody(
+    blocks: &[Block],
+    funding: &bitcoin::Transaction,
+    unreadable: &[u8],
+) {
+    let txid = funding.compute_txid();
+    let mut asked_a_first = false;
+    for reverse in [false, true] {
+        let a = FakeSource::honest("a", blocks);
+        let b = FakeSource::honest("b", blocks);
+        a.with(|s| s.raw_tx_bytes.insert(txid, unreadable.to_vec()));
+        let mut sources = [a.clone(), b];
+        if reverse {
+            sources.reverse();
+        }
+        let (node, _) = started_node(&sources, blocks).await;
+        assert!(node.get_raw_tx(txid).await.unwrap() == *funding);
+        assert!(!has_alarm(&node, "undecodable-tx"));
+        assert!(!has_alarm(&node, "source-bad:"));
+        asked_a_first |= a.with(|s| s.last_raw_tx == Some(txid));
+    }
+    assert!(asked_a_first, "one of the two orders asks A first");
+}
+
+#[tokio::test]
+async fn getrawtransaction_fails_closed_while_the_unreadable_alarm_is_up() {
+    let (blocks, funding) = chain_with_funding();
+    let txid = spend(&funding, 0, 900_000, 5).compute_txid();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    a.with(|s| s.raw_tx_bytes.insert(txid, vec![1, 2, 3]));
+    let (node, _) = started_node(&[a.clone(), b, c], &blocks).await;
+    // Even on a repeat lookup, the two "not found" replies can't settle it.
+    for verbose in [false, true] {
+        let params = json!([txid.to_string(), verbose]);
+        let Err(error) = dispatch(&node, "getrawtransaction", &params).await else {
+            panic!("unreadable transaction was accepted");
+        };
+        assert_eq!(error.code, trust_issues::node::RPC_MISC_ERROR);
+        assert!(error.message.contains("try again"));
+        assert!(has_alarm(&node, "undecodable-tx"));
+        assert!(!has_alarm(&node, "source-bad:"));
+    }
+    assert_eq!(a.with(|s| s.raw_tx_calls), 1);
+
+    // Pausing A leaves two explicit misses, but doesn't resolve the refusal.
+    dispatch(&node, "pausesource", &json!(["a"])).await.unwrap();
+    let params = json!([txid.to_string()]);
+    let Err(error) = dispatch(&node, "getrawtransaction", &params).await else {
+        panic!("unreadable transaction was accepted");
+    };
+    assert_eq!(error.code, trust_issues::node::RPC_MISC_ERROR);
+    assert!(has_alarm(&node, "undecodable-tx"));
+}
+
+#[tokio::test]
+async fn gettxout_stays_unsure_when_one_source_names_an_unreadable_spender() {
+    let (blocks, funding) = chain_with_funding();
+    let spender = spend(&funding, 0, 900_000, 5);
+    let txid = spender.compute_txid();
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    for count in [1, 2] {
+        let mut sources = vec![
+            FakeSource::honest("unspent1", &blocks),
+            FakeSource::honest("unspent2", &blocks),
+        ];
+        for name in ["a", "b"].into_iter().take(count) {
+            let source = FakeSource::honest(name, &blocks);
+            source.with(|s| {
+                s.mempool.insert(txid, spender.clone());
+                s.raw_tx_bytes.insert(txid, vec![1, 2, 3]);
+            });
+            sources.push(source);
+        }
+        let (node, _) = started_node(&sources, &blocks).await;
+        for _ in 0..=UNKNOWN_SPENDER_STRIKES {
+            assert!(
+                dispatch(&node, "gettxout", &params)
+                    .await
+                    .unwrap()
+                    .is_null()
+            );
+            assert!(!has_alarm(&node, "source-bad:"));
+            assert!(
+                node.alarms()["undecodable-tx"]
+                    .message
+                    .contains(&txid.to_string())
+            );
+        }
+        for source in &sources[2..] {
+            assert_eq!(source.with(|s| s.raw_tx_calls), 1);
+        }
+
+        // A now names a readable transaction that cannot spend its own output.
+        sources[2].with(|s| {
+            s.outspend_lie.insert(
+                (funding.compute_txid(), 0),
+                Outspend {
+                    spent: true,
+                    txid: Some(funding.compute_txid()),
+                    vin: Some(0),
+                },
+            )
+        });
+        let answer = dispatch(&node, "gettxout", &params).await.unwrap();
+        assert_eq!(answer.is_null(), count == 2, "only B can still veto");
+        assert!(has_alarm(&node, "source-bad:a"));
+    }
+}
+
 // ---------- fees and rate limits ----------
 
 #[tokio::test]
@@ -1171,4 +1355,571 @@ async fn a_source_that_keeps_naming_spenders_it_does_not_have_is_marked_bad() {
     }
     // Quarantined, A no longer vetoes: B and C agree it's unspent.
     assert!(txout().await.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_sources_serving_the_same_unreadable_block_blame_nobody_and_raise_the_alarm() {
+    let blocks = build_chain(3, 1);
+    let hash = blocks[3].block_hash();
+    let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    for source in &sources {
+        source.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[3])));
+    }
+    let (node, _) = started_node(&sources, &blocks).await;
+    let Err(err) = node.get_block(hash).await else {
+        panic!("unreadable block was accepted");
+    };
+    assert!(err.message.contains("no source blamed for them"));
+    assert!(!has_alarm(&node, "source-bad:"));
+    let alarms = node.alarms();
+    let alarm = &alarms["undecodable-block"];
+    assert_eq!(alarm.level, trust_issues::node::AlarmLevel::Warning);
+    assert!(alarm.message.contains(&hash.to_string()));
+    assert!(alarm.message.contains("2 sources"));
+    assert!(alarm.message.contains("the same bytes"));
+    assert!(alarm.message.contains("rules may be newer"));
+    assert!(alarm.message.contains("Trust Issues"));
+    assert!(node.status()["alarms"].as_array().unwrap().iter().any(|a| {
+        a["code"] == "undecodable-block"
+            && a["level"] == "warning"
+            && a["message"] == alarm.message.as_str()
+    }));
+    let info = dispatch(&node, "getblockchaininfo", &json!([]))
+        .await
+        .unwrap();
+    assert!(info["warnings"].as_str().unwrap().contains(&alarm.message));
+}
+
+#[tokio::test]
+async fn one_source_alone_serving_an_unreadable_block_is_not_banned() {
+    let blocks = build_chain(3, 1);
+    let hash = blocks[3].block_hash();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    a.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[3])));
+    b.with(|s| s.withheld_blocks.insert(hash));
+    let (node, _) = started_node(&[a, b], &blocks).await;
+    assert!(node.get_block(hash).await.is_err());
+    assert!(
+        node.alarms()["undecodable-block"]
+            .message
+            .contains("1 source")
+    );
+    assert!(!has_alarm(&node, "source-bad:"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_copy_is_not_blamed_when_another_block_is_tampered_with() {
+    let blocks = build_chain(3, 1);
+    let hash = blocks[3].block_hash();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    a.with(|s| s.raw_block_bytes.insert(hash, vec![1, 2, 3]));
+    b.with(|s| s.tamper_blocks = true);
+    let (node, _) = started_node(&[a, b], &blocks).await;
+    let Err(err) = node.get_block(hash).await else {
+        panic!("block was accepted");
+    };
+    assert!(has_alarm(&node, "source-bad:b"));
+    assert!(!has_alarm(&node, "source-bad:a"));
+    assert!(
+        node.alarms()["undecodable-block"]
+            .message
+            .contains("for the unreadable copies")
+    );
+    assert!(
+        err.message
+            .contains("unreadable copies, no source blamed for them")
+    );
+}
+
+#[tokio::test]
+async fn unreadable_blocks_that_differ_between_sources_blame_nobody() {
+    let blocks = build_chain(3, 1);
+    let hash = blocks[3].block_hash();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    a.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[3])));
+    b.with(|s| s.raw_block_bytes.insert(hash, vec![1, 2, 3]));
+    let (node, _) = started_node(&[a, b], &blocks).await;
+    assert!(node.get_block(hash).await.is_err());
+    assert!(
+        node.alarms()["undecodable-block"]
+            .message
+            .contains("different bytes")
+    );
+    assert!(!has_alarm(&node, "source-bad:"));
+}
+
+#[tokio::test]
+async fn an_unreadable_block_beside_a_proven_copy_bans_only_its_source() {
+    let blocks = build_chain(3, 1);
+    let hash = blocks[3].block_hash();
+    let mut saw_a_first = false;
+    for reverse in [false, true] {
+        let a = FakeSource::honest("a", &blocks);
+        let b = FakeSource::honest("b", &blocks);
+        a.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[3])));
+        let mut sources = [a.clone(), b];
+        if reverse {
+            sources.reverse();
+        }
+        let (node, _) = started_node(&sources, &blocks).await;
+        let raw = node.get_block(hash).await.unwrap();
+        assert!(*raw == bitcoin::consensus::serialize(&blocks[3]));
+        assert!(!has_alarm(&node, "undecodable-block"));
+        assert!(!has_alarm(&node, "source-bad:b"));
+        if a.with(|s| s.raw_block_calls) != 0 {
+            saw_a_first = true;
+            let alarms = node.alarms();
+            let reason = &alarms["source-bad:a"].message;
+            assert!(reason.contains(&hash.to_string()));
+            assert!(reason.contains("proven against our header"));
+        } else {
+            assert!(!has_alarm(&node, "source-bad:a"));
+        }
+    }
+    assert!(saw_a_first, "one order must ask a before b");
+}
+
+#[tokio::test]
+async fn a_proven_copy_in_a_later_lookup_blames_nobody_late() {
+    let blocks = build_chain(3, 1);
+    let hash = blocks[3].block_hash();
+    // In one order the second lookup encounters a's record before b's proof.
+    for reverse in [false, true] {
+        let a = FakeSource::honest("a", &blocks);
+        let b = FakeSource::honest("b", &blocks);
+        a.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[3])));
+        b.with(|s| s.withheld_blocks.insert(hash));
+        let mut sources = [a.clone(), b.clone()];
+        if reverse {
+            sources.reverse();
+        }
+        let (node, _) = started_node(&sources, &blocks).await;
+        assert!(node.get_block(hash).await.is_err());
+        assert!(has_alarm(&node, "undecodable-block"));
+        assert!(!has_alarm(&node, "source-bad:"));
+        b.with(|s| s.withheld_blocks.remove(&hash));
+        let raw = node.get_block(hash).await.unwrap();
+        assert!(*raw == bitcoin::consensus::serialize(&blocks[3]));
+        assert_eq!(a.with(|s| s.raw_block_calls), 1);
+        assert!(!has_alarm(&node, "undecodable-block"));
+        assert!(!has_alarm(&node, "source-bad:"));
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_copy_never_lifts_another_ban() {
+    let blocks = build_chain(3, 1);
+    let tampered = blocks[2].block_hash();
+    let hash = blocks[3].block_hash();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    let c = FakeSource::honest("c", &blocks);
+    a.with(|s| s.tamper_blocks = true);
+    for source in [&b, &c] {
+        source.with(|s| s.withheld_blocks.insert(tampered));
+    }
+    b.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[3])));
+    c.with(|s| s.withheld_blocks.insert(hash));
+    let (node, _) = started_node(&[a, b, c.clone()], &blocks).await;
+    assert!(node.get_block(tampered).await.is_err());
+    let alarm = node.alarms()["source-bad:a"].clone();
+    let reason = node.status()["sources"][0]["bad_reason"].clone();
+    assert!(reason.as_str().unwrap().contains(&tampered.to_string()));
+    let still_banned = || {
+        let status = node.status();
+        assert_eq!(status["sources"][0]["bad"], true);
+        assert_eq!(status["sources"][0]["bad_reason"], reason);
+        assert_eq!(node.alarms()["source-bad:a"], alarm);
+        assert!(!has_alarm(&node, "source-bad:b"));
+        assert!(!has_alarm(&node, "source-bad:c"));
+    };
+    assert!(node.get_block(hash).await.is_err());
+    assert!(has_alarm(&node, "undecodable-block"));
+    still_banned();
+    c.with(|s| s.withheld_blocks.remove(&hash));
+    assert!(node.get_block(hash).await.is_ok());
+    assert!(!has_alarm(&node, "undecodable-block"));
+    still_banned();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_best_chain_block_still_warns_on_an_unchanged_tip() {
+    let mut blocks = build_chain(5, 1);
+    let hash = blocks[3].block_hash();
+    let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    for source in &sources {
+        source.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[3])));
+    }
+    let (node, _) = started_node(&sources, &blocks).await;
+    assert!(node.get_block(hash).await.is_err());
+    assert!(has_alarm(&node, "undecodable-block"));
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 5);
+    assert!(has_alarm(&node, "undecodable-block"));
+
+    extend(&mut blocks, 1, 1);
+    for source in &sources {
+        source.set_chain(&blocks);
+    }
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 6);
+    assert!(!has_alarm(&node, "undecodable-block"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_unreadable_block_alarm_clears_once_a_later_block_is_proven() {
+    let mut blocks = build_chain(3, 1);
+    let hash = blocks[3].block_hash();
+    let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    for source in &sources {
+        source.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[3])));
+    }
+    let (node, clock) = started_node(&sources, &blocks).await;
+    assert!(node.get_block(hash).await.is_err());
+    assert!(has_alarm(&node, "undecodable-block"));
+    extend(&mut blocks, 1, 1);
+    for source in &sources {
+        source.set_chain(&blocks);
+    }
+    clock.advance(599);
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), blocks[4].block_hash());
+    assert!(!has_alarm(&node, "undecodable-block"));
+    let downloads = || sources.each_ref().map(|s| s.with(|st| st.raw_block_calls));
+    let before = downloads();
+    assert!(node.get_block(hash).await.is_err());
+    assert!(has_alarm(&node, "undecodable-block"));
+    assert_eq!(downloads(), before);
+    assert!(!has_alarm(&node, "source-bad:"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn transaction_refusals_cannot_evict_a_block_refusal() {
+    let blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let (node, _) = started_node(std::slice::from_ref(&a), &blocks).await;
+    check_block_refusal_survives(&node, &a, &blocks[3], 0..1024).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_transaction_refusals_make_room_without_losing_a_fresh_block_refusal() {
+    let mut blocks = build_chain(3, 1);
+    let a = FakeSource::honest("a", &blocks);
+    let (node, clock) = started_node(std::slice::from_ref(&a), &blocks).await;
+    refuse_transactions(&node, &a, 0..1023).await;
+    clock.advance(600);
+    extend(&mut blocks, 1, 1);
+    a.set_chain(&blocks);
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 4);
+    assert!(!has_alarm(&node, "undecodable-tx"));
+    // Renew one expired refusal before adding new txids at capacity.
+    check_block_refusal_survives(&node, &a, &blocks[4], 1022..1025).await;
+    let calls = a.with(|s| s.raw_tx_calls);
+    let renewed = bitcoin::Txid::hash(&1022_u32.to_le_bytes());
+    assert!(node.get_raw_tx(renewed).await.is_err());
+    assert_eq!(a.with(|s| s.raw_tx_calls), calls);
+}
+
+async fn refuse_transactions(node: &Node, source: &FakeSource, ids: std::ops::Range<u32>) {
+    let expected = source.with(|s| s.raw_tx_calls) + ids.len();
+    for n in ids {
+        let txid = bitcoin::Txid::hash(&n.to_le_bytes());
+        source.with(|s| s.raw_tx_bytes.insert(txid, vec![1, 2, 3]));
+        assert!(node.get_raw_tx(txid).await.is_err());
+    }
+    assert_eq!(source.with(|s| s.raw_tx_calls), expected);
+    assert!(has_alarm(node, "undecodable-tx"));
+}
+
+async fn check_block_refusal_survives(
+    node: &Node,
+    source: &FakeSource,
+    block: &Block,
+    ids: std::ops::Range<u32>,
+) {
+    let hash = block.block_hash();
+    source.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(block)));
+    assert!(node.get_block(hash).await.is_err());
+    let alarm = node.alarms()["undecodable-block"].clone();
+    let calls = source.with(|s| s.raw_block_calls);
+    refuse_transactions(node, source, ids).await;
+    assert_eq!(node.alarms()["undecodable-block"], alarm);
+    assert!(node.get_block(hash).await.is_err());
+    assert_eq!(source.with(|s| s.raw_block_calls), calls);
+}
+
+#[tokio::test]
+async fn a_source_is_asked_once_for_a_body_it_already_served_unreadable() {
+    let blocks = build_chain(3, 1);
+    let hash = blocks[3].block_hash();
+    let a = FakeSource::honest("a", &blocks);
+    let b = FakeSource::honest("b", &blocks);
+    a.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[3])));
+    b.with(|s| s.withheld_blocks.insert(hash));
+    let (node, clock) = started_node(&[a.clone(), b], &blocks).await;
+    assert!(node.get_block(hash).await.is_err());
+    assert_eq!(a.with(|s| s.raw_block_calls), 1);
+    clock.advance(599);
+    for _ in 0..3 {
+        node.tick().await;
+        assert!(has_alarm(&node, "undecodable-block"));
+        assert!(node.get_block(hash).await.is_err());
+        assert_eq!(a.with(|s| s.raw_block_calls), 1);
+    }
+    a.with(|s| s.raw_block_bytes.remove(&hash));
+    clock.advance(2);
+    assert!(node.get_block(hash).await.is_ok());
+    assert_eq!(a.with(|s| s.raw_block_calls), 2);
+    assert!(!has_alarm(&node, "undecodable-block"));
+    assert!(!has_alarm(&node, "source-bad:"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_unreadable_reply_returns_the_block_another_lookup_proved() {
+    use std::time::Duration;
+
+    let blocks = build_chain(3, 1);
+    let hash = blocks[3].block_hash();
+    let [b, a] = ["b", "a"].map(|name| FakeSource::honest(name, &blocks));
+    let (node, _) = started_node(&[b.clone(), a.clone()], &blocks).await;
+    b.with(|s| s.withheld_blocks.insert(hash));
+    a.with(|s| {
+        s.raw_block_bytes.insert(hash, unreadable_block(&blocks[3]));
+        s.raw_block_delay = Some(Duration::from_secs(40));
+    });
+    let start = tokio::time::Instant::now();
+    let mut first = std::pin::pin!(node.get_block(hash));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert_eq!(b.with(|s| s.raw_block_calls), 1);
+    assert_eq!(a.with(|s| s.raw_block_calls), 1);
+
+    // Spend A's turn on a transaction so the next block lookup starts at B.
+    node.get_raw_tx(blocks[1].txdata[0].compute_txid())
+        .await
+        .unwrap();
+    b.with(|s| s.withheld_blocks.remove(&hash));
+    let second = node.get_block(hash).await.unwrap();
+    assert_eq!(start.elapsed(), trust_issues::node::IN_FLIGHT_WAIT);
+    assert!(*second == bitcoin::consensus::serialize(&blocks[3]));
+    assert!(Arc::ptr_eq(&first.await.unwrap(), &second));
+    assert_eq!(start.elapsed(), Duration::from_secs(40));
+    assert_eq!(b.with(|s| s.raw_block_calls), 2);
+    assert_eq!(a.with(|s| s.raw_block_calls), 1);
+    assert!(!has_alarm(&node, "undecodable-block"));
+    assert!(!has_alarm(&node, "source-bad:"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_remembered_refusal_does_not_use_the_old_block_fallback() {
+    let blocks = build_chain(5, 1);
+    let hash = blocks[4].block_hash();
+    // Try each rotation so one lookup starts with the stalled stream and
+    // would give its one backup slot to the already unreadable source.
+    for rotation in 0..3 {
+        let [slow, unreadable, ready] =
+            ["slow", "unreadable", "ready"].map(|name| FakeSource::honest(name, &blocks));
+        let mut sources: Vec<Arc<dyn Source>> =
+            vec![slow.clone(), unreadable.clone(), ready.clone()];
+        sources.rotate_left(rotation);
+        let node = Node::new(
+            settings(Some((5, blocks[5].block_hash()))),
+            sources,
+            Arc::new(ManualClock::new(blocks[5].header.time.into())),
+        );
+        node.start().await.unwrap();
+        unreadable.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[4])));
+        for source in [&slow, &ready] {
+            source.with(|s| s.withheld_blocks.insert(hash));
+        }
+        assert!(node.get_block(hash).await.is_err());
+        assert!(has_alarm(&node, "undecodable-block"));
+        slow.with(|s| {
+            s.withheld_blocks.remove(&hash);
+            s.raw_block_body_delay = Some(std::time::Duration::from_secs(600));
+        });
+        ready.with(|s| s.withheld_blocks.remove(&hash));
+        let raw = node.get_block(hash).await.unwrap();
+        assert!(*raw == bitcoin::consensus::serialize(&blocks[4]));
+        assert_eq!(unreadable.with(|s| s.raw_block_calls), 1);
+        assert!(!has_alarm(&node, "undecodable-block"));
+        assert!(!has_alarm(&node, "source-bad:"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_remembered_refusal_during_get_tx_leaves_the_old_block_fallback_free() {
+    use std::time::Duration;
+
+    let (blocks, funding) = chain_with_funding();
+    let hash = blocks[2].block_hash();
+    let [a, b, c] = ["a", "b", "c"].map(|name| FakeSource::honest(name, &blocks[..=3]));
+    let mut cfg = settings(Some((3, blocks[3].block_hash())));
+    cfg.electrum_headers_from = Some(2);
+    let node = Node::new(
+        cfg,
+        vec![a.clone(), b.clone(), c.clone()],
+        Arc::new(ManualClock::new(blocks[3].header.time.into())),
+    );
+    node.start().await.unwrap();
+    node.tick().await;
+    assert!(node.with_chain(|chain| chain.walked_header(&hash).is_some()));
+
+    // Only B can show where our broadcast was mined.
+    let txid = node.broadcast(&tx_hex(&funding)).await.unwrap();
+    b.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[2])));
+    for source in [&a, &c] {
+        source.with(|s| {
+            s.withheld_blocks.insert(hash);
+            s.missing_status = Some(txid);
+        });
+    }
+    assert!(node.get_block(hash).await.is_err());
+    assert!(has_alarm(&node, "undecodable-block"));
+    a.with(|s| {
+        s.withheld_blocks.remove(&hash);
+        s.raw_block_body_delay = Some(Duration::from_secs(600));
+    });
+    c.with(|s| s.withheld_blocks.remove(&hash));
+
+    // The checkpoint, the walk and the refusal rotated back to A.
+    let start = tokio::time::Instant::now();
+    let mut old = std::pin::pin!(node.get_block(hash));
+    assert!(futures::poll!(&mut old).is_pending());
+    let calls = || [&a, &b, &c].map(|source| source.with(|s| s.raw_block_calls));
+    assert_eq!(calls(), [2, 1, 1]);
+    assert!(node.get_tx(txid).await.is_err());
+    assert_eq!(start.elapsed(), trust_issues::node::IN_FLIGHT_WAIT);
+    assert_eq!(b.with(|s| s.merkle_calls), 1);
+    assert_eq!(calls(), [2, 1, 1]);
+
+    let raw = old.await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    assert_eq!(calls(), [2, 1, 2]);
+    assert!(*raw == bitcoin::consensus::serialize(&blocks[2]));
+    assert!(!has_alarm(&node, "undecodable-block"));
+    assert!(!has_alarm(&node, "source-bad:"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn getmempoolentry_retries_an_unreadable_transaction_instead_of_reporting_absence() {
+    let blocks = build_chain(3, 1);
+    let sources = ["a", "b", "c"].map(|name| FakeSource::honest(name, &blocks));
+    let (node, _) = started_node(&sources, &blocks).await;
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let txid = tx.compute_txid();
+    sources[0].with(|s| {
+        s.mempool.insert(txid, tx);
+        s.raw_tx_bytes.insert(txid, vec![1, 2, 3]);
+    });
+    for _ in 0..2 {
+        let error = node.mempool_entry(txid).await.unwrap_err();
+        assert_eq!(error.code, trust_issues::node::RPC_MISC_ERROR);
+        assert!(error.message.contains("try again"));
+        assert!(has_alarm(&node, "undecodable-tx"));
+        assert!(!has_alarm(&node, "source-bad:"));
+    }
+    assert_eq!(sources[0].with(|s| s.raw_tx_calls), 1);
+
+    // The outstanding warning says nothing about a different transaction.
+    let unknown = spend(&blocks[1].txdata[0], 0, 3000, 8).compute_txid();
+    let error = node.mempool_entry(unknown).await.unwrap_err();
+    assert_eq!(error.code, trust_issues::node::RPC_NOT_FOUND);
+    assert_eq!(error.message, "Transaction not in mempool");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_saved_tip_warns_until_its_work_is_exceeded() {
+    let mut blocks = build_chain(3, 1);
+    let hash = blocks[3].block_hash();
+    let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    let (original, clock) = started_node(&sources, &blocks).await;
+    assert_eq!(original.with_chain(|c| c.tip_hash()), hash);
+    let saved = original.save_state().unwrap();
+    for source in &sources {
+        source.set_chain(&blocks[..=1]);
+        source.with(|s| s.raw_block_bytes.insert(hash, unreadable_block(&blocks[3])));
+    }
+    let node = Node::new(
+        settings(Some((0, genesis().block_hash()))),
+        vec![sources[0].clone(), sources[1].clone()],
+        clock,
+    );
+    node.load_state(&saved).unwrap();
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_height()), 1);
+    assert!(
+        node.alarms()["undecodable-block"]
+            .message
+            .contains(&hash.to_string())
+    );
+
+    // Catching up to the saved headers alone proves no body on regtest.
+    for source in &sources {
+        source.set_chain(&blocks);
+    }
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), hash);
+    assert!(has_alarm(&node, "undecodable-block"));
+    extend(&mut blocks, 1, 1);
+    for source in &sources {
+        source.set_chain(&blocks);
+    }
+    node.tick().await;
+    assert_eq!(node.with_chain(|c| c.tip_hash()), blocks[4].block_hash());
+    assert!(!has_alarm(&node, "undecodable-block"));
+    assert!(!has_alarm(&node, "source-bad:"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn finding_a_transaction_in_a_verified_block_clears_its_refusal() {
+    let (blocks, funding) = chain_with_funding();
+    let txid = funding.compute_txid();
+    let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    for source in &sources {
+        source.with(|s| s.raw_tx_bytes.insert(txid, vec![1, 2, 3]));
+    }
+    let (node, clock) = started_node(&sources, &blocks).await;
+    assert!(node.get_raw_tx(txid).await.is_err());
+    assert!(has_alarm(&node, "undecodable-tx"));
+
+    // The follow-up reads the block without first serving our pending copy.
+    node.broadcast(&tx_hex(&funding)).await.unwrap();
+    assert!(has_alarm(&node, "undecodable-tx"));
+    clock.advance(trust_issues::node::BROADCAST_FIRST_CHECK_SECS);
+    node.recheck_broadcasts().await;
+    assert!(sources.iter().any(|s| s.with(|st| st.raw_block_calls > 0)));
+    assert!(node.our_mempool().is_empty());
+    assert!(!has_alarm(&node, "undecodable-tx"));
+    assert!(!has_alarm(&node, "source-bad:"));
+    let (tx, confirmation) = node.get_tx(txid).await.unwrap();
+    assert!(tx == funding);
+    assert_eq!(confirmation, Some((blocks[2].block_hash(), 2)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn serving_our_pending_broadcast_clears_its_transaction_refusal() {
+    let blocks = build_chain(3, 1);
+    let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);
+    let txid = tx.compute_txid();
+    for verbose in [false, true] {
+        let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+        sources[0].with(|s| s.raw_tx_bytes.insert(txid, vec![1, 2, 3]));
+        let (node, _) = started_node(&sources, &blocks).await;
+        assert!(node.get_raw_tx(txid).await.is_err());
+        assert!(has_alarm(&node, "undecodable-tx"));
+        node.broadcast(&tx_hex(&tx)).await.unwrap();
+        if verbose {
+            let (served, confirmation) = node.get_tx(txid).await.unwrap();
+            assert!(served == tx);
+            assert!(confirmation.is_none());
+        } else {
+            assert!(node.get_raw_tx(txid).await.unwrap() == tx);
+        }
+        assert!(!has_alarm(&node, "undecodable-tx"));
+        assert!(!has_alarm(&node, "source-bad:"));
+    }
 }

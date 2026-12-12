@@ -42,6 +42,19 @@ fn verified_block_must_match_hash_and_merkle_root() {
         verify_block(&[1, 2, 3], b.block_hash()).unwrap_err(),
         ProofError::Undecodable
     );
+    let unreadable = unreadable_block(&b);
+    assert!(unreadable.starts_with(&serialize(&b.header)));
+    // The header is followed by a one-byte count and one transaction.
+    let tx = &unreadable[81..];
+    assert!(tx[4..6] == [0, 2]);
+    assert!(matches!(
+        verify_block(&unreadable, b.block_hash()),
+        Err(ProofError::Undecodable)
+    ));
+    assert!(matches!(
+        verify_tx(tx, b.txdata[0].compute_txid()),
+        Err(ProofError::Undecodable)
+    ));
 }
 
 #[test]

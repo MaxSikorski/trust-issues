@@ -101,6 +101,19 @@ pub fn build_chain(len: u32, tag: u8) -> Vec<Block> {
     blocks
 }
 
+/// Keep the requested header but use an unknown segwit flag in the body.
+pub fn unreadable_block(block: &Block) -> Vec<u8> {
+    let mut tx = block.txdata[0].clone();
+    tx.input[0].witness = Witness::from_slice(&[[0; 32]]);
+    let mut bytes = serialize(&tx);
+    // Four version bytes, then the marker and flag.
+    bytes[5] = 0x02;
+    let mut raw = serialize(&block.header);
+    raw.push(1);
+    raw.extend(bytes);
+    raw
+}
+
 pub fn extend(blocks: &mut Vec<Block>, n: u32, tag: u8) {
     for _ in 0..n {
         let prev = blocks.last().expect("non-empty").header;
@@ -132,6 +145,9 @@ pub struct FakeState {
     /// source answers normally again (a flaky explorer or Tor circuit).
     pub fail_next: VecDeque<SourceError>,
     pub tamper_blocks: bool,
+    /// Return these bytes even when they cannot be decoded.
+    pub raw_block_bytes: HashMap<BlockHash, Vec<u8>>,
+    pub raw_tx_bytes: HashMap<Txid, Vec<u8>>,
     /// header(hash) answers this instead of the truth.
     pub header_lie: Option<Header>,
     /// tip_hash answers this instead of the truth.
@@ -514,6 +530,9 @@ impl Source for FakeSource {
         if s.withheld_blocks.contains(&hash) {
             return Err(SourceError::NotFound);
         }
+        if let Some(raw) = s.raw_block_bytes.get(&hash) {
+            return Ok(raw.clone());
+        }
         let mut b = s
             .blocks
             .iter()
@@ -535,6 +554,9 @@ impl Source for FakeSource {
         s.last_raw_tx = Some(txid);
         if let Some(e) = &s.raw_tx_fail {
             return Err(e.clone());
+        }
+        if let Some(raw) = s.raw_tx_bytes.get(&txid) {
+            return Ok(raw.clone());
         }
         if let Some(tx) = s.raw_tx_override.as_ref().or(s.raw_tx_lie.get(&txid)) {
             return Ok(serialize(tx));

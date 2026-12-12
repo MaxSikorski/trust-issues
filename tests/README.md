@@ -138,7 +138,7 @@ Run the wallet setup checks separately from Cargo.
 | the_median_time_rule_uses_the_headers_walked_below_the_checkpoint | A header at the median time of the 11 ending at the checkpoint passes while only the checkpoint is known and is refused once the 10 below are walked; the reported median time counts them too (c8b7481 didn't) |
 | the_median_time_at_a_real_checkpoint_counts_the_walked_headers | Real 330623 with its period walked: median time 1794546305, as getblockheader and getblockchaininfo report it (c8b7481 gave 330623's own time) |
 
-## signet_signatures.rs: signet block signatures, BIP325 (34)
+## signet_signatures.rs: signet block signatures, BIP325 (35)
 Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 330624, 331301, 331313, 331314, 331280 to 331282, and the headers 328608, 330623, 331279, 331300, 331312 and 331313; every header 328608 to 330623, read from an explorer and checked by hash and link), plus a header ground on top of the `OP_NOP` block, and two altered copies of block 331314 with their proof of work ground again: one with a signature bit flipped, one with `OP_NOP` in front of its solution.
 
 | Test | Checks |
@@ -160,6 +160,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_retarget_above_the_checkpoint_waits_for_the_periods_first_header_without_blame | Real 330623 to 330624: while the explorers can't serve the headers below the checkpoint the retarget waits, with a warning and no blame; once they do, the walk back proves them down to 328608 and the retarget is checked exactly and followed (5f78d99 followed it at once); paused time, as a "not found" earns a 5 s wait before an explorer is asked again |
 | the_first_transaction_must_be_the_only_coinbase | A regtest block whose first transaction spends an ordinary output but carries a matching witness commitment, or one with two coinbases, is refused (5f78d99 took the first) |
 | the_unsupported_solution_warning_stays_until_that_block_is_superseded | Catching up past 331313 to the `OP_NOP` 331314: the warning stays (5f78d99 cleared it), also when refused again from the cache, and goes when the real 331314 wins |
+| an_unreadable_signet_block_holds_the_tip_without_blame_until_superseded | Two competing blocks hold the tip at 331313. The unreadable body and unsupported signet solution each keep their own warning until the real 331314 wins. |
 | a_stalled_download_doesnt_hold_up_a_ready_source | Paused time: one explorer stalls on the download, the other has the block followed within the 10 s wait plus a second, one download each (5f78d99 waited on the stalled one) |
 | a_cancelled_download_leaves_no_slot_behind | Downloads given up by their callers, and a waiter giving up, leave no download slot behind (5f78d99 left two) |
 | a_new_block_is_downloaded_once_however_many_sources_offer_it | Two explorers, a slow download: the block is fetched once |
@@ -181,7 +182,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 ## proofs_fees_limits.rs: proofs, fees, politeness (15)
 | Test | Checks |
 |---|---|
-| verified_block_must_match_hash_and_merkle_root | Wrong hash, edited transaction, garbage: all refused |
+| verified_block_must_match_hash_and_merkle_root | Refuses a wrong hash or edited transaction. Short junk, a block with the right header and an unknown segwit flag, and that transaction alone all give `Undecodable`. |
 | verified_tx_must_match_txid_and_not_be_64_bytes | Checks the txid and refuses a 64-byte base size with or without a witness |
 | merkle_branch_checks_every_position_and_rejects_tampering | Electrum-style proofs at every position; flipped bits and edited nodes fail |
 | fee_pick_uses_the_nearest_target_that_is_not_slower | Choosing a source's estimate for a target |
@@ -263,7 +264,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_url_that_cannot_be_shown_safely_is_never_echoed | Malformed source URLs with a login (env and file) never appear in the output |
 | a_tor_address_with_a_login_is_refused_and_never_printed | `tor_socks` with `user:pw@` is refused from env and file, never printed |
 
-## adversarial.rs: lying, hiding and failing sources (46)
+## adversarial.rs: lying, hiding and failing sources (71)
 | Test | Checks |
 |---|---|
 | two_honest_sources_mean_synced_at_their_tip | Synced at the shared tip, with only the two-source fee coverage warning |
@@ -281,6 +282,12 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_proven_spend_beats_any_number_of_unspent_claims | One proven spend outweighs two liars |
 | a_false_spent_claim_marks_the_liar_bad | A made-up spender is caught |
 | an_unconfirmed_output_is_answered_as_null | Fail closed on unconfirmed funding |
+| two_sources_serving_the_same_unreadable_transaction_blame_nobody_and_raise_the_alarm | Matching unreadable copies raise a warning without blame. It clears at the next block and returns on another refusal. |
+| one_source_alone_serving_an_unreadable_transaction_is_not_banned | One unreadable copy and one miss give a warning. Later proof clears it without blame. |
+| an_unreadable_transaction_beside_a_matching_copy_bans_nobody | A matching transaction is served in either source order without a ban or warning. |
+| a_stripped_transaction_cannot_disprove_an_unreadable_witness | A stripped transaction matches the txid even when another source sends an unknown segwit flag. Neither source is banned. |
+| getrawtransaction_fails_closed_while_the_unreadable_alarm_is_up | Two misses and one unreadable copy give “try again” on plain and verbose requests, even after the unreadable source is paused. |
+| gettxout_stays_unsure_when_one_source_names_an_unreadable_spender | One or two unreadable spender claims keep the answer null despite two unspent votes. A readable false spender still earns a ban. |
 | fees_combine_across_sources_and_disagreement_raises_an_alarm | Median; a tenfold liar's urgent fee is capped at 2× the others; alarm above 2× |
 | two_sources_agreeing_on_a_high_urgent_fee_are_believed | Two of three saying 200 sat/vB give 200 |
 | stale_fee_quotes_stop_counting | A fee quote more than 15 minutes older than the newest no longer caps a fresh one; one quote left raises `fee-single-source` |
@@ -312,6 +319,25 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_source_left_on_the_losing_branch_cannot_vote_unspent | Two explorers left on the losing branch of a reorg never saw the winning branch's spend, so with the third paused `gettxout` answers null |
 | a_current_source_cooling_off_makes_gettxout_null | Decided behaviour: while an explorer at our tip is inside its Retry-After, we don't ask it and `gettxout` answers null (fail closed), without sending it a request |
 | a_source_that_keeps_naming_spenders_it_does_not_have_is_marked_bad | An explorer that names a spender and then says it doesn't have it, three times in a row, is marked bad (one or two can be RBF races, and a spender it does have starts the count again); once it is quarantined, the other two agree and `gettxout` answers again |
+| two_sources_serving_the_same_unreadable_block_blame_nobody_and_raise_the_alarm | Matching unreadable bodies are refused without blame. The upgrade warning reaches `getblockchaininfo`. |
+| one_source_alone_serving_an_unreadable_block_is_not_banned | One unreadable copy and one withheld block give a warning without a ban. |
+| an_unreadable_copy_is_not_blamed_when_another_block_is_tampered_with | The warning and error limit the absence of blame to unreadable copies. The tampered block earns a ban. |
+| unreadable_blocks_that_differ_between_sources_blame_nobody | The warning reports different bytes and accuses neither source. |
+| an_unreadable_block_beside_a_proven_copy_bans_only_its_source | A proven fallback is served and only the unreadable supplier is banned. |
+| a_proven_copy_in_a_later_lookup_blames_nobody_late | Proof on a later request clears the warning without blaming an earlier supplier, in either source order. |
+| an_unreadable_copy_never_lifts_another_ban | A prior ban for tampering keeps its reason and alarm through refusal and later proof. |
+| an_unreadable_best_chain_block_still_warns_on_an_unchanged_tip | A refusal below the tip survives another poll and clears when the tip advances. |
+| the_unreadable_block_alarm_clears_once_a_later_block_is_proven | Advancing the tip clears the warning. At 599 seconds the remembered refusal raises it again without another download. |
+| transaction_refusals_cannot_evict_a_block_refusal | After 1024 distinct transaction refusals, the block warning remains unchanged and a repeat request costs no download. |
+| expired_transaction_refusals_make_room_without_losing_a_fresh_block_refusal | After 1023 transaction refusals expire and a new block clears their warnings, fresh refusals preserve the block warning and its download suppression. |
+| a_source_is_asked_once_for_a_body_it_already_served_unreadable | Three polls and three retries cost no repeat download. After ten minutes a fresh transfer succeeds. |
+| a_late_unreadable_reply_returns_the_block_another_lookup_proved | A second lookup proves the block during the first lookup's last download. Both callers get the same cached block without blame. |
+| a_remembered_refusal_does_not_use_the_old_block_fallback | When a stream stalls below the checkpoint, the backup slot goes to the remaining source with a readable body. |
+| a_remembered_refusal_during_get_tx_leaves_the_old_block_fallback_free | A transaction lookup sees a remembered refusal while an old block streams. A third source supplies the backup at 30 seconds. |
+| getmempoolentry_retries_an_unreadable_transaction_instead_of_reporting_absence | Fresh and remembered refusals give a retryable error after one download. An unknown txid still gets -5. |
+| an_unreadable_saved_tip_warns_until_its_work_is_exceeded | A restart at height 1 keeps the warning through the saved height of 3 and clears it at height 4. |
+| finding_a_transaction_in_a_verified_block_clears_its_refusal | A broadcast follow-up finds the transaction in a verified block and clears the warning without a new tip or a ban. |
+| serving_our_pending_broadcast_clears_its_transaction_refusal | Both plain and verbose lookups clear the warning when they serve our own verified broadcast. |
 
 ## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (167)
 | Test | Checks |
@@ -770,6 +796,14 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 |---|---|
 | a_request_line_cannot_cost_more_than_16_mib_to_parse | Peak live allocation rises by less than 4 MiB when refusing 149,000 small objects and less than 16 MiB when answering a 1 MiB ping with 4,094 small objects at the value limit. |
 
+## electrum_unreadable.rs (3)
+
+| Test | Checks |
+|---|---|
+| electrum_tries_the_next_source_after_an_unreadable_block | A wallet gets the mined transaction from the proven fallback block. Only the supplier of the unreadable body is banned. |
+| electrum_refuses_an_unreadable_transaction_without_blame | A fresh or remembered refusal asks the wallet to retry without banning anyone. Three genuine misses still give -5. |
+| electrum_skips_an_unreadable_copy_seen_while_waiting_on_another_source | A wallet waiting on a slow miss reuses the refusal another wallet received meanwhile. The source sends the unreadable transaction once. |
+
 ## src/electrum.rs: unit tests (5)
 
 | Test | Checks |
@@ -838,4 +872,4 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 713 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 742 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

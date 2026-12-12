@@ -12,6 +12,7 @@ use std::time::Duration;
 use crate::time::Instant;
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::{deserialize, serialize};
+use bitcoin::hashes::sha256;
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::pow::Work;
 use bitcoin::{BlockHash, Network, OutPoint, Transaction, Txid};
@@ -25,7 +26,9 @@ use tracing::{info, warn};
 use crate::chain::{ChainError, HeaderChain, derive_target};
 use crate::fees;
 use crate::limits::{BACKOFF_CAP, TokenBucket, backoff};
-use crate::proof::{coinbase_height_is, verify_block_for, verify_merkle_branch, verify_tx};
+use crate::proof::{
+    ProofError, coinbase_height_is, verify_block_for, verify_merkle_branch, verify_tx,
+};
 use crate::source::{FeeMap, MerkleProof, Source, SourceError, TxStatus};
 
 #[cfg(feature = "server")]
@@ -1059,6 +1062,9 @@ pub struct Node {
     /// Blocks refused because their signet solution can't be judged here,
     /// with why (see [`Node::fetch_block_from`]).
     unjudged: Mutex<HashMap<BlockHash, String>>,
+    /// A failure to decode belongs to one source's copy. Other sources
+    /// can still supply the same block or transaction.
+    unreadable: Mutex<HashMap<DataId, Unreadable>>,
     /// Unjudgeable blocks that stopped us following a source's chain, with
     /// the work their branch would have and why. The warning stays while
     /// one of them could still be the best chain (see
@@ -1136,6 +1142,8 @@ pub const UNSUPPORTED_RPC_MAX: usize = 64;
 
 /// How many unjudgeable blocks to remember (forgotten all at once past this).
 const UNJUDGED_MAX: usize = 1024;
+/// Allow a fresh download after a possibly broken transfer.
+const UNREADABLE_RETRY_SECS: u64 = 600;
 
 /// Raised while blocks look more than two hours ahead of our clock.
 const CLOCK_BEHIND: &str = "clock-behind";
@@ -1171,8 +1179,131 @@ enum Fetched {
     Missing,
     /// The source served something provably false.
     Lied,
+    /// We can't read this copy. Keep asking for a proven one.
+    Undecodable(String),
     /// A real copy of the block, but we can't judge its signet signature.
     Unjudged(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DataId {
+    Block(BlockHash),
+    Tx(Txid),
+}
+
+impl DataId {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Block(_) => "undecodable-block",
+            Self::Tx(_) => "undecodable-tx",
+        }
+    }
+}
+
+impl std::fmt::Display for DataId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Block(hash) => write!(f, "block {hash}"),
+            Self::Tx(txid) => write!(f, "transaction {txid}"),
+        }
+    }
+}
+
+enum WarnUntil {
+    NewBlock,
+    MoreWork(Work),
+    CaughtUp(Work),
+}
+
+#[derive(Default)]
+struct Unreadable {
+    copies: HashMap<usize, (sha256::Hash, u64)>,
+    warning: Option<(WarnUntil, String)>,
+}
+
+/// Only a fresh block in this pass can contradict a proof. A remembered
+/// refusal still rules out "not found", but can never earn a later ban.
+struct CopyLookup<'a> {
+    node: &'a Node,
+    id: DataId,
+    fresh: Vec<usize>,
+    refused: bool,
+}
+
+impl<'a> CopyLookup<'a> {
+    fn new(node: &'a Node, id: DataId) -> Self {
+        Self {
+            node,
+            id,
+            fresh: Vec::new(),
+            refused: false,
+        }
+    }
+
+    fn remembered(&mut self, i: usize) -> bool {
+        let cached = self.node.was_unreadable(self.id, i);
+        self.refused |= cached;
+        cached
+    }
+
+    fn unreadable(&mut self, source: Option<usize>) {
+        self.refused = true;
+        self.fresh.extend(source);
+    }
+
+    fn block_reply(&mut self, source: Option<usize>, reply: Fetched) -> Option<Fetched> {
+        match reply {
+            Fetched::Verified(_) => self.proven(),
+            Fetched::Unjudged(_) => {}
+            Fetched::Undecodable(_) => {
+                self.unreadable(source);
+                return None;
+            }
+            Fetched::Missing | Fetched::Lied => return None,
+        }
+        Some(reply)
+    }
+
+    fn cached_block(&mut self, hash: BlockHash) -> Option<Fetched> {
+        let cached = self.node.cached_block(hash)?;
+        self.block_reply(None, cached)
+    }
+
+    fn unavailable_block(&self) -> Fetched {
+        if self.refused {
+            Fetched::Undecodable(format!(
+                "cannot decode {} and no copy could be proven",
+                self.id
+            ))
+        } else {
+            Fetched::Missing
+        }
+    }
+
+    fn proven(&mut self) {
+        self.refused = false;
+        // A txid doesn't commit to the witness or its serialization.
+        if let DataId::Tx(_) = self.id {
+            self.node.clear_unreadable(self.id);
+            return;
+        }
+        for &i in &self.fresh {
+            let reason = format!(
+                "served unreadable bytes for {}, but another copy was proven against our header",
+                self.id
+            );
+            self.node.set_ban(i, reason, true);
+        }
+    }
+}
+
+// Also report a refusal if the lookup runs out of time waiting for a fallback.
+impl Drop for CopyLookup<'_> {
+    fn drop(&mut self) {
+        if self.refused {
+            self.node.warn_unreadable(self.id, None);
+        }
+    }
 }
 
 /// How many below-checkpoint headers to remember.
@@ -1450,6 +1581,7 @@ impl Node {
             unsupported_rpc: Mutex::new(BTreeSet::new()),
             in_flight: Mutex::new(HashMap::new()),
             unjudged: Mutex::new(HashMap::new()),
+            unreadable: Mutex::new(HashMap::new()),
             blocked_unjudged: Mutex::new(HashMap::new()),
             retarget_hold: Mutex::new(None),
             chain_params: None,
@@ -2327,11 +2459,18 @@ impl Node {
 
     /// Record that source `i` lied in a provable way.
     fn mark_bad(&self, i: usize, reason: String) {
-        let now = self.clock.now();
+        self.set_ban(i, reason, false);
+    }
+
+    fn set_ban(&self, i: usize, reason: String, keep_existing: bool) {
         let name = self.name(i);
         {
             let mut st = lock(&self.sources[i].state);
-            st.bad_until = now + BAD_FOR_SECS;
+            let now = self.clock.now();
+            if keep_existing && st.bad_until > now {
+                return;
+            }
+            st.bad_until = st.bad_until.max(now + BAD_FOR_SECS);
             st.bad_reason = Some(reason.clone());
         }
         warn!(source = %name, %reason, "source caught serving bad data; ignoring it for 24 hours");
@@ -2362,6 +2501,149 @@ impl Node {
 
     fn clear_alarm(&self, code: &str) {
         lock(&self.alarms).remove(code);
+    }
+
+    fn was_unreadable(&self, id: DataId, i: usize) -> bool {
+        let now = self.now();
+        let mut records = lock(&self.unreadable);
+        let Some(record) = records.get_mut(&id) else {
+            return false;
+        };
+        record
+            .copies
+            .retain(|_, (_, when)| now.saturating_sub(*when) < UNREADABLE_RETRY_SECS);
+        record.copies.contains_key(&i)
+    }
+
+    fn unreadable_warning(&self, id: DataId) -> bool {
+        lock(&self.unreadable)
+            .get(&id)
+            .is_some_and(|record| record.warning.is_some())
+    }
+
+    fn record_unreadable(&self, id: DataId, i: usize, raw: &[u8]) {
+        use bitcoin::hashes::Hash;
+        let digest = sha256::Hash::hash(raw);
+        let now = self.now();
+        let mut records = lock(&self.unreadable);
+        // Reserve the last slot for the other kind if it has no entries yet.
+        let full = |records: &HashMap<DataId, Unreadable>| {
+            records.len() >= UNJUDGED_MAX
+                || (records.len() == UNJUDGED_MAX - 1
+                    && records.keys().all(|other| other.code() == id.code()))
+        };
+        if full(&records) && !records.contains_key(&id) {
+            records.retain(|_, record| {
+                record.warning.is_some()
+                    || record
+                        .copies
+                        .values()
+                        .any(|(_, when)| now.saturating_sub(*when) < UNREADABLE_RETRY_SECS)
+            });
+            if full(&records) {
+                records.retain(|other, _| other.code() != id.code());
+                self.clear_alarm(id.code());
+            }
+        }
+        records
+            .entry(id)
+            .or_default()
+            .copies
+            .insert(i, (digest, now));
+    }
+
+    // Take chain work before the records lock. Never take a source lock
+    // while holding it. Only the alarm lock nests inside the records lock.
+    fn warn_unreadable(&self, id: DataId, branch: Option<Work>) {
+        let until = match id {
+            DataId::Tx(_) => WarnUntil::NewBlock,
+            DataId::Block(hash) => match branch {
+                Some(work) => WarnUntil::CaughtUp(work),
+                None => WarnUntil::MoreWork(self.with_chain(|c| {
+                    if c.is_best(&hash) {
+                        c.tip_work()
+                    } else {
+                        c.work_of(&hash).unwrap_or_else(|| c.tip_work())
+                    }
+                })),
+            },
+        };
+        let mut records = lock(&self.unreadable);
+        let Some(record) = records.get_mut(&id) else {
+            // A concurrent proof already removed it.
+            return;
+        };
+        let mut copies = record.copies.values();
+        let Some((first, _)) = copies.next() else {
+            return;
+        };
+        let count = record.copies.len();
+        let served = if count == 1 {
+            "source served bytes"
+        } else if copies.all(|(digest, _)| digest == first) {
+            "sources served the same bytes"
+        } else {
+            "sources served different bytes"
+        };
+        let message = format!(
+            "Refusing {id}. {count} {served} we cannot decode. No source had a copy we could prove. \
+             Bitcoin's rules may be newer than this program. Check for a Trust Issues upgrade. \
+             No source is blamed for the unreadable copies."
+        );
+        // Keep the longest branch seen above a refused signet block.
+        let until = match (&record.warning, until) {
+            (Some((WarnUntil::CaughtUp(old), _)), WarnUntil::CaughtUp(new)) => {
+                WarnUntil::CaughtUp(new.max(*old))
+            }
+            (Some((WarnUntil::CaughtUp(old), _)), _) => WarnUntil::CaughtUp(*old),
+            (_, until) => until,
+        };
+        record.warning = Some((until, message.clone()));
+        self.set_alarm(id.code(), AlarmLevel::Warning, message);
+    }
+
+    // Several hashes can share an alarm code. Resolving one must not
+    // silence a refusal for another hash.
+    fn refresh_unreadable(&self, records: &HashMap<DataId, Unreadable>, code: &str) {
+        let other = records.iter().find_map(|(id, record)| {
+            let (_, message) = record.warning.as_ref()?;
+            (id.code() == code).then_some(message)
+        });
+        if let Some(message) = other {
+            self.set_alarm(code, AlarmLevel::Warning, message.clone());
+        } else {
+            self.clear_alarm(code);
+        }
+    }
+
+    fn clear_unreadable(&self, id: DataId) {
+        let mut records = lock(&self.unreadable);
+        if records.remove(&id).is_some_and(|r| r.warning.is_some()) {
+            self.refresh_unreadable(&records, id.code());
+        }
+    }
+
+    fn clear_superseded(&self, code: &str, tip: Work) {
+        let mut records = lock(&self.unreadable);
+        let mut changed = false;
+        for (id, record) in records.iter_mut() {
+            if id.code() == code
+                && record
+                    .warning
+                    .as_ref()
+                    .is_some_and(|(until, _)| match until {
+                        WarnUntil::NewBlock => true,
+                        WarnUntil::MoreWork(work) => tip > *work,
+                        WarnUntil::CaughtUp(work) => tip >= *work,
+                    })
+            {
+                record.warning = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_unreadable(&records, code);
+        }
     }
 
     fn clock_looks_behind(&self) -> bool {
@@ -2604,6 +2886,15 @@ impl Node {
             }
         }
         if !s.best.is_empty() && !self.fetch_verified_body(chain.tip_hash()).await {
+            // The saved headers weren't installed when the lookup warned.
+            let id = DataId::Block(chain.tip_hash());
+            let work = chain.tip_work();
+            if let Some((WarnUntil::MoreWork(until), _)) = lock(&self.unreadable)
+                .get_mut(&id)
+                .and_then(|record| record.warning.as_mut())
+            {
+                *until = work;
+            }
             warn!(
                 "the saved tip's block couldn't be proven; keeping only the checkpoint and the walk"
             );
@@ -2684,16 +2975,27 @@ impl Node {
     /// Fetch a body by its authenticated hash through the ordinary download
     /// slots. Restore and the recent-block worker share verification and caching.
     async fn fetch_verified_body(&self, hash: BlockHash) -> bool {
+        matches!(self.fetch_block_copies(hash).await, Fetched::Verified(_))
+    }
+
+    /// One pass for getblock, bootstrap, restore or the recent-block worker.
+    async fn fetch_block_copies(&self, hash: BlockHash) -> Fetched {
+        let mut lookup = CopyLookup::new(self, DataId::Block(hash));
+        let mut lied = false;
         for i in self.rotated() {
-            match self.fetch_block_from(i, hash).await {
-                Fetched::Verified(_) => return true,
-                // That copy was false (the source is marked bad): another
-                // source may have the real one.
-                Fetched::Lied | Fetched::Missing => {}
-                Fetched::Unjudged(_) => return false,
+            let (source, reply) = self.fetch_block_from(i, hash).await;
+            lied |= matches!(reply, Fetched::Lied);
+            if let Some(answer) = lookup.block_reply(source, reply) {
+                return answer;
             }
         }
-        false
+        if let Some(cached) = lookup.cached_block(hash) {
+            cached
+        } else if lied && !lookup.refused {
+            Fetched::Lied
+        } else {
+            lookup.unavailable_block()
+        }
     }
 
     /// The chain in a saved state, if it fits our settings and every header
@@ -3035,28 +3337,20 @@ impl Node {
     /// real block offered at the wrong height would put every later height
     /// off. If no source can give a copy that passes, we don't start from it.
     async fn prove_bootstrap_block(&self, height: u32, hash: BlockHash) -> Result<(), String> {
-        let mut why = "no source could supply it".to_string();
-        for i in self.rotated() {
-            match self.fetch_block_from(i, hash).await {
-                Fetched::Verified(raw) => {
-                    let at_height = deserialize::<bitcoin::Block>(&raw)
-                        .is_ok_and(|b| coinbase_height_is(&b, height));
-                    if at_height {
-                        return Ok(());
-                    }
-                    // The block is proven, so its height is a fact; the
-                    // sources that put it here all claimed otherwise.
-                    why = format!("its coinbase says it isn't at height {height}");
-                    break;
+        let why = match self.fetch_block_copies(hash).await {
+            Fetched::Verified(raw) => {
+                if deserialize::<bitcoin::Block>(&raw).is_ok_and(|b| coinbase_height_is(&b, height))
+                {
+                    return Ok(());
                 }
-                Fetched::Missing => {}
-                Fetched::Lied => why = "it isn't signed for our signet or doesn't match".into(),
-                Fetched::Unjudged(w) => {
-                    why = w;
-                    break;
-                }
+                // The block is proven, so its height is a fact. The sources
+                // that put it here all claimed otherwise.
+                format!("its coinbase says it isn't at height {height}")
             }
-        }
+            Fetched::Missing => "no source could supply it".into(),
+            Fetched::Lied => "it isn't signed for our signet or doesn't match".into(),
+            Fetched::Unjudged(why) | Fetched::Undecodable(why) => why,
+        };
         self.set_alarm(
             "starting",
             AlarmLevel::Critical,
@@ -3266,6 +3560,7 @@ impl Node {
                     // A getblock refusal is reported until the next block.
                     self.clear_alarm("signet-unjudged-getblock");
                     let chain = self.read_chain();
+                    self.clear_superseded("undecodable-tx", chain.tip_work());
                     let hold = *lock(&self.retarget_hold);
                     if hold.is_some_and(|at| chain.tip_height() >= at) {
                         *lock(&self.retarget_hold) = None;
@@ -3968,6 +4263,12 @@ impl Node {
     /// bad and `None` is returned, so none of its headers are used this
     /// round.
     async fn signed_prefix(&self, i: usize, headers: &[Header]) -> Option<usize> {
+        // Count the whole competing branch, including headers above the
+        // first body we cannot judge.
+        let branch_work = || {
+            let base = self.read_chain().work_of(&headers[0].prev_blockhash)?;
+            Some(headers.iter().fold(base, |w, h| w + h.work()))
+        };
         for (n, header) in headers.iter().enumerate() {
             let hash = header.block_hash();
             if self.read_chain().contains(&hash) {
@@ -3975,18 +4276,15 @@ impl Node {
                 // `verify_block_for` on this network.
                 continue;
             }
-            match self.fetch_block_from(i, hash).await {
+            match self.fetch_block_from(i, hash).await.1 {
                 Fetched::Verified(_) => {}
                 Fetched::Missing => return Some(n),
+                Fetched::Undecodable(_) => {
+                    self.warn_unreadable(DataId::Block(hash), branch_work());
+                    return Some(n);
+                }
                 Fetched::Unjudged(why) => {
-                    // The work this block's branch would have, to tell
-                    // when our chain has gone past it: up to the best
-                    // header we know on top of it (this source's tip,
-                    // every header after it in this run), not just to it.
-                    let chain = self.read_chain();
-                    let base = chain.work_of(&headers[0].prev_blockhash);
-                    if let Some(base) = base {
-                        let work = headers.iter().fold(base, |w, h| w + h.work());
+                    if let Some(work) = branch_work() {
                         let mut blocked = lock(&self.blocked_unjudged);
                         if blocked.len() >= UNJUDGED_MAX {
                             blocked.clear();
@@ -4009,6 +4307,7 @@ impl Node {
     /// from the cache counts again (it was recorded again).
     fn refresh_unjudged_alarm(&self) {
         let tip_work = self.read_chain().tip_work();
+        self.clear_superseded("undecodable-block", tip_work);
         let mut blocked = lock(&self.blocked_unjudged);
         blocked.retain(|_, (work, _)| *work > tip_work);
         match blocked.values().next() {
@@ -4064,15 +4363,15 @@ impl Node {
     /// (two, so two stalled explorers can't hold up a third): everyone else
     /// keeps waiting for whichever finishes first (2026-11-17: 20 callers
     /// used to mean 20 downloads). Every download also needs one of its source's
-    /// [`DOWNLOADS_PER_SOURCE`] turns. A body that fails is blamed on the
-    /// source that served it, and the next caller asks its own source.
+    /// [`DOWNLOADS_PER_SOURCE`] turns. Only a fresh download names its
+    /// supplier in the result. A cached refusal can never implicate one.
     ///
     /// A signet solution this checker doesn't model is refused but blamed on
     /// nobody (Core might accept it); the callers raise the warning. It's
     /// remembered so the block isn't downloaded again every round. That verdict belongs to the
     /// block, not the copy: the body is proven against the header first,
     /// and the solution is inside the coinbase the header commits to.
-    async fn fetch_block_from(&self, i: usize, hash: BlockHash) -> Fetched {
+    async fn fetch_block_from(&self, i: usize, hash: BlockHash) -> (Option<usize>, Fetched) {
         self.fetch_block_via(i, hash, BlockDispatch::Ordinary).await
     }
 
@@ -4082,10 +4381,14 @@ impl Node {
         i: usize,
         hash: BlockHash,
         dispatch: BlockDispatch<'_>,
-    ) -> Fetched {
+    ) -> (Option<usize>, Fetched) {
         let entry = InFlightEntry::join(&self.in_flight, hash);
         let slot = entry.slot();
         let _turn = slot.turn(false).await;
+        // A remembered refusal must not use a streaming download's backup.
+        if let Some(fetched) = self.cached_block_from(i, hash) {
+            return (None, fetched);
+        }
         let attempt = lock(&slot.progress).register(slot, i);
         self.fetch_block_once(i, hash, dispatch, &attempt.started)
             .await
@@ -4137,15 +4440,25 @@ impl Node {
         hash: BlockHash,
         dispatch: BlockDispatch<'_>,
         started: &AtomicBool,
-    ) -> Fetched {
-        if let Some(fetched) = self.cached_block(hash) {
-            return fetched;
+    ) -> (Option<usize>, Fetched) {
+        if let Some(fetched) = self.cached_block_from(i, hash) {
+            return (None, fetched);
         }
         let _download = self.download_turn(i).await;
-        if let Some(fetched) = self.cached_block(hash) {
-            return fetched;
+        if let Some(fetched) = self.cached_block_from(i, hash) {
+            return (None, fetched);
         }
-        self.download_block(i, hash, dispatch, started).await
+        (
+            Some(i),
+            self.download_block(i, hash, dispatch, started).await,
+        )
+    }
+
+    fn cached_block_from(&self, i: usize, hash: BlockHash) -> Option<Fetched> {
+        self.cached_block(hash).or_else(|| {
+            self.was_unreadable(DataId::Block(hash), i)
+                .then(|| Fetched::Undecodable(format!("cannot decode block {hash}")))
+        })
     }
 
     fn cached_block(&self, hash: BlockHash) -> Option<Fetched> {
@@ -4193,7 +4506,22 @@ impl Node {
                 }
                 let raw = Arc::new(raw);
                 lock(&self.blocks).insert(hash, raw.clone());
+                self.clear_unreadable(DataId::Block(hash));
                 Fetched::Verified(raw)
+            }
+            Err(ProofError::Undecodable) => {
+                // An extra turn may have proved this block during the download.
+                if let Some(cached) = lock(&self.blocks).get(&hash) {
+                    return Fetched::Verified(cached);
+                }
+                self.record_unreadable(DataId::Block(hash), i, &raw);
+                // A proof can also race the recording of the refusal.
+                let cached = lock(&self.blocks).get(&hash);
+                if let Some(cached) = cached {
+                    self.clear_unreadable(DataId::Block(hash));
+                    return Fetched::Verified(cached);
+                }
+                Fetched::Undecodable(format!("cannot decode block {hash}"))
             }
             Err(e) if e.proves_a_lie() => {
                 self.mark_bad(i, format!("served block {hash} that fails checks: {e}"));
@@ -4593,17 +4921,14 @@ impl Node {
         let fetched = if let Some(deadline) = deadline {
             self.fetch_old_block(hash, deadline).await
         } else {
-            let mut fetched = Fetched::Missing;
-            for i in self.rotated() {
-                fetched = self.fetch_block_from(i, hash).await;
-                if !matches!(fetched, Fetched::Missing | Fetched::Lied) {
-                    break;
-                }
-            }
-            fetched
+            self.fetch_block_copies(hash).await
         };
         match fetched {
             Fetched::Verified(raw) => Ok(raw),
+            Fetched::Undecodable(why) => Err(RpcError::new(
+                RPC_MISC_ERROR,
+                format!("Block refused (unreadable copies, no source blamed for them): {why}"),
+            )),
             Fetched::Unjudged(why) => {
                 self.set_alarm(
                     "signet-unjudged-getblock",
@@ -4629,18 +4954,25 @@ impl Node {
         let entry = InFlightEntry::join(&self.in_flight, hash);
         let slot = entry.slot();
         let mut remaining = self.old_block_sources();
+        let mut lookup = CopyLookup::new(self, DataId::Block(hash));
         let mut active = FuturesUnordered::new();
         let body_fallback_at = Instant::now() + OLD_BLOCK_BODY_WAIT;
         loop {
+            // A remembered refusal must not use the one backup download
+            // allowed while another source is streaming.
+            remaining.retain(|&i| !lookup.remembered(i));
             let (changed, delay) = {
                 // Check progress, reserve the source and subscribe under one
                 // lock, so callers can't both decide to start the same backup.
                 let mut progress = lock(&slot.progress);
-                if let Some(raw) = lock(&self.blocks).get(&hash) {
+                let cached = lock(&self.blocks).get(&hash);
+                if let Some(raw) = cached {
+                    drop(progress);
+                    lookup.proven();
                     return Fetched::Verified(raw);
                 }
                 if remaining.is_empty() && progress.live.is_empty() {
-                    return Fetched::Missing;
+                    return lookup.unavailable_block();
                 }
                 let next = remaining
                     .iter()
@@ -4673,8 +5005,9 @@ impl Node {
             });
             if active.is_empty() {
                 wake.await;
-            } else if let Either::Left((Some(settled), _)) = select(active.next(), wake).await
-                && !matches!(settled, Fetched::Missing | Fetched::Lied)
+            } else if let Either::Left((Some((source, reply)), _)) =
+                select(active.next(), wake).await
+                && let Some(settled) = lookup.block_reply(source, reply)
             {
                 return settled;
             }
@@ -4776,6 +5109,10 @@ impl Node {
     }
 
     async fn verified_source_tx(&self, i: usize, txid: Txid) -> Option<Transaction> {
+        if self.was_unreadable(DataId::Tx(txid), i) {
+            self.warn_unreadable(DataId::Tx(txid), None);
+            return None;
+        }
         let raw = self.call(i, |s| source_raw_tx(s, txid)).await.ok()?;
         self.check_source_tx(i, txid, &raw, true)
     }
@@ -4787,10 +5124,32 @@ impl Node {
         raw: &[u8],
         blame_malformed: bool,
     ) -> Option<Transaction> {
+        let mut lookup = blame_malformed.then(|| CopyLookup::new(self, DataId::Tx(txid)));
+        self.check_tx_copy(i, txid, raw, lookup.as_mut())
+    }
+
+    fn check_tx_copy(
+        &self,
+        i: usize,
+        txid: Txid,
+        raw: &[u8],
+        lookup: Option<&mut CopyLookup<'_>>,
+    ) -> Option<Transaction> {
         match verify_tx(raw, txid) {
-            Ok(tx) => Some(tx),
-            Err(crate::proof::ProofError::SuspiciousSize) => None,
-            Err(crate::proof::ProofError::Undecodable) if !blame_malformed => None,
+            Ok(tx) => {
+                if let Some(lookup) = lookup {
+                    lookup.proven();
+                }
+                Some(tx)
+            }
+            Err(ProofError::SuspiciousSize) => None,
+            Err(ProofError::Undecodable) => {
+                if let Some(lookup) = lookup {
+                    self.record_unreadable(DataId::Tx(txid), i, raw);
+                    lookup.unreadable(None);
+                }
+                None
+            }
             Err(e) => {
                 self.mark_bad(i, format!("served transaction that fails checks: {e}"));
                 None
@@ -4822,9 +5181,14 @@ impl Node {
     async fn source_tx(&self, txid: Txid, order: &[usize]) -> Result<Transaction, RpcError> {
         let mut not_found = Vec::new();
         let mut unsure = false;
+        let mut lookup = CopyLookup::new(self, DataId::Tx(txid));
         for &i in order {
+            if lookup.remembered(i) {
+                unsure = true;
+                continue;
+            }
             match self.call(i, |s| source_raw_tx(s, txid)).await {
-                Ok(raw) => match self.check_source_tx(i, txid, &raw, true) {
+                Ok(raw) => match self.check_tx_copy(i, txid, &raw, Some(&mut lookup)) {
                     Some(tx) => return Ok(tx),
                     None => unsure = true,
                 },
@@ -4832,7 +5196,12 @@ impl Node {
                 Err(_) => unsure = true,
             }
         }
-        if unsure || self.count_at_our_tip(&not_found) < MIN_AGREEING {
+        // Pausing a source or retrying an expired transfer doesn't resolve
+        // an outstanding refusal for this transaction.
+        if unsure
+            || self.unreadable_warning(DataId::Tx(txid))
+            || self.count_at_our_tip(&not_found) < MIN_AGREEING
+        {
             return Err(RpcError::new(
                 RPC_MISC_ERROR,
                 "Transaction lookup failed; try again",
@@ -4849,6 +5218,7 @@ impl Node {
     /// failing status endpoint can't hide bytes we hold or can check.
     pub async fn get_raw_tx(&self, txid: Txid) -> Result<Transaction, RpcError> {
         if let Some((tx, _)) = self.pending_tx(txid) {
+            self.clear_unreadable(DataId::Tx(txid));
             return Ok(tx);
         }
         self.source_tx(txid, &self.rotated()).await
@@ -4863,7 +5233,9 @@ impl Node {
         &self,
         txid: Txid,
     ) -> Result<(Transaction, Option<(BlockHash, u32)>), RpcError> {
-        let ours = self.pending_tx(txid);
+        let ours = self
+            .pending_tx(txid)
+            .inspect(|_| self.clear_unreadable(DataId::Tx(txid)));
         if let Some((tx, Some(conf))) = ours {
             return Ok((tx, Some(conf)));
         }
@@ -4977,6 +5349,12 @@ impl Node {
                 "unbroadcast": false,
             }));
         }
+        if self.unreadable_warning(DataId::Tx(txid)) {
+            return Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "We cannot decode this transaction. Please try again",
+            ));
+        }
         Err(missing())
     }
 
@@ -5025,6 +5403,11 @@ impl Node {
         outpoint: OutPoint,
         session: Option<&Arc<dyn Source>>,
     ) -> SpendCheck {
+        let id = DataId::Tx(spender);
+        if self.was_unreadable(id, i) {
+            self.warn_unreadable(id, None);
+            return SpendCheck::Unknown;
+        }
         let fetched = self
             .call_via(i, session, |s| source_raw_tx(s, spender))
             .await;
@@ -5054,11 +5437,21 @@ impl Node {
         }
         match fetched {
             Ok(raw) => match verify_tx(&raw, spender) {
-                Ok(tx) if tx.input.iter().any(|inp| inp.previous_output == outpoint) => {
-                    SpendCheck::Proven
+                Ok(tx) => {
+                    self.clear_unreadable(id);
+                    if tx.input.iter().any(|inp| inp.previous_output == outpoint) {
+                        SpendCheck::Proven
+                    } else {
+                        SpendCheck::Disproven
+                    }
                 }
-                Err(crate::proof::ProofError::SuspiciousSize) => SpendCheck::Unknown,
-                _ => SpendCheck::Disproven,
+                Err(ProofError::Undecodable) => {
+                    self.record_unreadable(id, i, &raw);
+                    self.warn_unreadable(id, None);
+                    SpendCheck::Unknown
+                }
+                Err(ProofError::SuspiciousSize) => SpendCheck::Unknown,
+                Err(_) => SpendCheck::Disproven,
             },
             Err(_) => SpendCheck::Unknown,
         }
@@ -5988,14 +6381,20 @@ impl Node {
         session: Option<&Arc<dyn Source>>,
     ) -> Option<Transaction> {
         let dispatch = session.map_or(BlockDispatch::Ordinary, BlockDispatch::Isolated);
-        let Fetched::Verified(raw) = self.fetch_block_via(i, block, dispatch).await else {
-            return None;
+        let raw = match self.fetch_block_via(i, block, dispatch).await.1 {
+            Fetched::Verified(raw) => raw,
+            Fetched::Undecodable(_) => {
+                self.warn_unreadable(DataId::Block(block), None);
+                return None;
+            }
+            Fetched::Missing | Fetched::Lied | Fetched::Unjudged(_) => return None,
         };
         deserialize::<bitcoin::Block>(&raw)
             .ok()?
             .txdata
             .into_iter()
             .find(|tx| tx.compute_txid() == txid)
+            .inspect(|_| self.clear_unreadable(DataId::Tx(txid)))
     }
 
     fn record_confirmation(&self, txid: Txid, generation: u64, block: BlockHash, tx: Transaction) {

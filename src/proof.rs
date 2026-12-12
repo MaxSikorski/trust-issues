@@ -37,10 +37,9 @@ pub enum ProofError {
 }
 
 impl ProofError {
-    /// True if the data is provably not what was asked for, so the source
-    /// that served it lied (or passed on a lie). False only for a signet
-    /// solution this checker can't judge: Bitcoin Core might accept that
-    /// block, so we refuse it without blaming whoever served it.
+    /// For data we can decode, only a signet solution this checker can't
+    /// judge is refused without blame. `node.rs` judges unreadable blocks
+    /// against a proof in the same lookup. A txid can't prove the witness.
     pub fn proves_a_lie(&self) -> bool {
         match self {
             ProofError::BadSignetSignature(e) => e.proves_a_lie(),

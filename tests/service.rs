@@ -62,6 +62,31 @@ async fn health_needs_no_login_and_says_only_up_and_synced() {
 }
 
 #[tokio::test]
+async fn a_source_that_only_answers_a_refused_status_still_counts_as_reachable() {
+    // This pins today's behaviour. A refused status below 500 is treated
+    // like a 400. The follow-up is tracked separately.
+    let blocks = build_chain(2, 1);
+    let http = |status| SourceError::Http {
+        status,
+        body: String::new(),
+    };
+    for (error, synced) in [
+        (http(204), true),
+        (http(400), true),
+        (SourceError::Invalid("empty".into()), false),
+    ] {
+        let a = FakeSource::honest("a", &blocks);
+        let b = FakeSource::honest("b", &blocks);
+        let (node, clock) = started_node(&[a, b.clone()], &blocks).await;
+        assert!(node.is_synced());
+        b.with(|s| s.fail = Some(error.clone()));
+        clock.advance(HEALTHY_WITHIN_SECS + 1);
+        node.tick().await;
+        assert_eq!(node.is_synced(), synced, "{error:?}");
+    }
+}
+
+#[tokio::test]
 async fn progress_resets_on_every_poll_even_when_every_source_fails() {
     let blocks = build_chain(3, 1);
     let a = FakeSource::honest("a", &blocks);

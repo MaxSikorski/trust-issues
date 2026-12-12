@@ -3,7 +3,7 @@
 //! RUSTSEC-2026-0650: before serde_json 1.0.157, nesting hidden inside
 //! "$serde_json::private::RawValue" strings skipped the depth limit of 128 and
 //! could overflow the stack while parsing a `serde_json::Value`. The Electrum
-//! port parses every request line into a `Value` and has no login, so anyone
+//! port parses requests into a `Value` and has no login, so anyone
 //! on the network could have crashed Trust Issues with one line.
 
 mod common;
@@ -56,18 +56,24 @@ async fn a_raw_value_nesting_bomb_on_the_electrum_port_is_refused() {
     ];
     let (node, _) = started_node(&sources, &blocks).await;
 
-    // Stay under the Electrum line limit (512 KiB) so the parser really sees it.
-    let bomb = nested_raw_value(400 * 1024);
-    let request =
-        format!(r#"{{"jsonrpc":"2.0","id":1,"method":"server.version","params":[{bomb}]}}"#);
-    assert!(request.len() < 512 * 1024, "the bomb must reach the parser");
-    // Refused with an error reply, not a dropped connection.
+    // Exercise the parser above the old 512 KiB cap and below the new 1 MiB cap.
+    let bomb = nested_raw_value(1000 * 1024);
+    let request = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"server.ping","params":[{bomb}]}}"#);
+    assert!(
+        request.len() > 512 * 1024,
+        "the bomb must exceed the old cap"
+    );
+    assert!(request.len() < 1_048_576, "the bomb must reach the parser");
+    // A ping would succeed if the parser accepted these params.
     let reply = one_exchange(node.clone(), &request)
         .await
         .expect("an error reply to the bomb");
-    assert!(
-        reply.get("error").is_some(),
-        "the bomb must not be accepted: {reply}"
+    assert_eq!(
+        reply,
+        json!({
+            "jsonrpc": "2.0", "id": null,
+            "error": {"code": -32700, "message": "parse error"}
+        })
     );
 
     // The node is still alive and answering.

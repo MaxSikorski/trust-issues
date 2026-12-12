@@ -113,19 +113,6 @@ async fn batches_preserve_request_styles_ids_and_notifications() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn line_limit_accepts_512_kib_and_closes_on_the_next_byte() {
-    let (_, _, mut client) = setup(&[genesis()]).await;
-    let mut line = br#"{"id":1,"method":"server.ping"}"#.to_vec();
-    line.resize(512 * 1024, b' ');
-    line.push(b'\n');
-    client.0.get_mut().write_all(&line).await.unwrap();
-    assert!(client.line().await.unwrap()["error"].is_null());
-    *line.last_mut().unwrap() = b' ';
-    client.0.get_mut().write_all(&line).await.unwrap();
-    assert_eq!(client.line().await, None);
-}
-
-#[tokio::test(start_paused = true)]
 async fn features_banner_and_static_methods_describe_this_node() {
     let blocks = [genesis()];
     let sources = [

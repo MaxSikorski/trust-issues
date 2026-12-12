@@ -23,7 +23,11 @@ use crate::node::{HistoryPin, Node, RpcError, explorers_busy, header_hex};
 use crate::rpc::{RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR};
 
 const SERVER: &str = concat!("Trust Issues ", env!("CARGO_PKG_VERSION"));
-const MAX_LINE: usize = 512 * 1024;
+const MAX_LINE: usize = 1024 * 1024;
+// Openers and commas outside strings, per line. A 100-request batch has under
+// 1,000 and BlueWallet's 200-item batch about 1,600 (it must still reach "Batch
+// limit exceeded"). Without it a 1 MiB line of tiny objects parses to ~99 MiB.
+const MAX_VALUES: usize = 8192;
 const MAX_BATCH: usize = 100;
 const MAX_CONNECTIONS: usize = 16;
 const MAX_HEADERS: u32 = 2016;
@@ -306,8 +310,20 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     let end = chunk.iter().position(|&c| c == b'\n');
                     let len = end.unwrap_or(chunk.len());
-                    if len > MAX_LINE - line.len() { return Ok(()); }
-                    line.extend_from_slice(&chunk[..len]);
+                    if len > MAX_LINE - line.len() {
+                        let reply = response(
+                            true,
+                            &Value::Null,
+                            Err(RpcError::new(
+                                RPC_INVALID_REQUEST,
+                                format!("request too large (limit {MAX_LINE} bytes)"),
+                            )),
+                        );
+                        // Use only the time left for this frame and never drain the rest.
+                        let _ = write_reply(&mut writer, b"", Some(&reply), b"\n", deadline).await;
+                        return Ok(());
+                    }
+                    append_bounded(&mut line, &chunk[..len]);
                     reader.consume(len + usize::from(end.is_some()));
                     if end.is_some() {
                         break;
@@ -353,6 +369,29 @@ async fn write_reply(
         writer.flush().await
     })
     .await?
+}
+
+// Each nonempty container contributes its opener and one comma per further value.
+fn too_many_values(line: &[u8]) -> bool {
+    let mut count = 0;
+    let mut in_string = false;
+    let mut bytes = line.iter();
+    while let Some(&byte) = bytes.next() {
+        match byte {
+            b'\\' if in_string => {
+                bytes.next();
+            }
+            b'"' => in_string = !in_string,
+            b'{' | b'[' | b',' if !in_string => {
+                count += 1;
+                if count > MAX_VALUES {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 // Retain at most the first 100 raw elements, even for a frame full of tiny numbers.
@@ -410,7 +449,16 @@ impl Session {
             )
         };
         let mut headers_left = 2 * MAX_HEADERS;
-        let reply = if line.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'[') {
+        let reply = if too_many_values(line) {
+            Some(response(
+                true,
+                &Value::Null,
+                Err(RpcError::new(
+                    RPC_INVALID_REQUEST,
+                    format!("request too complex (limit {MAX_VALUES} values)"),
+                )),
+            ))
+        } else if line.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'[') {
             let until = Instant::now() + BATCH_TIMEOUT;
             // A slow reader gets one final write window for the remaining busy replies.
             let write_until = until + FRAME_TIMEOUT;
@@ -465,7 +513,11 @@ impl Session {
                 )),
             }
         } else {
-            match serde_json::from_slice(line) {
+            // As in raw_batch, validate first so Value cannot reparse a private
+            // RawValue string as JSON that the structural count never saw.
+            let request = serde_json::from_slice::<&RawValue>(line)
+                .and_then(|raw| serde_json::from_str(raw.get()));
+            match request {
                 Ok(req) => self.request(node, &req, &mut headers_left, None).await,
                 Err(_) => Some(parse_error()),
             }
@@ -864,6 +916,14 @@ fn header_range(node: &Node, start: u32, count: u32) -> Result<Value, RpcError> 
     Ok(json!({"count": headers.len(), "hex": hex, "max": MAX_HEADERS}))
 }
 
+fn append_bounded(line: &mut Vec<u8>, chunk: &[u8]) {
+    if line.capacity() - line.len() < chunk.len() {
+        let extra = chunk.len().max(line.len()).min(MAX_LINE - line.len());
+        line.reserve_exact(extra);
+    }
+    line.extend_from_slice(chunk);
+}
+
 fn recycle_line(line: &mut Vec<u8>) {
     line.clear();
     line.shrink_to(64 * 1024);
@@ -887,6 +947,33 @@ mod tests {
         for bad in [&wire[1..], &format!("{wire}0"), &"zz".repeat(32)] {
             assert!(parse_scripthash(bad).is_err());
         }
+    }
+
+    #[test]
+    fn the_value_limit_counts_openers_and_commas() {
+        let mut line = format!("[{}0]", "0,".repeat(MAX_VALUES - 1));
+        assert!(!too_many_values(line.as_bytes()));
+        line.insert_str(1, "0,");
+        assert!(too_many_values(line.as_bytes()));
+    }
+
+    #[test]
+    fn the_value_limit_ignores_structure_inside_escaped_strings() {
+        let mut prefix = format!("[{}", "0,".repeat(MAX_VALUES - 3));
+        prefix.push_str(r#""a\"[,{","a\\","#);
+        assert!(!too_many_values(format!("{prefix}0]").as_bytes()));
+        assert!(too_many_values(format!("{prefix}{{}}]").as_bytes()));
+    }
+
+    #[test]
+    fn a_full_line_never_reserves_more_than_the_cap() {
+        let mut line = Vec::new();
+        for _ in 0..128 {
+            append_bounded(&mut line, &[0; 8191]);
+        }
+        append_bounded(&mut line, &[0; 128]);
+        assert_eq!(line.len(), MAX_LINE);
+        assert!(line.capacity() <= MAX_LINE);
     }
 
     #[test]

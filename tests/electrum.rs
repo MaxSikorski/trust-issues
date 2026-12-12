@@ -880,6 +880,163 @@ async fn tight_node(rate: f64, burst: f64) -> (Arc<Node>, [Arc<FakeSource>; 2]) 
     (node, sources)
 }
 
+// On a paused clock, sleep lets Tokio advance time only when the runtime
+// is idle and no blocking task is working. Hand advances skip that wait.
+async fn wait_until(steps: usize, step: Duration, done: impl Fn() -> bool) -> bool {
+    for _ in 0..steps {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(step).await;
+    }
+    done()
+}
+
+fn explorer_calls(sources: &[Arc<FakeSource>]) -> usize {
+    sources.iter().map(|s| s.with(|st| st.calls)).sum()
+}
+
+async fn check_lnd_lookup(node: &Node, sources: &[Arc<FakeSource>; 2], expected: Transaction) {
+    let statuses = || sources.each_ref().map(|s| s.with(|st| st.status_calls));
+    let raw_calls = || {
+        sources
+            .iter()
+            .map(|s| s.with(|st| st.raw_tx_calls))
+            .sum::<usize>()
+    };
+    let before = explorer_calls(sources);
+    let before_statuses = statuses();
+    let before_raw = raw_calls();
+
+    let result = node.get_tx(expected.compute_txid()).await.unwrap();
+    assert_eq!(result, (expected, None));
+    assert_eq!(
+        explorer_calls(sources) - before,
+        3,
+        "raw transaction and both statuses"
+    );
+    assert_eq!(statuses(), before_statuses.map(|n| n + 1));
+    assert_eq!(raw_calls() - before_raw, 1);
+}
+
+async fn poll_while_held<T>(lookup: impl Future<Output = T>) -> T {
+    use std::task::Poll;
+
+    let mut lookup = std::pin::pin!(lookup);
+    // The blocker prevents automatic clock advances and we never advance time
+    // here. Being ready within 64 polls proves the lookup needed no timer wait.
+    for _ in 0..64 {
+        if let Poll::Ready(result) = futures::poll!(&mut lookup) {
+            return result;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("lookup stalled while the decode thread was held");
+}
+
+#[test]
+fn lnd_stays_on_time_while_wallet_history_waits_for_a_decode_thread() {
+    use tokio::time::Instant;
+
+    const BUSY: &str = "explorers are busy, try again shortly";
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (node, sources) = tight_node(0.5, 4.0).await;
+        node.tick().await;
+        warm_recent_blocks(&node, &[genesis()]).await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let lnd_tx = spend(&genesis().txdata[0], 0, 999, 2);
+        let lnd_id = lnd_tx.compute_txid();
+        let later_tx = spend(&genesis().txdata[0], 0, 998, 3);
+        let later_id = later_tx.compute_txid();
+        for source in &sources {
+            for tag in 1..=12 {
+                mem_list(source, tag, &[spend(&genesis().txdata[0], 0, 500, tag)]);
+            }
+            source.with(|s| {
+                s.mempool.insert(lnd_id, lnd_tx.clone());
+                s.mempool.insert(later_id, later_tx.clone());
+                s.request_delay = Some(Duration::from_millis(1));
+            });
+        }
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || wait.recv());
+        let mut clients = Vec::new();
+        for i in 1..=12 {
+            let mut client = connection(&node, &format!("10.1.1.{i}"), 512).0;
+            clients.push(tokio::spawn(async move {
+                client
+                    .call("blockchain.scripthash.get_history", json!([wire_hash(i)]))
+                    .await
+            }));
+        }
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for source in &sources {
+            source.with(|s| s.request_delay = None);
+        }
+
+        let merkle_started = || sources.iter().any(|s| s.with(|st| st.merkle_calls > 0));
+        let step = Duration::from_millis(250);
+        // A free run reaches its first Merkle request after 6 virtual seconds
+        // (measured 2026-12-12 in the sibling flood test). Hold for 16 s.
+        for _ in 0..64 {
+            tokio::time::advance(step).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(!merkle_started());
+        for source in &sources {
+            assert_eq!(
+                source.with(|s| s.isolated_calls),
+                4,
+                "mempool and chain lists"
+            );
+        }
+        let admitted: Vec<_> = clients
+            .iter()
+            .enumerate()
+            .filter_map(|(i, task)| (!task.is_finished()).then_some(i))
+            .collect();
+        assert_eq!(admitted.len(), 2);
+
+        // Both wallets must keep their Electrum slots while waiting for decode.
+        let before = explorer_calls(&sources);
+        let probe = poll_while_held(node.scripthash_history(script_hash(13))).await;
+        assert_eq!(probe.unwrap_err().message, BUSY);
+        assert_eq!(explorer_calls(&sources), before);
+
+        poll_while_held(check_lnd_lookup(&node, &sources, lnd_tx)).await;
+
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        // Another 16 s leaves about 28 s of the 60 s lookup budget for replies.
+        assert!(wait_until(64, step, merkle_started).await);
+        assert!(admitted.iter().any(|&i| !clients[i].is_finished()));
+        let start = Instant::now();
+        check_lnd_lookup(&node, &sources, later_tx).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        for (i, task) in clients.into_iter().enumerate() {
+            let reply = task.await.unwrap();
+            if admitted.contains(&i) {
+                let tag = u8::try_from(i + 1).unwrap();
+                let tx = spend(&genesis().txdata[0], 0, 500, tag);
+                let rows = reply["result"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["tx_hash"], tx.compute_txid().to_string());
+            } else {
+                assert_eq!(reply["error"]["message"], BUSY);
+            }
+        }
+    });
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_electrum_lookup_flood_leaves_the_next_lnd_lookup_on_time() {
     flood_with_lnd(false).await;
@@ -937,21 +1094,13 @@ async fn flood_with_lnd(history: bool) {
     }
     if history {
         // Sample LND while the admitted wallets are verifying real entries.
-        for _ in 0..160 {
-            if sources.iter().any(|s| s.with(|st| st.merkle_calls > 0)) {
-                break;
-            }
-            tokio::time::advance(Duration::from_millis(250)).await;
-            tokio::task::yield_now().await;
-        }
-        assert!(sources.iter().any(|s| s.with(|st| st.merkle_calls > 0)));
+        let merkle_started = || sources.iter().any(|s| s.with(|st| st.merkle_calls > 0));
+        assert!(wait_until(160, Duration::from_millis(250), merkle_started).await);
+        assert!(clients.iter().any(|t| !t.is_finished()));
     }
-    let calls = || sources.iter().map(|s| s.with(|s| s.calls)).sum::<usize>();
-    let before = calls();
     let start = Instant::now();
-    assert_eq!(node.get_tx(lnd_id).await.unwrap().0, lnd_tx);
+    check_lnd_lookup(&node, &sources, lnd_tx).await;
     assert_eq!(start.elapsed(), Duration::ZERO);
-    assert_eq!(calls() - before, 3, "raw transaction and both statuses");
     let mut busy = 0;
     let mut nonempty = 0;
     for task in clients {

@@ -698,7 +698,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (142)
+## electrum.rs: the Electrum TCP protocol (143)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -756,7 +756,8 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | a_batch_relay_cannot_start_another_post_after_its_deadline | One source receives the relay before the batch ends. A second source exits cooldown after the deadline and receives no POST |
 | idle_time_starts_when_the_last_lookup_finishes | Slow single and batched requests start just before idle expiry and get a full 900 seconds of idle time after completion |
 | a_header_change_during_a_batch_precedes_the_next_queued_reply | A subscribed client receives the finished batch, the new proven tip, then its already queued ping reply |
-| a_history_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve clients request payments. During transaction and parent verification, LND fetches raw bytes and both explorers' statuses with zero elapsed time. Excess clients receive busy. |
+| a_history_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve wallets request history. Once Merkle checks begin and while a wallet is still waiting, LND gets the expected unconfirmed transaction without waiting. It fetches the raw transaction once and asks each explorer for status once, exactly three requests in all. Wallets receive both busy replies and nonempty histories. |
+| lnd_stays_on_time_while_wallet_history_waits_for_a_decode_thread | Two wallets finish their lists but cannot start Merkle checks while the only decode thread is occupied. A thirteenth wallet gets a busy reply without any explorer request. LND gets one unconfirmed transaction during the hold and another after Merkle checks start, while a wallet is still waiting. Each lookup takes no time, fetches the raw transaction once and asks each explorer for status once. Each admitted wallet gets a single history entry for its own transaction. The other ten get busy replies. |
 | omission_requires_ten_minutes_and_three_confirmations_and_clears | At ten minutes an omission is quiet at two confirmations and warns at three. The lagging source stays quiet. A repeated omission renews the 24-hour warning. Clean lookups of both the same and another address preserve it until expiry. |
 | only_foreign_transactions_and_corrupt_bytes_quarantine_the_supplier | A foreign transaction and substituted bytes quarantine their suppliers. An invalid branch raises a source-specific history warning. |
 | three_chain_pages_are_unioned_and_a_failed_second_page_is_incomplete | Both sources page through 60 entries. A cache hit makes no calls, and a failed second page after expiry leaves only one complete source |
@@ -1013,4 +1014,4 @@ The request counts start after the node follows the new tip and the fixture warm
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 876 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 877 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

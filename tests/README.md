@@ -484,6 +484,36 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | unconfirmed_and_unknown_count_only_from_explorers_at_our_tip | Two explorers stuck below the tx's block can't call it unconfirmed while the current one is paused (-1). Their "not found" for our tip block's coinbase gives -1, not -5, verbose or not, and so does a tx only a failing explorer knows |
 | explorers_left_on_the_losing_branch_cannot_call_a_tx_unconfirmed | Two explorers on the losing branch, whose block 6 holds the tx too, can't call it unconfirmed on ours (-1 while the winning explorer is paused) |
 
+## big_limits.rs: large witnesses, blocks and RPC bodies (23)
+
+These generated regtest spends test which bytes are passed on. The fakes do not judge whether a spend could be mined or relayed by a real node.
+
+| Test | Checks |
+|---|---|
+| the_builders_hit_bitcoins_limits_exactly | Both scripts use an unknown witness version. Mixed witness items bring the spend to 400,000 weight units and the committed block to 4,000,000. |
+| a_max_weight_unknown_version_spend_is_broadcast_byte_for_byte | The router returns the txid and both explorers receive exactly the hex passed on by the client. |
+| testmempoolaccept_passes_a_max_weight_unknown_version_spend | Uppercase and lowercase hex give the same local preflight answer, virtual size and distinct txid and wtxid. Neither call broadcasts. |
+| getrawtransaction_returns_the_big_spend_whole | Plain and verbose reads reproduce the spend in the mempool and after mining. Checks every witness item, output address and the effect of specifying a block hash. |
+| gettxout_shows_an_unknown_version_output_then_null_once_the_big_spend_is_mined | Checks output scripts and addresses for versions 2 through 16. After mining, gettxout checks the spender's inputs and returns null. Separate verbose reads prove the confirmation through both explorers. |
+| gettxout_never_says_unspent_with_missing_or_wrong_proofs | Missing and false proofs both leave the output null. A false proof also gets its source marked bad. |
+| the_suites_own_merkle_proof_for_the_big_spend_passes_and_tampered_ones_fail | Builds and verifies the spend's branch in the full block. Changing a sibling, position, txid or header breaks the proof. |
+| validateaddress_accepts_unknown_version_addresses_and_pins_the_128_character_rule | Versions 2 through 16 include 40-byte programs and omit isscript. The parser sees 128 characters. The length guard rejects 129, so a future address longer than 128 would be called invalid. |
+| one_weight_unit_over_the_standard_limit_is_still_passed_to_the_explorers | A 400,001-weight spend is passed on unchanged to both explorers. |
+| a_64_byte_non_witness_part_is_refused_by_preflight_and_proofs_but_still_broadcast | Preflight and the proof checker refuse the 64-byte base even with a large witness. `sendrawtransaction` still passes the spend to both explorers. This test records the gap for a later lane. |
+| a_many_input_spend_stays_inside_the_normal_request_budget | With 4, 5, 9 and 101 parents, checks the default buckets, preflight cost per input, four-parent fee limit, eight conflict lookups per source and the next poll. History reads the parents and lists the 9-parent spend. It omits the 101-parent spend after reading only the child. |
+| verify_block_accepts_a_max_weight_block_and_refuses_tampered_copies | Verifies every byte of the full block. Flipped and stripped witnesses break its commitment. A short body fails to decode. |
+| todays_block_proof_still_checks_the_commitment_one_weight_unit_over | Today's proof checker authenticates a 4,000,001-weight body and still catches a changed witness. It does not enforce the block weight limit. |
+| a_bad_big_block_marks_its_source_and_only_the_honest_copy_is_cached | A flipped witness, stripped witnesses, a short body or a changed coinbase gets the source marked bad. Only the other explorer's copy is served and cached once available. |
+| todays_getrawtransaction_can_return_a_swapped_mined_witness_without_a_block_hash | Today's plain and verbose reads can return a changed witness with the same txid. Naming the block selects its committed copy. |
+| one_size_refusal_still_returns_the_txid_without_leaking_the_transaction | One explorer refuses for size and the other takes the spend. The logs and the RPC error on retry omit the first 40 and 80 hex characters, the last 80 and the previous output's txid in wire order. |
+| sixteen_max_weight_blocks_are_fetched_once_and_served_from_the_cache | One poll connects 16 blocks. Two rounds of getblock return every byte with one download per block. Reusing spends across blocks tests transport and the cache only. The same coins are spent 16 times, so this cannot establish spend validity. |
+| a_max_weight_sendrawtransaction_body_fits_the_rpc_body_limit | The body fits below the RPC limit and contains the hex exactly once. Its size equals the hex length plus the JSON overhead. Both explorers receive the same bytes. |
+| the_rpc_body_limit_is_exactly_two_mebibytes | A padded 2,097,152-byte request gets 200. One more byte gets 413 and an empty body. |
+| an_oversized_body_sent_in_chunks_is_still_refused | Without Content-Length, 64 KiB chunks followed by one extra byte still get 413. |
+| a_broken_or_stalled_body_never_dispatches_a_partial_broadcast | Even complete JSON waits for the end of the body. A stream error gets 400 and a stalled stream gets 408 on paused time. Neither broadcasts. |
+| an_oversized_body_without_a_login_gets_401_not_413 | The router returns 401 without polling the oversized body. |
+| a_batch_of_two_big_broadcasts_fits_and_three_do_not | Two distinct spends are passed on and return two txids. The three-spend batch exceeds the byte limit and gets 413 before any broadcast. |
+
 ## saved_state.rs: restarts (25)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
 
@@ -751,7 +781,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-## src/zmq/tests.rs: publisher and RPC (16)
+## src/zmq/tests.rs: publisher and RPC (21)
 
 | Test | Checks |
 |---|---|
@@ -771,6 +801,11 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | zmq_separate_endpoints_keep_only_peers_of_their_own_topic | With separate endpoints, a rawtx subscriber on the rawblock endpoint and a rawblock subscriber on the rawtx endpoint are closed (they would never be sent anything); a prefix of the endpoint's own topic stays and gets its notification. |
 | zmq_connections_use_tcp_keepalive | A subscriber connected through `PubSocket::bind` is held on a socket with TCP keepalive on, so one whose host vanishes without closing the connection is eventually dropped and its slot freed (Unix only). |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
+| zmq_sixteen_max_weight_blocks_fit_a_stalled_peers_queue_with_framing | Sixteen serialized blocks plus the three frame headers, topic and sequence fit the byte cap. The 17th drops and the next message shows one gap. |
+| zmq_a_sixteen_block_catch_up_of_max_weight_blocks_reaches_a_stalled_subscriber_whole | After one node poll, the fast subscriber reads each of the 16 blocks under its own deadline. The stalled subscriber then receives all 16 in order. Reusing spends tests transport and cache behavior only. |
+| zmq_rawtx_carries_a_max_weight_unknown_version_broadcast_byte_for_byte | A repeated RPC broadcast is passed on to the subscriber once, with every byte intact and sequence zero. |
+| zmq_a_shared_endpoint_catch_up_of_big_blocks_gaps_but_never_stalls | With both topics on one endpoint the stalled peer misses 8 blocks and 73 transactions in this fixture. The chain reaches the tip and both sequences resume with whole messages. |
+| zmq_a_single_block_of_small_transactions_fills_a_shared_peers_message_queue | A block with 1,001 transactions reaches the message cap. The stalled peer misses one transaction and the block, then receives both topics again. |
 
 ## json_limits.rs: hostile JSON from the network (1)
 
@@ -778,4 +813,4 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
 
-**Total: 670 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 698 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

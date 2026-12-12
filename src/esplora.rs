@@ -116,7 +116,15 @@ impl EsploraSource {
             .send()
             .await
             .map_err(|e| SourceError::Transport(error_chain(&e.without_url())))?;
-        read_body_counted(resp, &self.body_bytes, started, max, http_error).await
+        read_body_counted(
+            resp,
+            &self.body_bytes,
+            started,
+            max,
+            read_status,
+            http_error,
+        )
+        .await
     }
 
     async fn get_text(&self, path: &str) -> Result<String, SourceError> {
@@ -132,12 +140,36 @@ impl EsploraSource {
     }
 }
 
+enum BodyPolicy {
+    Accept,
+    SkipBody,
+    ReadErrorBody,
+}
+
+// mempool.space answers /fee-estimates with 203. We never send Range,
+// so a 206 Partial Content cannot answer any of our reads.
+fn read_status(status: u16) -> BodyPolicy {
+    match status {
+        200 | 203 => BodyPolicy::Accept,
+        400.. => BodyPolicy::ReadErrorBody,
+        _ => BodyPolicy::SkipBody,
+    }
+}
+
+fn broadcast_status(status: u16) -> BodyPolicy {
+    match status {
+        200..=299 => BodyPolicy::Accept,
+        _ => BodyPolicy::ReadErrorBody,
+    }
+}
+
 /// Count each chunk as it arrives, including bytes from cancelled downloads.
 async fn read_body_counted(
     mut resp: reqwest::Response,
     taken: &AtomicU64,
     started: Option<&AtomicBool>,
     max: usize,
+    policy: fn(u16) -> BodyPolicy,
     error: fn(u16, &str) -> SourceError,
 ) -> Result<Vec<u8>, SourceError> {
     let status = resp.status().as_u16();
@@ -155,13 +187,18 @@ async fn read_body_counted(
         });
         return Err(SourceError::RateLimited { retry_after });
     }
+    let accepted = match policy(status) {
+        BodyPolicy::Accept => true,
+        BodyPolicy::SkipBody => return Err(error(status, "")),
+        BodyPolicy::ReadErrorBody => false,
+    };
     if resp.content_length().is_some_and(|l| l as usize > max) {
         return Err(SourceError::Invalid("answer too large".into()));
     }
     // Read piece by piece and stop as soon as it's too big: a chunked
     // answer has no length up front, and must not be held whole first.
     let mut body = Vec::new();
-    let mut started = started.filter(|_| resp.status().is_success());
+    let mut started = started.filter(|_| accepted);
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -178,8 +215,7 @@ async fn read_body_counted(
         }
         body.extend_from_slice(&chunk);
     }
-    // Any 2xx counts: mempool.space answers /fee-estimates with 203.
-    if resp.status().is_success() {
+    if accepted {
         Ok(body)
     } else {
         Err(error(status, &String::from_utf8_lossy(&body)))
@@ -204,18 +240,75 @@ mod tests {
         status: u16,
         retry_after: Option<&str>,
     ) -> Result<Vec<u8>, SourceError> {
+        classify_response_with_body(status, retry_after, "", &AtomicU64::new(0)).await
+    }
+
+    async fn classify_response_with_body(
+        status: u16,
+        retry_after: Option<&str>,
+        body: &'static str,
+        taken: &AtomicU64,
+    ) -> Result<Vec<u8>, SourceError> {
         let mut response = axum::http::Response::builder().status(status);
         if let Some(value) = retry_after {
             response = response.header("retry-after", value);
         }
         read_body_counted(
-            response.body("").unwrap().into(),
-            &AtomicU64::new(0),
+            response.body(body).unwrap().into(),
+            taken,
             None,
             MAX_BODY,
+            read_status,
             http_error,
         )
         .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_200_and_203_count_as_a_whole_answer() {
+        for status in [200, 203] {
+            assert_eq!(classify_response(status, None).await, Ok(Vec::new()));
+        }
+        for status in [
+            201, 202, 204, 205, 206, 207, 226, 300, 301, 302, 303, 304, 307, 308, 400, 500,
+        ] {
+            assert_eq!(
+                classify_response(status, None).await,
+                Err(SourceError::Http {
+                    status,
+                    body: String::new(),
+                })
+            );
+        }
+        assert_eq!(
+            classify_response(404, None).await,
+            Err(SourceError::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_answer_below_400_is_dropped_without_reading_its_body() {
+        let taken = AtomicU64::new(0);
+        for status in [204, 206, 300, 302, 304] {
+            assert_eq!(
+                classify_response_with_body(status, None, "Moved", &taken).await,
+                Err(SourceError::Http {
+                    status,
+                    body: String::new(),
+                })
+            );
+            assert_eq!(taken.load(Ordering::Relaxed), 0, "HTTP {status}");
+        }
+
+        let body = "bad";
+        assert_eq!(
+            classify_response_with_body(400, None, body, &taken).await,
+            Err(SourceError::Http {
+                status: 400,
+                body: body.into(),
+            })
+        );
+        assert_eq!(taken.load(Ordering::Relaxed), body.len() as u64);
     }
 
     #[tokio::test(start_paused = true)]
@@ -589,6 +682,269 @@ mod tests {
         .unwrap()
     }
 
+    fn answer_with_body(
+        status: &str,
+        body: &str,
+    ) -> (String, std::thread::JoinHandle<(String, usize)>) {
+        answer_with_length(status, body.len(), body)
+    }
+
+    fn answer_with_length(
+        status: &str,
+        len: usize,
+        body: &str,
+    ) -> (String, std::thread::JoinHandle<(String, usize)>) {
+        use std::io::Write;
+        let sent = body.len();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+        );
+        answer_once(move |s| {
+            let _ = s.write_all(response.as_bytes());
+            sent
+        })
+    }
+
+    async fn request_line(server: std::thread::JoinHandle<(String, usize)>) -> String {
+        let (line, _) = tokio::task::spawn_blocking(move || server.join().unwrap())
+            .await
+            .unwrap();
+        line
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partial_raw_block_is_refused_and_never_marks_the_download_started() {
+        use std::io::Write;
+        let hash = BlockHash::all_zeros();
+        // The refusal must also take precedence over the length limit.
+        for len in [3, MAX_BODY + 1] {
+            let (url, server) = answer_once(move |s| {
+                let response = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\n\
+                     Content-Length: {len}\r\nConnection: close\r\n\r\nabc",
+                    len - 1,
+                    len + 1
+                );
+                let _ = s.write_all(response.as_bytes());
+                3
+            });
+            let source = loopback(url);
+            let started = AtomicBool::new(false);
+            let result = source.raw_block_with_progress(hash, &started).await;
+            assert!(
+                matches!(result, Err(SourceError::Http { status: 206, .. })),
+                "{result:?}"
+            );
+            assert!(!started.load(Ordering::Relaxed));
+            assert_eq!(source.body_bytes.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                request_line(server).await,
+                format!("GET /block/{hash}/raw HTTP/1.1")
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partial_answer_with_no_length_and_no_end_is_refused_at_once() {
+        use std::io::Write;
+        let (url, server) = answer_once(|s| {
+            let _ = s.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\
+                  Connection: close\r\n\r\n3\r\nabc\r\n",
+            );
+            3
+        });
+        let source = loopback(url);
+        let hash = BlockHash::all_zeros();
+        let started = AtomicBool::new(false);
+        let result = source.raw_block_with_progress(hash, &started).await;
+        assert!(
+            matches!(result, Err(SourceError::Http { status: 206, .. })),
+            "{result:?}"
+        );
+        assert!(!started.load(Ordering::Relaxed));
+        assert_eq!(source.body_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            request_line(server).await,
+            format!("GET /block/{hash}/raw HTTP/1.1")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conflicting_length_headers_are_a_transport_failure_whatever_the_status() {
+        use std::io::Write;
+        // The status rules apply only once the response headers have been parsed.
+        for status in ["206 Partial Content", "429 Too Many Requests"] {
+            let (url, server) = answer_once(move |s| {
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 3\r\nContent-Length: 5\r\n\
+                     Connection: close\r\n\r\nabc"
+                );
+                let _ = s.write_all(response.as_bytes());
+                3
+            });
+            let result = loopback(url).tip_hash().await;
+            assert!(
+                matches!(result, Err(SourceError::Transport(_))),
+                "{status} gave {result:?}"
+            );
+            assert_eq!(request_line(server).await, "GET /blocks/tip/hash HTTP/1.1");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partial_transaction_is_refused_even_when_its_bytes_would_parse() {
+        let txid = Txid::all_zeros();
+        let (url, server) = answer_with_body("206 Partial Content", "00ff");
+        let result = loopback(url).raw_tx(txid).await;
+        assert!(
+            matches!(result, Err(SourceError::Http { status: 206, .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            request_line(server).await,
+            format!("GET /tx/{txid}/hex HTTP/1.1")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_read_endpoint_refuses_a_partial_answer() {
+        // Keep the calls together even though their success types differ.
+        macro_rules! refused {
+            ($method:ident($($arg:expr),*), $body:expr) => {{
+                let (url, server) = answer_with_body("206 Partial Content", $body);
+                let result = loopback(url).$method($($arg),*).await;
+                assert!(
+                    matches!(result, Err(SourceError::Http { status: 206, .. })),
+                    "{} returned {result:?}",
+                    stringify!($method)
+                );
+                request_line(server).await;
+            }};
+        }
+
+        let header = crate::demo::fakes::genesis().header;
+        let hash = header.block_hash();
+        let blocks = serde_json::to_string(&[block_json(0, &header)]).unwrap();
+        let txid = Txid::all_zeros();
+        let started = AtomicBool::new(false);
+        refused!(tip_hash(), &hash.to_string());
+        refused!(tip_height(), "5");
+        refused!(block_hash_at(0), &hash.to_string());
+        refused!(header(hash), &crate::node::header_hex(&header));
+        refused!(headers_down_from(0, 1), &blocks);
+        refused!(raw_block(hash), "abc");
+        refused!(raw_block_with_progress(hash, &started), "abc");
+        refused!(raw_tx(txid), "00ff");
+        refused!(tx_status(txid), r#"{"confirmed":false}"#);
+        refused!(
+            merkle_proof(txid),
+            r#"{"block_height":5,"merkle":[],"pos":0}"#
+        );
+        refused!(outspend(txid, 0), r#"{"spent":false}"#);
+        refused!(fee_estimates(), "{}");
+        refused!(mempool_txids(), "[]");
+        refused!(scripthash_chain_txs([0; 32], None), "[]");
+        refused!(scripthash_mempool_txs([0; 32]), "[]");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fee_estimates_still_accepts_a_203() {
+        let (url, server) = answer_with_body("203 Non-Authoritative Information", r#"{"1":2.5}"#);
+        let fees = loopback(url).fee_estimates().await.unwrap();
+        assert_eq!(fees, FeeMap::from([(1, 2.5)]));
+        assert_eq!(request_line(server).await, "GET /fee-estimates HTTP/1.1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_redirect_is_not_followed_and_is_a_failed_request() {
+        use std::io::{ErrorKind, Write};
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let addr = target.local_addr().unwrap();
+        for broadcast in [false, true] {
+            let (url, server) = answer_once(move |s| {
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = s.write_all(response.as_bytes());
+                0
+            });
+            let source = loopback(url);
+            if broadcast {
+                assert!(matches!(
+                    source.broadcast("00").await,
+                    Err(SourceError::BroadcastRejected { status: 302, .. })
+                ));
+                assert_eq!(request_line(server).await, "POST /tx HTTP/1.1");
+            } else {
+                assert!(matches!(
+                    source.tip_hash().await,
+                    Err(SourceError::Http { status: 302, .. })
+                ));
+                assert_eq!(request_line(server).await, "GET /blocks/tip/hash HTTP/1.1");
+            }
+            assert_eq!(target.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_redirect_with_a_body_costs_no_bytes_whatever_its_length() {
+        let body = "Moved";
+        for len in [body.len(), MAX_BODY + 1] {
+            let (url, server) = answer_with_length("302 Found", len, body);
+            let source = loopback(url);
+            let result = source.tip_hash().await;
+            assert!(
+                matches!(result, Err(SourceError::Http { status: 302, .. })),
+                "length {len} gave {result:?}"
+            );
+            assert_eq!(source.body_bytes.load(Ordering::Relaxed), 0);
+            assert_eq!(request_line(server).await, "GET /blocks/tip/hash HTTP/1.1");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broadcast_redirect_cut_short_stays_retryable_and_a_read_is_just_refused() {
+        let (url, server) = answer_with_length("302 Found", 5, "");
+        let broadcast = loopback(url).broadcast("00").await;
+        assert_eq!(request_line(server).await, "POST /tx HTTP/1.1");
+
+        let (url, server) = answer_with_length("302 Found", 5, "");
+        let read = loopback(url).tip_hash().await;
+        assert_eq!(request_line(server).await, "GET /blocks/tip/hash HTTP/1.1");
+        assert!(
+            matches!(read, Err(SourceError::Http { status: 302, .. })),
+            "{read:?}"
+        );
+        assert!(
+            matches!(broadcast, Err(SourceError::Transport(_))),
+            "{broadcast:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broadcast_rejection_still_carries_its_reason() {
+        let body = r#"sendrawtransaction RPC error: {"code":-27,"message":"txn-already-known"}"#;
+        let (url, server) = answer_with_body("400 Bad Request", body);
+        assert!(matches!(
+            loopback(url).broadcast("00").await,
+            Err(SourceError::BroadcastRejected {
+                status: 400,
+                reason: "already known",
+                ..
+            })
+        ));
+        assert_eq!(request_line(server).await, "POST /tx HTTP/1.1");
+
+        let txid = Txid::from_byte_array([0xab; 32]);
+        for status in ["200 OK", "202 Accepted"] {
+            let (url, server) = answer_with_body(status, &txid.to_string());
+            assert_eq!(loopback(url).broadcast("00").await, Ok(txid));
+            assert_eq!(request_line(server).await, "POST /tx HTTP/1.1");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_block_list_is_asked_for_by_height_and_cut_to_what_we_want() {
         use std::io::Write;
@@ -719,6 +1075,7 @@ mod tests {
                 &taken,
                 None,
                 MAX_MEMPOOL_TXIDS_BODY,
+                read_status,
                 http_error,
             )
         };
@@ -1073,6 +1430,7 @@ impl Source for EsploraSource {
             &self.body_bytes,
             None,
             MAX_BODY,
+            broadcast_status,
             crate::node::broadcast_rejection,
         )
         .await?;

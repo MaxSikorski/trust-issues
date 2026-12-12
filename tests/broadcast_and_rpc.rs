@@ -5270,6 +5270,40 @@ async fn garbled_raw_reads_dont_hide_a_dropped_broadcast_forever() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_refused_raw_read_says_nothing_either_way_like_any_status_below_500() {
+    // This pins today's behaviour. A refused status below 500 is treated
+    // like a 400. The follow-up is tracked separately.
+    let check = async |status| {
+        let pair = RelayPair::new().await;
+        pair.send().await;
+        let code = format!("broadcast-not-seen:{}", pair.tx.compute_txid());
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+        for source in [&pair.a, &pair.b] {
+            source.with(|s| {
+                s.raw_tx_fail = Some(SourceError::Http {
+                    status,
+                    body: String::new(),
+                });
+            });
+        }
+        pair.clock.advance(BROADCAST_RECHECK_SECS);
+        pair.node.recheck_broadcasts().await;
+        for _ in 0..BROADCAST_ALARM_SECS / BROADCAST_FIRST_CHECK_SECS {
+            pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+            pair.node.recheck_broadcasts().await;
+        }
+        assert!(!has_alarm(&pair.node, &code), "HTTP {status}");
+        let saved = trust_issues::state::decode(&pair.node.save_state().unwrap()).unwrap();
+        assert_eq!(saved.pending[0].checks, 1, "only the first check counted");
+        [&pair.a, &pair.b].map(|source| source.with(|s| s.raw_tx_calls))
+    };
+    let reads = check(206).await;
+    assert_eq!(reads, check(400).await);
+    assert!(reads.into_iter().all(|n| n > 1), "both raw reads retried");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_status_5xx_round_is_unknown_not_a_drop() {
     let pair = RelayPair::new().await;
     pair.send().await;

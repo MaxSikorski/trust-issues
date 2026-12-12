@@ -101,6 +101,14 @@ impl<'a> Spare<'a> {
         );
     }
 
+    pub(super) fn history_sources(&self) -> Vec<usize> {
+        let mut sources = self.node.usable_list();
+        if let Some(sessions) = &self.sessions {
+            sources.retain(|i| sessions.contains_key(i));
+        }
+        sources
+    }
+
     fn for_transaction(node: &'a Node) -> Result<Self, RpcError> {
         let mut spare = Self::new(node, Instant::now() + LOOKUP_WAIT)?;
         spare.open_sessions(node.usable_list());

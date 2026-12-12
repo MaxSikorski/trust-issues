@@ -1,9 +1,11 @@
-//! Address history from the union of independently paged script indexes.
-//! Index rows nominate transactions. Only verified bytes, prevouts and
-//! merkle positions enter the wallet's balance, coins and status.
+//! Two complete script indexes nominate a baseline, verified against
+//! transaction bytes, prevouts and block positions. Subsequent verified
+//! blocks extend it locally. Recognizing spends by outpoint assumes that
+//! the baseline contained every wallet coin. A rotating full lookup
+//! cross-checks this assumption.
 use super::electrum::{ProofCheck, Spare};
 use super::*;
-use crate::source::HistoryItem;
+use crate::source::{HistoryItem, MAX_MEMPOOL_TXIDS_BODY};
 use bitcoin::hashes::{Hash, sha256};
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -15,12 +17,23 @@ const EXTERNAL_PARENTS: usize = 100;
 const OMISSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const SCRIPT_ENTRY_LIMIT: usize = 5_000;
 const HISTORY_BYTES: usize = 64 * 1024 * 1024;
+const UNPINNED_SCRIPTS: usize = 5000;
+const TTL: Duration = Duration::from_secs(60);
+const POLL_WAIT: Duration = Duration::from_secs(20);
+// A mempool backlog that this many tips of byte fetches cannot clear is not
+// worth an id list at every tip.
+const BACKLOG_TIPS: usize = 6;
+// A compact JSON list uses 67 bytes per quoted id, plus one for the brackets.
+const MAX_POOL_IDS: usize = (MAX_MEMPOOL_TXIDS_BODY - 1) / 67;
+const MAX_POOL_TOUCHES: usize = 2 * UNPINNED_SCRIPTS;
+const OUTPOINT_BYTES: usize = size_of::<(OutPoint, ScriptHash)>();
+
+type ScriptHash = [u8; 32];
+type Mark = (u32, BlockHash);
 
 fn too_long() -> RpcError {
     RpcError::new(1, "address history too long")
 }
-const UNPINNED_SCRIPTS: usize = 5000;
-const TTL: Duration = Duration::from_secs(60);
 
 fn unavailable() -> RpcError {
     RpcError::new(1, "address history could not be verified")
@@ -166,7 +179,7 @@ struct Confirmation {
 struct KnownTx {
     confirmation: Option<Confirmation>,
     outputs: Box<[(u32, u64)]>,
-    spent: Box<[OutPoint]>,
+    spent: Arc<[OutPoint]>,
     wallet_inputs: Box<[(OutPoint, u64)]>,
     needs_prevouts: bool,
 }
@@ -185,17 +198,124 @@ impl KnownTx {
         let i = self.outputs.binary_search_by_key(&vout, |&(n, _)| n).ok()?;
         Some(self.outputs[i].1)
     }
+
+    fn check_parent_limit(&self, listed: impl Fn(&Txid) -> bool) -> Result<(), RpcError> {
+        let mut external = HashSet::new();
+        for out in self.spent.iter() {
+            if !listed(&out.txid) && external.insert(out.txid) && external.len() > EXTERNAL_PARENTS
+            {
+                return Err(too_long());
+            }
+        }
+        Ok(())
+    }
 }
 
 type Remembered = HashMap<Txid, Arc<KnownTx>>;
+
+#[derive(Default)]
+struct WalletMatch {
+    outputs: Vec<(u32, u64)>,
+    inputs: Vec<(OutPoint, u64)>,
+}
+
+impl WalletMatch {
+    fn facts(
+        self,
+        tx: &Transaction,
+        confirmation: Option<Confirmation>,
+        spent: Arc<[OutPoint]>,
+    ) -> KnownTx {
+        KnownTx {
+            confirmation,
+            outputs: self.outputs.into(),
+            spent,
+            wallet_inputs: self.inputs.into(),
+            // A later full lookup must still check every other parent.
+            needs_prevouts: !tx.is_coinbase(),
+        }
+    }
+}
+
+fn spent_outputs(tx: &Transaction) -> Arc<[OutPoint]> {
+    tx.input
+        .iter()
+        .map(|i| i.previous_output)
+        .filter(|o| !o.is_null())
+        .collect()
+}
+
+fn wallet_matches(
+    tx: &Transaction,
+    watches: impl Fn(&ScriptHash) -> bool,
+    owner: impl Fn(OutPoint) -> Option<(ScriptHash, u64)>,
+) -> HashMap<ScriptHash, WalletMatch> {
+    let mut hits = HashMap::<ScriptHash, WalletMatch>::new();
+    for (n, o) in tx.output.iter().enumerate() {
+        let sh = sha256::Hash::hash(o.script_pubkey.as_bytes()).to_byte_array();
+        if watches(&sh) {
+            hits.entry(sh)
+                .or_default()
+                .outputs
+                .push((n as u32, o.value.to_sat()));
+        }
+    }
+    for i in &tx.input {
+        let out = i.previous_output;
+        if !out.is_null()
+            && let Some((sh, value)) = owner(out)
+        {
+            hits.entry(sh).or_default().inputs.push((out, value));
+        }
+    }
+    hits
+}
+
+struct ScannedTx {
+    id: Txid,
+    tx: Arc<Transaction>,
+    position: Confirmation,
+    hits: HashMap<ScriptHash, WalletMatch>,
+}
+
+impl ScannedTx {
+    fn scan(
+        tx: Transaction,
+        block: Mark,
+        pos: usize,
+        watches: impl Fn(&ScriptHash) -> bool,
+        owner: impl Fn(OutPoint) -> Option<(ScriptHash, u64)>,
+    ) -> Self {
+        Self {
+            id: tx.compute_txid(),
+            hits: wallet_matches(&tx, watches, owner),
+            tx: Arc::new(tx),
+            position: Confirmation {
+                height: block.0,
+                hash: block.1,
+                pos: pos as u32,
+                first_seen: Instant::now(),
+            },
+        }
+    }
+
+    fn cache(&self, cache: &mut Cache) -> Confirmation {
+        cache.cache_mined_tx(self.id, self.tx.clone(), self.position.hash);
+        cache.confirm(self.id, self.position)
+    }
+}
 
 struct Script {
     // Admission only. Chain maintenance and warnings never wait for a lookup.
     lookup: Arc<tokio::sync::Semaphore>,
     remembered: Remembered,
+    // Complete, proven confirmed history through this block. A failed or
+    // cancelled full lookup must never leave a partial baseline eligible.
+    scanned_to: Option<Mark>,
     bytes: usize,
     too_long: bool,
     pins: usize,
+    subscriptions: usize,
     last_used: u64,
 }
 
@@ -204,9 +324,11 @@ impl Default for Script {
         Self {
             lookup: Arc::new(tokio::sync::Semaphore::new(1)),
             remembered: HashMap::new(),
+            scanned_to: None,
             bytes: 0,
             too_long: false,
             pins: 0,
+            subscriptions: 0,
             last_used: 0,
         }
     }
@@ -216,6 +338,7 @@ impl Default for Script {
 pub(crate) struct HistoryPin {
     cache: Arc<Mutex<Cache>>,
     sh: [u8; 32],
+    subscription: bool,
     lookup: Arc<tokio::sync::Semaphore>,
 }
 
@@ -224,6 +347,7 @@ impl Drop for HistoryPin {
         let mut cache = lock(&self.cache);
         let script = cache.scripts.get_mut(&self.sh).expect("pinned script");
         script.pins -= 1;
+        script.subscriptions -= usize::from(self.subscription);
         if script.pins == 0 {
             let last_used = script.last_used;
             cache.idle.insert((last_used, self.sh));
@@ -289,9 +413,31 @@ impl VerifiedCache {
     }
 }
 
+struct Pool {
+    tip: BlockHash,
+    at: Instant,
+    lists: Vec<(usize, HashSet<Txid>)>,
+    // Empty sets are checked negatives. Recheck the bytes against the live
+    // wallet index next time, since a script or a coin may have been added.
+    touches: HashMap<Txid, HashSet<ScriptHash>>,
+}
+
+struct Poll {
+    pool: Pool,
+    transactions: Vec<(Txid, Arc<Transaction>)>,
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     scripts: HashMap<[u8; 32], Script>,
+    outpoints: HashMap<OutPoint, ScriptHash>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    last_pass: Option<BlockHash>,
+    polled: Option<BlockHash>,
+    backlog: usize,
+    ancestors: Vec<Mark>,
+    cursor: Option<ScriptHash>,
+    pool: Option<Pool>,
     idle: BTreeSet<(u64, [u8; 32])>,
     clock: u64,
     verified: VerifiedCache,
@@ -336,7 +482,8 @@ impl OmissionAlarms {
 impl Cache {
     fn evict_idle(&mut self) {
         let (_, oldest) = self.idle.pop_first().expect("idle script");
-        self.remembered_bytes -= self.scripts.remove(&oldest).expect("idle script").bytes;
+        self.retain(oldest, |_| false);
+        self.scripts.remove(&oldest);
         self.map.remove(&oldest);
     }
 
@@ -386,6 +533,19 @@ impl Cache {
         }
     }
 
+    fn confirm(&mut self, id: Txid, mut c: Confirmation) -> Confirmation {
+        if let Some(entry) = self.verified.txs.get_mut(&id) {
+            if let Some(prior) = entry.confirmation
+                && prior.hash == c.hash
+            {
+                c.first_seen = c.first_seen.min(prior.first_seen);
+            }
+            entry.confirmation = Some(c);
+            entry.checked_pending = None;
+        }
+        c
+    }
+
     fn keep_branch(&mut self, id: Txid, c: Confirmation, branch: Vec<bitcoin::TxMerkleNode>) {
         let size = size_of_val(branch.as_slice());
         let Some(entry) = self.verified.txs.get(&id) else {
@@ -401,18 +561,39 @@ impl Cache {
         }
     }
 
-    fn remember(&mut self, sh: [u8; 32], id: Txid, known: Arc<KnownTx>) -> Result<(), RpcError> {
-        let script = &self.scripts[&sh];
+    fn remember(&mut self, sh: ScriptHash, id: Txid, known: Arc<KnownTx>) -> Result<(), RpcError> {
+        let script = self.scripts.get_mut(&sh).expect("cached script");
         let old = script.remembered.get(&id).map_or(0, |tx| tx.bytes());
         let spend = !known.wallet_inputs.is_empty();
         if old == 0 && script.remembered.len() >= SCRIPT_ENTRY_LIMIT {
-            self.scripts.get_mut(&sh).expect("pinned script").too_long = true;
+            script.scanned_to = None;
+            script.too_long = true;
             if !spend {
                 return Err(too_long());
             }
         }
-        let size = known.bytes();
-        if size > old && !self.make_room(size - old) {
+        // The txid commits to all outputs. Replacing a position or filling in
+        // prevouts cannot add a second copy of the same coin to the index.
+        let mut size = known.bytes();
+        if old == 0 {
+            size += OUTPOINT_BYTES
+                * known
+                    .outputs
+                    .iter()
+                    .filter(|&&(vout, _)| !self.outpoints.contains_key(&OutPoint::new(id, vout)))
+                    .count();
+        }
+        // A node-wide scan may be updating an idle script. Don't evict it
+        // while making room, or change its position in the LRU.
+        let key = (script.last_used, sh);
+        let idle = self.idle.remove(&key);
+        let fits = size <= old || self.make_room(size - old);
+        if idle {
+            self.idle.insert(key);
+        }
+        let script = self.scripts.get_mut(&sh).expect("cached script");
+        if !fits {
+            script.scanned_to = None;
             if old == 0 && !spend {
                 return Err(electrum::busy());
             }
@@ -421,22 +602,35 @@ impl Cache {
                 "retaining wallet evidence above the history memory budget"
             );
         }
-        let script = self.scripts.get_mut(&sh).expect("pinned script");
+        if old == 0 {
+            for &(vout, _) in &known.outputs {
+                self.outpoints.entry(OutPoint::new(id, vout)).or_insert(sh);
+            }
+        }
         script.remembered.insert(id, known);
         script.bytes = script.bytes - old + size;
         self.remembered_bytes = self.remembered_bytes - old + size;
         Ok(())
     }
 
-    fn retain(&mut self, sh: [u8; 32], keep: impl Fn(&Txid) -> bool) {
-        let script = self.scripts.get_mut(&sh).expect("pinned script");
+    fn retain(&mut self, sh: ScriptHash, keep: impl Fn(&Txid) -> bool) {
+        let script = self.scripts.get_mut(&sh).expect("cached script");
         let before = script.remembered.len();
         script.remembered.retain(|id, known| {
             if keep(id) {
                 return true;
             }
-            script.bytes -= known.bytes();
-            self.remembered_bytes -= known.bytes();
+            script.scanned_to = None;
+            let mut size = known.bytes();
+            for &(vout, _) in &known.outputs {
+                let out = OutPoint::new(*id, vout);
+                if self.outpoints.get(&out) == Some(&sh) {
+                    self.outpoints.remove(&out);
+                    size += OUTPOINT_BYTES;
+                }
+            }
+            script.bytes -= size;
+            self.remembered_bytes -= size;
             false
         });
         if script.remembered.len() < before {
@@ -467,24 +661,44 @@ impl Cache {
             .map(|hit| hit.history.clone()))
     }
 
-    fn insert(&mut self, sh: [u8; 32], entry: Cached) {
-        if !entry.history.0.deep_headers.is_empty() {
-            return;
+    fn insert(&mut self, sh: ScriptHash, entry: Cached) {
+        if entry.history.0.deep_headers.is_empty() {
+            Self::store_answers(&mut self.map, &self.scripts, entry.tip, [(sh, entry)]);
         }
-        self.map
-            .retain(|_, c| c.tip == entry.tip && c.at.elapsed() < TTL);
-        // Bound both gap-limit probes for empty scripts and retained wallet data.
-        if self.map.len() >= 5000
-            || self
-                .map
-                .values()
-                .map(|c| c.history.0.entries.len() + c.history.0.coins.len())
-                .sum::<usize>()
-                > 100_000
-        {
-            self.map.clear();
+    }
+
+    // Prune and sum once for the whole block, not once per address.
+    fn store_answers(
+        map: &mut HashMap<ScriptHash, Cached>,
+        scripts: &HashMap<ScriptHash, Script>,
+        tip: BlockHash,
+        answers: impl IntoIterator<Item = (ScriptHash, Cached)>,
+    ) {
+        map.retain(|_, c| c.tip == tip && c.at.elapsed() < TTL);
+        let rows = |c: &Cached| c.history.0.entries.len() + c.history.0.coins.len();
+        let mut total: usize = map.values().map(rows).sum();
+        for (sh, entry) in answers {
+            if let Some(old) = map.remove(&sh) {
+                total -= rows(&old);
+            }
+            if map.len() >= UNPINNED_SCRIPTS {
+                if scripts[&sh].pins == 0 {
+                    continue;
+                }
+                if let Some(&idle) = map.keys().find(|key| scripts[*key].subscriptions == 0) {
+                    total -= rows(&map.remove(&idle).expect("cached answer"));
+                }
+            }
+            if map.len() >= UNPINNED_SCRIPTS || total + rows(&entry) > 100_000 {
+                if scripts[&sh].subscriptions == 0 {
+                    continue;
+                }
+                map.clear();
+                total = 0;
+            }
+            total += rows(&entry);
+            map.insert(sh, entry);
         }
-        self.map.insert(sh, entry);
     }
 }
 
@@ -721,36 +935,24 @@ impl Checker<'_> {
 
     fn direct_facts(&self, id: Txid) -> KnownTx {
         let tx = &self.raw[&id];
-        KnownTx {
-            confirmation: self.confirmations.get(&id).copied(),
-            outputs: tx
-                .output
-                .iter()
-                .enumerate()
-                .filter(|(_, o)| self.pays(o))
-                .map(|(n, o)| (n as u32, o.value.to_sat()))
-                .collect(),
-            spent: tx
-                .input
-                .iter()
-                .map(|i| i.previous_output)
-                .filter(|o| !o.is_null())
-                .collect(),
-            wallet_inputs: tx
-                .input
-                .iter()
-                .filter_map(|i| {
-                    let out = i.previous_output;
-                    Some((out, self.known_wallet_value(out)?))
-                })
-                .collect(),
-            needs_prevouts: !tx.is_coinbase(),
-        }
+        wallet_matches(
+            tx,
+            |sh| *sh == self.sh,
+            |out| Some((self.sh, self.known_wallet_value(out)?)),
+        )
+        .remove(&self.sh)
+        .unwrap_or_default()
+        .facts(tx, self.confirmations.get(&id).copied(), spent_outputs(tx))
     }
 
     // Bytes and a best-chain position already prove every outpoint spent.
     // Keep those facts even if the next parent fetch fails or is cancelled.
-    fn remember_mined(&mut self, id: Txid, c: Confirmation) -> Result<(), RpcError> {
+    fn remember_mined(
+        &mut self,
+        id: Txid,
+        c: Confirmation,
+        hit: Option<WalletMatch>,
+    ) -> Result<(), RpcError> {
         if !self.node.with_chain(|chain| {
             c.height >= chain.base_height() && chain.hash_at(c.height) == Some(c.hash)
         }) {
@@ -764,7 +966,10 @@ impl Checker<'_> {
                 confirmation: Some(c),
                 ..(**old).clone()
             },
-            None => self.direct_facts(id),
+            None => match hit {
+                Some(hit) => hit.facts(&self.raw[&id], Some(c), spent_outputs(&self.raw[&id])),
+                None => self.direct_facts(id),
+            },
         };
         let known = Arc::new(known);
         let mut cache = lock(&self.node.history_cache);
@@ -805,18 +1010,10 @@ impl Checker<'_> {
             self.direct_facts(id)
         };
         if facts.needs_prevouts {
-            let mut external = HashSet::new();
-            for out in &facts.spent {
-                if !union.contains_key(&out.txid)
-                    && external.insert(out.txid)
-                    && external.len() > EXTERNAL_PARENTS
-                {
-                    return Err(too_long());
-                }
-            }
+            facts.check_parent_limit(|id| union.contains_key(id))?;
             let partial: HashMap<_, _> = facts.wallet_inputs.iter().copied().collect();
             let mut wallet_inputs = Vec::new();
-            for &out in &facts.spent {
+            for &out in facts.spent.iter() {
                 if let Some(value) = partial
                     .get(&out)
                     .copied()
@@ -887,7 +1084,7 @@ impl Checker<'_> {
         if let Some(&c) = self.confirmations.get(&id)
             && self.known_spend(&tx)
         {
-            self.remember_mined(id, c)?;
+            self.remember_mined(id, c, None)?;
         }
         self.count_bytes(&tx)?;
         Ok(true)
@@ -910,7 +1107,9 @@ impl Checker<'_> {
     ) -> Result<HashSet<Txid>, RpcError> {
         let mut found = HashSet::new();
         for (height, hash, raw) in blocks.into_iter().rev() {
-            let block: bitcoin::Block = deserialize(&raw).map_err(|_| electrum::busy())?;
+            let block = tokio::task::spawn_blocking(move || decode_body(&raw, hash))
+                .await
+                .map_err(|_| electrum::busy())??;
             for (pos, tx) in block.txdata.into_iter().enumerate() {
                 self.recent_spends.extend(
                     tx.input
@@ -918,17 +1117,29 @@ impl Checker<'_> {
                         .map(|i| i.previous_output)
                         .filter(|out| !out.is_null()),
                 );
-                let mut touches = self.known_spend(&tx) || tx.output.iter().any(|o| self.pays(o));
-                if !touches {
-                    for input in &tx.input {
+                let mut scanned = ScannedTx::scan(
+                    tx,
+                    (height, hash),
+                    pos,
+                    |sh| *sh == self.sh,
+                    |out| Some((self.sh, self.known_wallet_value(out)?)),
+                );
+                // The initial lookup may know a parent's id but not its outputs.
+                if scanned.hits.is_empty() {
+                    for input in &scanned.tx.input {
                         let out = input.previous_output;
-                        if !out.is_null() && union.contains_key(&out.txid) {
-                            if self.remembered.contains_key(&out.txid) {
-                                continue; // known_spend already checked this output
-                            }
+                        if !out.is_null()
+                            && union.contains_key(&out.txid)
+                            && !self.remembered.contains_key(&out.txid)
+                        {
                             self.load(out.txid).await?;
-                            if self.prevout(out).is_some_and(|o| self.pays(o)) {
-                                touches = true;
+                            if let Some(value) = self.known_wallet_value(out) {
+                                scanned
+                                    .hits
+                                    .entry(self.sh)
+                                    .or_default()
+                                    .inputs
+                                    .push((out, value));
                                 break;
                             }
                         }
@@ -936,20 +1147,23 @@ impl Checker<'_> {
                 }
                 // A listed spender may need an external prevout to establish
                 // touch later. Its own inputs must never conflict with itself.
-                let id = tx.compute_txid();
-                if touches || union.contains_key(&id) {
-                    let tx = Arc::new(tx);
-                    let new = self.raw.insert(id, tx.clone()).is_none();
-                    lock(&self.node.history_cache).cache_mined_tx(id, tx.clone(), hash);
-                    let c = self.confirmation(id, hash, height, pos as u32);
+                let id = scanned.id;
+                if !scanned.hits.is_empty() || union.contains_key(&id) {
+                    let new = self.raw.insert(id, scanned.tx.clone()).is_none();
+                    if let Some(old) = self.remembered.get(&id).and_then(|k| k.confirmation)
+                        && old.hash == hash
+                    {
+                        scanned.position.first_seen = old.first_seen;
+                    }
+                    let c = scanned.cache(&mut lock(&self.node.history_cache));
                     self.confirmations.insert(id, c);
-                    if touches {
-                        self.remember_mined(id, c)?;
+                    if let Some(hit) = scanned.hits.remove(&self.sh) {
+                        self.remember_mined(id, c, Some(hit))?;
                         union.entry(id).or_default();
                         found.insert(id);
                     }
                     if new {
-                        self.count_bytes(&tx)?;
+                        self.count_bytes(&scanned.tx)?;
                     }
                 }
             }
@@ -1113,7 +1327,7 @@ impl Checker<'_> {
     }
 
     fn confirmation(&self, id: Txid, hash: BlockHash, height: u32, pos: u32) -> Confirmation {
-        let mut c = Confirmation {
+        let c = Confirmation {
             hash,
             height,
             pos,
@@ -1124,16 +1338,7 @@ impl Checker<'_> {
                 .filter(|c| c.hash == hash)
                 .map_or_else(Instant::now, |c| c.first_seen),
         };
-        if let Some(entry) = lock(&self.node.history_cache).verified.txs.get_mut(&id) {
-            if let Some(prior) = entry.confirmation
-                && prior.hash == hash
-            {
-                c.first_seen = c.first_seen.min(prior.first_seen);
-            }
-            entry.confirmation = Some(c);
-            entry.checked_pending = None;
-        }
-        c
+        lock(&self.node.history_cache).confirm(id, c)
     }
 
     fn foreign(&self, claims: &[(usize, &HistoryItem)]) {
@@ -1276,7 +1481,7 @@ impl Checker<'_> {
                         touched.insert(id);
                     }
                     if touched.contains(&id) {
-                        self.remember_mined(id, c)?;
+                        self.remember_mined(id, c, None)?;
                     }
                 }
                 Evidence::Pending(vouchers) => {
@@ -1390,63 +1595,318 @@ impl Checker<'_> {
         &self,
         id: Txid,
         facts: &KnownTx,
-        members: &HashSet<Txid>,
+        members: &Remembered,
         history: &mut HistoryData,
         spent: &mut HashSet<OutPoint>,
     ) -> Result<(), RpcError> {
-        let mined = facts.confirmation;
+        if facts.confirmation.is_some() {
+            return history.record_confirmed(id, facts, members, spent);
+        }
+        let mut inputs = 0i128;
+        for &out in facts.spent.iter() {
+            inputs += i128::from(self.input_value(out).ok_or_else(need_explorers)?);
+        }
+        let outputs: i128 = self.raw[&id]
+            .output
+            .iter()
+            .map(|o| i128::from(o.value.to_sat()))
+            .sum();
+        let all_mined = facts
+            .spent
+            .iter()
+            .all(|out| self.confirmations.contains_key(&out.txid));
+        let entry = Entry {
+            txid: id,
+            height: if all_mined { 0 } else { -1 },
+            pos: None,
+            fee: u64::try_from(inputs - outputs).map_err(|_| unavailable())?,
+        };
+        history.record_entry(entry, facts, members, spent)
+    }
+}
+
+impl HistoryData {
+    fn record_confirmed(
+        &mut self,
+        id: Txid,
+        facts: &KnownTx,
+        members: &Remembered,
+        spent: &mut HashSet<OutPoint>,
+    ) -> Result<(), RpcError> {
+        let c = facts.confirmation.ok_or_else(need_explorers)?;
+        let entry = Entry {
+            txid: id,
+            height: i64::from(c.height),
+            pos: Some(c.pos),
+            fee: 0,
+        };
+        self.record_entry(entry, facts, members, spent)
+    }
+
+    fn record_entry(
+        &mut self,
+        entry: Entry,
+        facts: &KnownTx,
+        members: &Remembered,
+        spent: &mut HashSet<OutPoint>,
+    ) -> Result<(), RpcError> {
         let mut delta = 0i128;
         spent.extend(facts.spent.iter().copied());
         for &(out, value) in &facts.wallet_inputs {
-            if !members.contains(&out.txid) {
+            if !members.contains_key(&out.txid) {
                 return Err(need_explorers());
             }
             delta -= i128::from(value);
         }
         for &(vout, value) in &facts.outputs {
             delta += i128::from(value);
-            history.coins.push(Coin {
-                out: OutPoint::new(id, vout),
+            self.coins.push(Coin {
+                out: OutPoint::new(entry.txid, vout),
                 value,
-                height: mined.map_or(0, |c| c.height),
-                pos: mined.map(|c| c.pos),
+                height: facts.confirmation.map_or(0, |c| c.height),
+                pos: entry.pos,
             });
         }
-        let (height, pos, fee, balance) = match mined {
-            Some(c) => (i64::from(c.height), Some(c.pos), 0, &mut history.confirmed),
-            None => {
-                let mut inputs = 0i128;
-                for &out in &facts.spent {
-                    inputs += i128::from(self.input_value(out).ok_or_else(need_explorers)?);
-                }
-                let outputs: i128 = self.raw[&id]
-                    .output
-                    .iter()
-                    .map(|o| i128::from(o.value.to_sat()))
-                    .sum();
-                let all_mined = facts
-                    .spent
-                    .iter()
-                    .all(|out| self.confirmations.contains_key(&out.txid));
-                (
-                    if all_mined { 0 } else { -1 },
-                    None,
-                    u64::try_from(inputs - outputs).map_err(|_| unavailable())?,
-                    &mut history.unconfirmed,
-                )
-            }
+        let balance = if entry.pos.is_some() {
+            &mut self.confirmed
+        } else {
+            &mut self.unconfirmed
         };
         *balance = i64::try_from(i128::from(*balance) + delta).map_err(|_| unavailable())?;
-        history.entries.push(Entry {
-            txid: id,
-            height,
-            pos,
-            fee,
-        });
+        self.entries.push(entry);
         Ok(())
     }
+
+    fn from_confirmed(records: &Remembered) -> Result<History, RpcError> {
+        let mut data = Self::default();
+        let mut spent = HashSet::new();
+        for (&id, facts) in records {
+            if facts.needs_prevouts {
+                facts.check_parent_limit(|parent| records.contains_key(parent))?;
+            }
+            data.record_confirmed(id, facts, records, &mut spent)?;
+        }
+        data.coins.retain(|c| !spent.contains(&c.out));
+        Ok(data.finish())
+    }
 }
+
 type CachedBlock = (u32, BlockHash, Arc<Vec<u8>>);
+
+fn decode_body(raw: &[u8], hash: BlockHash) -> Result<bitcoin::Block, RpcError> {
+    let block: bitcoin::Block = deserialize(raw).map_err(|_| electrum::busy())?;
+    if block.block_hash() != hash {
+        return Err(electrum::busy());
+    }
+    Ok(block)
+}
+
+#[derive(Clone, Copy)]
+struct ScanStart {
+    old: Mark,
+    from: Mark,
+}
+
+type Starts = BTreeMap<ScriptHash, ScanStart>;
+
+// The ring may have advanced while this script was idle. Check both
+// branches, not just the new chain's hash at a plausible fork height.
+fn scan_start(chain: &HeaderChain, old: Mark, ancestors: &[Mark]) -> Option<Mark> {
+    let (mut height, mut hash) = old;
+    if chain.hash_at(height) == Some(hash) {
+        return Some(old);
+    }
+    for _ in 0..RECENT_BLOCKS {
+        if height <= chain.base_height() {
+            break;
+        }
+        hash = chain.header(&hash)?.prev_blockhash;
+        height -= 1;
+        if ancestors.contains(&(height, hash)) && chain.hash_at(height) == Some(hash) {
+            return Some((height, hash));
+        }
+    }
+    None
+}
+
+// Work on a snapshot. Neither a cancelled lookup nor a bad body halfway
+// through the walk can publish a prefix of the scan.
+fn scan_blocks(
+    cache: &Mutex<Cache>,
+    starts: &Starts,
+    blocks: Vec<CachedBlock>,
+) -> Result<Vec<ScannedTx>, RpcError> {
+    // Only outputs from this pass need temporary storage. An idle block
+    // need not duplicate the entire wallet outpoint index.
+    let mut coins = HashMap::new();
+    let mut found = Vec::new();
+    let mut bytes = 0;
+    for (height, hash, raw) in blocks.into_iter().rev() {
+        let block = decode_body(&raw, hash)?;
+        let active = |sh: &ScriptHash| starts.get(sh).is_some_and(|s| s.from.0 < height);
+        for (pos, tx) in block.txdata.into_iter().enumerate() {
+            let scanned = ScannedTx::scan(tx, (height, hash), pos, active, |out| {
+                if let Some(&coin) = coins.get(&out) {
+                    return Some(coin);
+                }
+                let cache = lock(cache);
+                let sh = *cache.outpoints.get(&out)?;
+                let from = starts.get(&sh)?.from.0;
+                let known = cache.scripts.get(&sh)?.remembered.get(&out.txid)?;
+                if from >= height || known.confirmation?.height > from {
+                    return None;
+                }
+                Some((sh, known.wallet_output(out.vout)?))
+            });
+            if scanned.hits.is_empty() {
+                continue;
+            }
+            bytes += scanned.tx.total_size();
+            if bytes > HISTORY_BYTES {
+                return Err(electrum::busy());
+            }
+            for (&sh, hit) in &scanned.hits {
+                for &(n, value) in &hit.outputs {
+                    coins.insert(OutPoint::new(scanned.id, n), (sh, value));
+                }
+            }
+            found.push(scanned);
+        }
+    }
+    Ok(found)
+}
+
+impl Cache {
+    fn apply_scan(
+        &mut self,
+        starts: &mut Starts,
+        found: Vec<ScannedTx>,
+        tip: Mark,
+    ) -> BTreeSet<ScriptHash> {
+        // A concurrent full lookup withdraws its mark before learning any
+        // partial facts. A script evicted in the meantime also sits this out.
+        starts.retain(|sh, s| {
+            self.scripts
+                .get(sh)
+                .is_some_and(|script| script.scanned_to == Some(s.old))
+        });
+        let mut changed = BTreeSet::new();
+        for (&sh, start) in starts.iter() {
+            if start.from != start.old {
+                let disconnected: HashSet<_> = self.scripts[&sh]
+                    .remembered
+                    .iter()
+                    .filter_map(|(&id, tx)| (tx.confirmation?.height > start.from.0).then_some(id))
+                    .collect();
+                if !disconnected.is_empty() {
+                    self.retain(sh, |id| !disconnected.contains(id));
+                    changed.insert(sh);
+                }
+                self.scripts.get_mut(&sh).expect("cached script").scanned_to = Some(start.from);
+            }
+        }
+        for scanned in found {
+            let c = scanned.cache(self);
+            // Fan-out to many watched scripts must not copy a large input
+            // array for every recipient. Charge each script conservatively.
+            let spent = spent_outputs(&scanned.tx);
+            for (sh, hit) in scanned.hits {
+                if !starts.contains_key(&sh) || !self.scripts.contains_key(&sh) {
+                    continue;
+                }
+                let facts = hit.facts(&scanned.tx, Some(c), spent.clone());
+                // A refused credit clears the mark. Still retain any later
+                // proven spend, just as the full lookup does.
+                if self.remember(sh, scanned.id, Arc::new(facts)).is_ok() {
+                    changed.insert(sh);
+                }
+            }
+        }
+        starts.retain(|sh, _| {
+            let Some(script) = self.scripts.get_mut(sh) else {
+                return false;
+            };
+            if script.scanned_to.is_none() || script.too_long {
+                return false;
+            }
+            script.scanned_to = Some(tip);
+            true
+        });
+        changed
+    }
+
+    fn classify(&self, pool: &mut Pool, transactions: Vec<(Txid, Arc<Transaction>)>) -> bool {
+        let mut count = 0;
+        for (id, tx) in transactions {
+            let hits = wallet_matches(
+                &tx,
+                |sh| self.scripts.contains_key(sh),
+                |out| {
+                    let sh = *self.outpoints.get(&out)?;
+                    let known = self.scripts[&sh].remembered.get(&out.txid)?;
+                    Some((sh, known.wallet_output(out.vout)?))
+                },
+            );
+            count += hits.len();
+            if count > MAX_POOL_TOUCHES {
+                return false;
+            }
+            pool.touches.insert(id, hits.into_keys().collect());
+        }
+        true
+    }
+
+    fn publish_scan(
+        &mut self,
+        starts: Starts,
+        sample: ScriptHash,
+        pool: Pool,
+        changed: &mut BTreeSet<ScriptHash>,
+    ) {
+        let mut full = HashSet::from([sample]);
+        // Both new and disappearing nominations require independent lists.
+        for (id, hits) in &pool.touches {
+            full.extend(hits);
+            if self
+                .pool
+                .as_ref()
+                .is_none_or(|old| !old.touches.contains_key(id))
+            {
+                changed.extend(hits);
+            }
+        }
+        if let Some(old) = &self.pool {
+            for (id, hits) in &old.touches {
+                full.extend(hits);
+                if !pool.touches.contains_key(id) {
+                    changed.extend(hits);
+                }
+            }
+        }
+        let voters: Vec<_> = pool.lists.iter().map(|(i, _)| *i).collect();
+        let mut keys: Vec<_> = starts.into_keys().collect();
+        keys.sort_unstable_by_key(|sh| self.scripts[sh].subscriptions == 0);
+        let answers = keys.into_iter().filter_map(|sh| {
+            if full.contains(&sh) {
+                return None;
+            }
+            let script = self.scripts.get(&sh)?;
+            let history = HistoryData::from_confirmed(&script.remembered).ok()?;
+            Some((
+                sh,
+                Cached {
+                    tip: pool.tip,
+                    at: pool.at,
+                    voters: voters.clone(),
+                    mempool_sources: BTreeSet::new(),
+                    history,
+                },
+            ))
+        });
+        Self::store_answers(&mut self.map, &self.scripts, pool.tip, answers);
+        self.pool = Some(pool);
+    }
+}
 
 pub(super) enum WalletTransaction {
     BlockBytes(Arc<Transaction>, BlockHash, u32),
@@ -1557,19 +2017,47 @@ impl Node {
         tip: BlockHash,
         height: u32,
     ) -> Result<Vec<CachedBlock>, RpcError> {
+        let first = height.saturating_sub(RECENT_BLOCKS - 1);
+        let blocks = self.history_blocks(tip, height, first)?;
+        if blocks.last().is_none_or(|b| b.0 != first) {
+            return Err(electrum::busy());
+        }
+        Ok(blocks)
+    }
+
+    fn history_blocks(
+        &self,
+        tip: BlockHash,
+        height: u32,
+        first: u32,
+    ) -> Result<Vec<CachedBlock>, RpcError> {
         let mut blocks = Vec::new();
         let mut hash = tip;
-        for h in (height.saturating_sub(RECENT_BLOCKS - 1)..=height).rev() {
-            let raw = lock(&self.blocks).get(&hash).ok_or_else(electrum::busy)?;
+        for h in (first..=height).rev() {
+            let Some(raw) = lock(&self.blocks).get(&hash) else {
+                break;
+            };
             let (header, _): (Header, _) = bitcoin::consensus::encode::deserialize_partial(&raw)
                 .map_err(|_| electrum::busy())?;
+            if header.block_hash() != hash {
+                return Err(electrum::busy());
+            }
             blocks.push((h, hash, raw));
             hash = header.prev_blockhash;
+        }
+        if let Some(&(oldest, _, _)) = blocks.last()
+            && self.with_chain(|c| oldest > c.base_height() && c.hash_at(oldest - 1) != Some(hash))
+        {
+            return Err(electrum::busy());
         }
         Ok(blocks)
     }
 
     pub(crate) fn pin_history(&self, sh: [u8; 32]) -> HistoryPin {
+        self.history_pin(sh, true)
+    }
+
+    fn history_pin(&self, sh: ScriptHash, subscription: bool) -> HistoryPin {
         let mut cache = lock(&self.history_cache);
         cache.clock += 1;
         let now = cache.clock;
@@ -1577,11 +2065,13 @@ impl Node {
         let last_used = script.last_used;
         script.last_used = now;
         script.pins += 1;
+        script.subscriptions += usize::from(subscription);
         let lookup = script.lookup.clone();
         cache.idle.remove(&(last_used, sh));
         HistoryPin {
             cache: self.history_cache.clone(),
             sh,
+            subscription,
             lookup,
         }
     }
@@ -1599,6 +2089,289 @@ impl Node {
         st.follows_us && st.traced_tip == Some(tip)
     }
 
+    async fn poll_history_pool(
+        &self,
+        spare: &Spare<'_>,
+        tip: BlockHash,
+        fast: usize,
+    ) -> Option<Poll> {
+        let sources = spare.history_sources();
+        let saved = 2 * MIN_AGREEING * fast;
+        let mut remaining = MEMPOOL.min(saved.saturating_sub(sources.len()));
+        {
+            let mut cache = lock(&self.history_cache);
+            if cache.polled == Some(tip) {
+                return None;
+            }
+            if cache.backlog > BACKLOG_TIPS * remaining {
+                cache.backlog /= 2;
+                return None;
+            }
+            if remaining == 0 || sources.len() < MIN_AGREEING {
+                return None;
+            }
+            // Cancellation may retry the local walk, never the requests.
+            cache.polled = Some(tip);
+        }
+        let at = Instant::now();
+        let mut lists = Vec::new();
+        {
+            let requests = FuturesUnordered::new();
+            for i in sources {
+                requests.push(async move {
+                    spare
+                        .call_next(&mut vec![i], |s| async move {
+                            s.mempool_txids().await.map_err(list_error)
+                        })
+                        .await
+                });
+            }
+            let size = requests.len();
+            let mut batches = requests.ready_chunks(size);
+            while let Some(replies) = batches.next().await {
+                for reply in replies {
+                    let Some((i, reply)) = reply.ok()? else {
+                        continue;
+                    };
+                    let ids = match reply {
+                        Ok(ids) if ids.len() <= MAX_POOL_IDS => ids,
+                        Ok(_) | Err(SourceError::Invalid(_)) => return None,
+                        Err(_) => continue,
+                    };
+                    let len = ids.len();
+                    let ids: HashSet<_> = ids.into_iter().collect();
+                    if ids.len() != len {
+                        return None;
+                    }
+                    lists.push((i, ids));
+                }
+                lists.retain(|(i, _)| self.history_voter_at(*i, tip));
+                if lists.len() >= MIN_AGREEING {
+                    break;
+                }
+            }
+        }
+        if lists.len() < MIN_AGREEING {
+            return None;
+        }
+        let mut votes = BTreeMap::<Txid, usize>::new();
+        for (_, ids) in &lists {
+            for &id in ids {
+                *votes.entry(id).or_default() += 1;
+            }
+        }
+        let mut transactions = Vec::new();
+        let mut fetch = Vec::new();
+        let mut bytes = 0;
+        {
+            let mut cache = lock(&self.history_cache);
+            for (id, count) in votes {
+                if count < MIN_AGREEING {
+                    continue;
+                }
+                if let Some((tx, _)) = cache.verified.get(id) {
+                    bytes += tx.total_size();
+                    transactions.push((id, tx));
+                } else {
+                    fetch.push(id);
+                }
+            }
+        }
+        if bytes > HISTORY_BYTES || transactions.len() + fetch.len() > MAX_POOL_IDS {
+            return None;
+        }
+        let needed = fetch.len();
+        for (n, id) in fetch.into_iter().enumerate() {
+            let mut sources = self.rotated();
+            // Count retries too. A wrong copy can also remove a voter.
+            let tx = loop {
+                if remaining == 0 {
+                    lock(&self.history_cache).backlog = needed - n;
+                    return None;
+                }
+                if self.read_chain().tip_hash() != tip
+                    || lists
+                        .iter()
+                        .filter(|(i, ids)| ids.contains(&id) && self.history_voter_at(*i, tip))
+                        .take(MIN_AGREEING)
+                        .count()
+                        < MIN_AGREEING
+                {
+                    return None;
+                }
+                let (i, reply) = spare
+                    .call_next(&mut sources, |s| source_raw_tx(s, id))
+                    .await
+                    .ok()??;
+                remaining -= 1;
+                if let Ok(raw) = reply
+                    && let Some(tx) = self.check_source_tx(i, id, &raw, false)
+                {
+                    break Arc::new(tx);
+                }
+            };
+            lock(&self.history_cache).cache_tx(id, tx.clone());
+            bytes += tx.total_size();
+            if bytes > HISTORY_BYTES {
+                return None;
+            }
+            transactions.push((id, tx));
+        }
+        lists.retain(|(i, _)| self.history_voter_at(*i, tip));
+        (lists.len() >= MIN_AGREEING).then(|| Poll {
+            pool: Pool {
+                tip,
+                at,
+                lists,
+                touches: HashMap::new(),
+            },
+            transactions,
+        })
+    }
+
+    fn history_ancestors(chain: &HeaderChain) -> Vec<Mark> {
+        let height = chain.tip_height();
+        (height
+            .saturating_sub(RECENT_BLOCKS)
+            .max(chain.base_height())..height)
+            .rev()
+            .filter_map(|h| Some((h, chain.hash_at(h)?)))
+            .collect()
+    }
+
+    /// One admitted walk per tip across all wallets. The caller's connection
+    /// only needs to compare its own statuses. Never hold the gate while doing
+    /// an individual address lookup.
+    pub(super) async fn refresh_history(
+        &self,
+        tip: BlockHash,
+        height: u32,
+        until: Instant,
+        requester: Option<ScriptHash>,
+    ) -> Result<Vec<ScriptHash>, RpcError> {
+        let gate = lock(&self.history_cache).gate.clone();
+        let _turn = gate.lock().await;
+        let base = self.read_chain().base_height();
+        let (mut starts, ancestors) = {
+            let cache = lock(&self.history_cache);
+            if cache.last_pass == Some(tip) {
+                return Ok(Vec::new());
+            }
+            let mut starts = Starts::new();
+            for (&sh, script) in &cache.scripts {
+                let Some(old) = script.scanned_to else {
+                    continue;
+                };
+                if old.1 != tip
+                    && old.0 >= base
+                    && !script.too_long
+                    && script
+                        .remembered
+                        .values()
+                        .all(|tx| tx.confirmation.is_some_and(|c| c.height >= base))
+                {
+                    starts.insert(sh, ScanStart { old, from: old });
+                }
+            }
+            (starts, cache.ancestors.clone())
+        };
+        // The chain and history locks must never nest. A shallow fork can
+        // only use an ancestor that this particular script had already seen.
+        let mut disconnected = Vec::new();
+        let next_ancestors = {
+            let chain = self.read_chain();
+            if chain.tip_hash() != tip || chain.base_height() != base {
+                return Err(unavailable());
+            }
+            starts.retain(|&sh, s| {
+                let Some(from) = scan_start(&chain, s.old, &ancestors) else {
+                    disconnected.push((sh, s.old));
+                    return false;
+                };
+                s.from = from;
+                true
+            });
+            Self::history_ancestors(&chain)
+        };
+        // A deep reorg needs the full path. Preserve the displaced txids
+        // as nominations in case a payment was mined again outside the window.
+        if !disconnected.is_empty() {
+            let mut cache = lock(&self.history_cache);
+            for (sh, old) in disconnected {
+                if let Some(script) = cache.scripts.get_mut(&sh)
+                    && script.scanned_to == Some(old)
+                {
+                    script.scanned_to = None;
+                }
+            }
+        }
+        let Some(start) = starts.values().map(|s| s.from.0).min() else {
+            return Ok(Vec::new());
+        };
+        let Ok(blocks) = self.history_blocks(tip, height, start + 1) else {
+            return Ok(Vec::new());
+        };
+        let Some(&(oldest, _, _)) = blocks.last() else {
+            return Ok(Vec::new());
+        };
+        let sample = {
+            let cache = lock(&self.history_cache);
+            starts.retain(|sh, s| s.from.0 >= oldest - 1 && cache.scripts.contains_key(sh));
+            // Subscriptions all refresh. Otherwise check the script being asked for.
+            let Some(sample) = starts.keys().copied().min_by_key(|sh| {
+                let idle = cache.scripts[sh].subscriptions == 0;
+                (
+                    idle,
+                    idle && Some(*sh) != requester,
+                    cache.cursor.is_some_and(|c| *sh <= c),
+                    *sh,
+                )
+            }) else {
+                return Ok(Vec::new());
+            };
+            sample
+        };
+        let spare = Spare::for_history(self, until).await?;
+        let cache = self.history_cache.clone();
+        let (mut starts, found) = tokio::task::spawn_blocking(move || {
+            let found = scan_blocks(&cache, &starts, blocks);
+            (starts, found)
+        })
+        .await
+        .map_err(|_| electrum::busy())?;
+        let found = found?;
+        if !self.with_chain(|c| c.tip_hash() == tip && c.base_height() == base) {
+            return Err(unavailable());
+        }
+        let deadline = until.min(Instant::now() + POLL_WAIT);
+        let poll = tokio::time::timeout_at(
+            deadline,
+            self.poll_history_pool(&spare, tip, starts.len() - 1),
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(|_| Instant::now() < deadline);
+        if !self.with_chain(|c| c.tip_hash() == tip && c.base_height() == base) {
+            return Err(unavailable());
+        }
+        let mut cache = lock(&self.history_cache);
+        let mut changed = cache.apply_scan(&mut starts, found, (height, tip));
+        cache.last_pass = Some(tip);
+        cache.cursor = Some(sample);
+        cache.ancestors = next_ancestors;
+        if let Some(Poll {
+            mut pool,
+            transactions,
+        }) = poll
+            && cache.classify(&mut pool, transactions)
+        {
+            cache.backlog = 0;
+            cache.publish_scan(starts, sample, pool, &mut changed);
+        }
+        Ok(changed.into_iter().collect())
+    }
+
     pub async fn scripthash_history(&self, sh: [u8; 32]) -> Result<History, RpcError> {
         let until = Instant::now() + Duration::from_secs(60);
         tokio::time::timeout_at(until, self.lookup_history(sh, until))
@@ -1606,11 +2379,22 @@ impl Node {
             .map_err(|_| electrum::busy())?
     }
 
+    fn history_hit(&self, sh: ScriptHash, tip: BlockHash) -> Result<Option<History>, RpcError> {
+        let eligible: Vec<_> = (0..self.sources.len())
+            .map(|i| self.history_voter_at(i, tip))
+            .collect();
+        let hit = lock(&self.history_cache).hit(sh, tip, &eligible)?;
+        if self.read_chain().tip_hash() != tip {
+            return Err(unavailable());
+        }
+        Ok(hit)
+    }
+
     async fn lookup_history(&self, sh: [u8; 32], until: Instant) -> Result<History, RpcError> {
         if !self.is_ready() {
             return Err(unavailable());
         }
-        let pin = self.pin_history(sh);
+        let pin = self.history_pin(sh, false);
         // Concurrent lookups for this script must observe each other's discoveries.
         let _turn = pin
             .lookup
@@ -1618,17 +2402,29 @@ impl Node {
             .await
             .expect("script admission stays open");
         let (tip, height) = self.with_chain(|c| (c.tip_hash(), c.tip_height()));
-        let eligible: Vec<_> = (0..self.sources.len())
-            .map(|i| self.history_voter_at(i, tip))
-            .collect();
-        let hit = lock(&self.history_cache).hit(sh, tip, &eligible)?;
-        if let Some(history) = hit
-            && self.read_chain().tip_hash() == tip
-        {
+        if let Some(history) = self.history_hit(sh, tip)? {
             return Ok(history);
         }
+        let moved = lock(&self.history_cache).scripts[&sh]
+            .scanned_to
+            .is_some_and(|(_, h)| h != tip);
+        if moved {
+            self.refresh_history(tip, height, until, Some(sh)).await?;
+            if let Some(history) = self.history_hit(sh, tip)? {
+                return Ok(history);
+            }
+        }
         let blocks = self.recent_history_blocks(tip, height)?;
-        lock(&self.history_cache).map.remove(&sh);
+        let old_mark = {
+            let mut cache = lock(&self.history_cache);
+            cache.map.remove(&sh);
+            cache
+                .scripts
+                .get_mut(&sh)
+                .expect("pinned script")
+                .scanned_to
+                .take()
+        };
         let spare = Spare::for_history(self, until).await?;
         let lists = listings(self, &spare, sh).await?;
         let mut voters: HashSet<_> = lists
@@ -1662,7 +2458,7 @@ impl Node {
         }
 
         let mut remembered = lock(&self.history_cache).scripts[&sh].remembered.clone();
-        let proven = self.with_chain(|chain| {
+        let proven: HashSet<_> = self.with_chain(|chain| {
             // A below-base record preserves its observation time. Its former
             // position cannot nominate it or supply proof on a later lookup.
             remembered.retain(|id, known| {
@@ -1694,7 +2490,7 @@ impl Node {
             remembered,
             bytes: 0,
         };
-        let mut touched = check.restore(&mut union, proven);
+        let mut touched = check.restore(&mut union, proven.clone());
         touched.extend(check.scan_recent(blocks, &mut union).await?);
         check.verify(&union, &mut voters, &mut touched).await?;
         touched.retain(|id| check.confirmations.contains_key(id) || check.pending.contains_key(id));
@@ -1763,7 +2559,7 @@ impl Node {
             }
         }
         for (&id, known) in &details {
-            check.record(id, known, &touched, &mut history, &mut spent)?;
+            check.record(id, known, &details, &mut history, &mut spent)?;
         }
         for (i, list) in &lists {
             if !voters.contains(i) {
@@ -1783,6 +2579,28 @@ impl Node {
         }
         history.coins.retain(|c| !spent.contains(&c.out));
         let history = history.finish();
+        let (ancestors, prior) = {
+            let chain = self.read_chain();
+            if chain.tip_hash() != tip {
+                return Err(unavailable());
+            }
+            let prior = old_mark
+                .filter(|&(h, hash)| h >= chain.base_height() && chain.hash_at(h) == Some(hash));
+            (Self::history_ancestors(&chain), prior)
+        };
+        let missed = prior.is_some_and(|(h, _)| {
+            details.iter().any(|(id, tx)| {
+                tx.confirmation.is_some_and(|c| c.height <= h) && !proven.contains(id)
+            })
+        });
+        if missed {
+            self.set_alarm(
+                "history-scan-missed",
+                AlarmLevel::Critical,
+                "A full wallet lookup proved a transaction missing from the local block scan"
+                    .into(),
+            );
+        }
         let mut cache = lock(&self.history_cache);
         for (&id, known) in &details {
             if known.confirmation.is_none() {
@@ -1791,6 +2609,14 @@ impl Node {
         }
         if cache.scripts[&sh].too_long {
             return Err(too_long());
+        }
+        cache.ancestors = ancestors;
+        if !missed && history.0.deep_headers.is_empty() {
+            cache
+                .scripts
+                .get_mut(&sh)
+                .expect("pinned script")
+                .scanned_to = Some((height, tip));
         }
         cache.insert(
             sh,
@@ -1813,6 +2639,444 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demo::fakes;
+
+    async fn payment_pass() -> (
+        Arc<Node>,
+        [Arc<fakes::FakeSource>; 2],
+        BlockHash,
+        ScriptHash,
+    ) {
+        use crate::demo::fakes::{build_chain, extend, p2wpkh_like, started_node};
+        let mut blocks = build_chain(1, 3);
+        let sources = ["a", "b"].map(|n| fakes::FakeSource::honest(n, &blocks));
+        let (node, _) = started_node(&sources, &blocks).await;
+        for block in &blocks {
+            node.get_block(block.block_hash()).await.unwrap();
+        }
+        let paid = sha256::Hash::hash(p2wpkh_like(7).as_bytes()).to_byte_array();
+        for sh in [[0; 32], paid] {
+            assert_eq!(node.scripthash_history(sh).await.unwrap().status(), None);
+        }
+        extend(&mut blocks, 1, 7);
+        for source in &sources {
+            source.set_chain(&blocks);
+        }
+        node.tick().await;
+        let tip = blocks[2].block_hash();
+        node.get_block(tip).await.unwrap();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        (node, sources, tip, paid)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_timeout_releases_the_gate_and_keeps_the_scan() {
+        for (limit, expected) in [(60, 20), (5, 5)] {
+            let (node, sources, tip, paid) = payment_pass().await;
+            sources[0].with(|s| s.request_delay = Some(Duration::from_secs(120)));
+            let start = Instant::now();
+            let changed = node
+                .refresh_history(tip, 2, start + Duration::from_secs(limit), None)
+                .await
+                .unwrap();
+            assert_eq!(changed, [paid]);
+            assert_eq!(start.elapsed().as_secs(), expected);
+            let cache = lock(&node.history_cache);
+            assert!(cache.gate.try_lock().is_ok());
+            assert_eq!(cache.scripts[&paid].scanned_to, Some((2, tip)));
+            assert_eq!(cache.last_pass, Some(tip));
+            assert!(cache.pool.is_none());
+            for source in &sources {
+                assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_poll_retries_the_scan_without_polling_twice() {
+        let (node, sources, tip, paid) = payment_pass().await;
+        for source in &sources {
+            source.with(|s| s.request_delay = Some(Duration::from_secs(5)));
+        }
+        let pass = node.refresh_history(tip, 2, Instant::now() + TTL, None);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), pass)
+                .await
+                .is_err()
+        );
+        {
+            let cache = lock(&node.history_cache);
+            assert_eq!(cache.last_pass, None);
+            assert_eq!(cache.cursor, None);
+        }
+        for source in &sources {
+            assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+            source.with(|s| s.request_delay = None);
+        }
+        let changed = node
+            .refresh_history(tip, 2, Instant::now() + TTL, None)
+            .await
+            .unwrap();
+        assert_eq!(changed, [paid]);
+        let cache = lock(&node.history_cache);
+        assert_eq!(cache.scripts[&paid].scanned_to, Some((2, tip)));
+        assert!(cache.pool.is_none());
+        for source in &sources {
+            assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_histories_cannot_wipe_subscribed_fast_answers() {
+        use crate::demo::fakes::{extend, genesis, started_node};
+        let mut blocks = vec![genesis()];
+        let sources = ["a", "b"].map(|n| fakes::FakeSource::honest(n, &blocks));
+        let (node, _) = started_node(&sources, &blocks).await;
+        let base = blocks[0].block_hash();
+        node.get_block(base).await.unwrap();
+        let mut pins = Vec::new();
+        // Seed empty baselines at genesis without 5,001 full lookups.
+        for n in 0_u32..5_001 {
+            let mut sh = [0; 32];
+            sh[..4].copy_from_slice(&n.to_be_bytes());
+            if n < 100 {
+                pins.push(node.pin_history(sh));
+            } else {
+                drop(node.history_pin(sh, false));
+            }
+            lock(&node.history_cache)
+                .scripts
+                .get_mut(&sh)
+                .unwrap()
+                .scanned_to = Some((0, base));
+        }
+        extend(&mut blocks, 1, 3);
+        for source in &sources {
+            source.set_chain(&blocks);
+        }
+        node.tick().await;
+        node.get_block(blocks[1].block_hash()).await.unwrap();
+        for source in &sources {
+            source.with(|s| {
+                s.calls = 0;
+                s.list_order = Some(Vec::new());
+            });
+        }
+        for pin in &pins {
+            assert_eq!(
+                node.scripthash_history(pin.sh).await.unwrap().status(),
+                None
+            );
+        }
+        for source in &sources {
+            source.with(|s| {
+                assert_eq!(s.mempool_txids_calls, 1);
+                assert_eq!(s.list_order.as_deref(), Some([pins[0].sh].as_slice()));
+                assert_eq!(s.calls, 3);
+            });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_arrivals_and_departures_are_reported_by_the_pass() {
+        use crate::demo::fakes::{build_chain, extend, spend, started_node};
+        let mut blocks = build_chain(1, 3);
+        let sources = ["a", "b"].map(|n| fakes::FakeSource::honest(n, &blocks));
+        let (node, _) = started_node(&sources, &blocks).await;
+        for block in &blocks {
+            node.get_block(block.block_hash()).await.unwrap();
+        }
+        let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+        let paid = sha256::Hash::hash(payment.output[0].script_pubkey.as_bytes()).to_byte_array();
+        for sh in [[0; 32], paid] {
+            node.scripthash_history(sh).await.unwrap();
+        }
+        for height in [2, 3] {
+            extend(&mut blocks, 1, 3);
+            for source in &sources {
+                source.set_chain(&blocks);
+                source.with(|s| {
+                    if height == 2 {
+                        s.mempool.insert(payment.compute_txid(), payment.clone());
+                    } else {
+                        s.mempool.clear();
+                    }
+                });
+            }
+            node.tick().await;
+            let tip = blocks[height as usize].block_hash();
+            node.get_block(tip).await.unwrap();
+            let changed = node
+                .refresh_history(tip, height, Instant::now() + TTL, None)
+                .await
+                .unwrap();
+            assert_eq!(changed, [paid]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wallet_outpoints_follow_replacements_retention_and_eviction() {
+        use crate::demo::fakes::build_chain;
+        let blocks = build_chain(1, 7);
+        let sh = [1; 32];
+        let id = blocks[1].txdata[0].compute_txid();
+        let hash = blocks[1].block_hash();
+        let mut cache = Cache::default();
+        cache.scripts.entry(sh).or_default();
+        let facts = Arc::new(KnownTx {
+            confirmation: Some(Confirmation {
+                hash,
+                height: 1,
+                pos: 0,
+                first_seen: Instant::now(),
+            }),
+            outputs: Box::new([(0, 700), (2, 800)]),
+            ..Default::default()
+        });
+        let first = OutPoint::new(id, 0);
+        let last = OutPoint::new(id, 2);
+        cache.remember(sh, id, facts.clone()).unwrap();
+        let bytes = cache.remembered_bytes;
+        assert!(bytes >= facts.bytes() + 2 * size_of::<(OutPoint, [u8; 32])>());
+        cache.remember(sh, id, facts.clone()).unwrap();
+        assert_eq!(cache.remembered_bytes, bytes);
+        assert_eq!(cache.outpoints, HashMap::from([(first, sh), (last, sh)]));
+        cache.scripts.get_mut(&sh).unwrap().scanned_to = Some((1, hash));
+        cache.retain(sh, |_| true);
+        assert_eq!(cache.scripts[&sh].scanned_to, Some((1, hash)));
+        cache.retain(sh, |_| false);
+        assert!(cache.scripts[&sh].scanned_to.is_none());
+        assert!(cache.outpoints.is_empty());
+        assert_eq!(cache.remembered_bytes, 0);
+        cache.remember(sh, id, facts).unwrap();
+        cache.idle.insert((0, sh));
+        cache.evict_idle();
+        assert!(cache.outpoints.is_empty());
+        assert_eq!(cache.remembered_bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_credit_invalidates_the_scan_mark() {
+        use crate::demo::fakes::genesis;
+        let block = genesis();
+        let id = block.txdata[0].compute_txid();
+        let mut cache = Cache::default();
+        let sh = [1; 32];
+        cache.scripts.entry(sh).or_default().scanned_to = Some((0, block.block_hash()));
+        cache.remembered_bytes = HISTORY_BYTES;
+        assert_eq!(
+            cache.remember(sh, id, Arc::default()),
+            Err(electrum::busy())
+        );
+        assert!(cache.scripts[&sh].scanned_to.is_none());
+        assert!(cache.outpoints.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_cached_body_prevents_fast_answers_without_blame() {
+        use crate::demo::fakes::{FakeSource, build_chain, extend, started_node, unreadable_block};
+        let mut blocks = build_chain(1, 3);
+        let sources = ["a", "b"].map(|n| FakeSource::honest(n, &blocks));
+        let (node, _) = started_node(&sources, &blocks).await;
+        for b in &blocks {
+            node.get_block(b.block_hash()).await.unwrap();
+        }
+        let scripts = [[0; 32], [1; 32], [2; 32]];
+        for sh in scripts {
+            node.scripthash_history(sh).await.unwrap();
+        }
+        extend(&mut blocks, 1, 7);
+        for s in &sources {
+            s.set_chain(&blocks);
+        }
+        node.tick().await;
+        let b = &blocks[2];
+        lock(&node.blocks).insert(b.block_hash(), Arc::new(unreadable_block(b)));
+        let alarms = node.alarms();
+        let reads = || sources.each_ref().map(|s| s.with(|st| st.raw_block_calls));
+        let before = reads();
+        for sh in scripts.into_iter().rev() {
+            assert_eq!(
+                node.scripthash_history(sh).await.unwrap_err(),
+                electrum::busy()
+            );
+        }
+        assert_eq!(node.alarms(), alarms);
+        assert_eq!(reads(), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sample_proving_a_missing_old_credit_raises_a_critical_alarm() {
+        use crate::demo::fakes::{FakeSource, build_chain, extend, started_node};
+        let mut blocks = build_chain(1, 7);
+        extend(&mut blocks, 6, 3);
+        let sources = ["a", "b"].map(|n| FakeSource::honest(n, &blocks));
+        let (node, _) = started_node(&sources, &blocks).await;
+        for b in &blocks[2..] {
+            node.get_block(b.block_hash()).await.unwrap();
+        }
+        let tx = &blocks[1].txdata[0];
+        let sh = sha256::Hash::hash(tx.output[0].script_pubkey.as_bytes()).to_byte_array();
+        let credit = HistoryItem {
+            txid: tx.compute_txid(),
+            confirmed: true,
+            block_height: Some(1),
+            block_hash: Some(blocks[1].block_hash()),
+            fee: None,
+        };
+        // Both explorers omitted the old coin from the baseline.
+        assert_eq!(node.scripthash_history(sh).await.unwrap().status(), None);
+        extend(&mut blocks, 1, 3);
+        for s in &sources {
+            s.set_chain(&blocks);
+            s.with(|st| st.chain_pages.insert((sh, None), Ok(vec![credit.clone()])));
+        }
+        node.tick().await;
+        node.get_block(blocks[8].block_hash()).await.unwrap();
+        let result = node.scripthash_history(sh).await.unwrap();
+        assert_eq!(result.unspent()[0]["tx_hash"], credit.txid.to_string());
+        assert_eq!(
+            node.alarms()["history-scan-missed"].level,
+            AlarmLevel::Critical
+        );
+        assert!(lock(&node.history_cache).scripts[&sh].scanned_to.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_script_cannot_rewind_using_a_different_forks_ring() {
+        use crate::demo::fakes::{FakeSource, build_chain, extend, fork, started_node};
+        let mut blocks = build_chain(4, 3);
+        extend(&mut blocks, 1, 7);
+        extend(&mut blocks, 4, 3);
+        let sources = ["a", "b"].map(|n| FakeSource::honest(n, &blocks));
+        let (node, _) = started_node(&sources, &blocks).await;
+        let output = &blocks[5].txdata[0].output[0];
+        let sh = sha256::Hash::hash(output.script_pubkey.as_bytes()).to_byte_array();
+        for b in &blocks[4..] {
+            node.get_block(b.block_hash()).await.unwrap();
+        }
+        node.scripthash_history([0; 32]).await.unwrap();
+        assert!(
+            node.scripthash_history(sh)
+                .await
+                .unwrap()
+                .status()
+                .is_some()
+        );
+        let mut replacement = fork(&blocks, 2, 8, 1);
+        for height in [10, 11] {
+            if height == 11 {
+                extend(&mut replacement, 1, 1);
+            }
+            for s in &sources {
+                s.set_chain(&replacement);
+                s.with(|st| st.list_order = Some(Vec::new()));
+            }
+            node.tick().await;
+            for b in replacement.iter().rev().take(6) {
+                node.get_block(b.block_hash()).await.unwrap();
+            }
+            if height == 10 {
+                node.scripthash_history([0; 32]).await.unwrap();
+                assert!(lock(&node.history_cache).scripts[&sh].scanned_to.is_none());
+            } else {
+                assert_eq!(
+                    node.scripthash_history(sh).await.unwrap().history(),
+                    json!([])
+                );
+                for s in &sources {
+                    s.with(|st| assert_eq!(st.list_order.as_deref(), Some([sh].as_slice())));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tip_change_during_the_shared_poll_cannot_publish_a_stale_scan() {
+        use crate::demo::fakes::{FakeSource, build_chain, extend, started_node};
+        let mut blocks = build_chain(1, 3);
+        let sources = ["a", "b"].map(|n| FakeSource::honest(n, &blocks));
+        let (node, _) = started_node(&sources, &blocks).await;
+        for b in &blocks {
+            node.get_block(b.block_hash()).await.unwrap();
+        }
+        for sh in [[0; 32], [1; 32]] {
+            node.scripthash_history(sh).await.unwrap();
+        }
+        extend(&mut blocks, 1, 3);
+        for s in &sources {
+            s.set_chain(&blocks);
+        }
+        node.tick().await;
+        let tip = blocks[2].block_hash();
+        node.get_block(tip).await.unwrap();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        for s in &sources {
+            s.with(|st| st.request_delay = Some(Duration::from_secs(5)));
+        }
+        let mut lookup = std::pin::pin!(node.scripthash_history([1; 32]));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut lookup)
+                .await
+                .is_err()
+        );
+        extend(&mut blocks, 1, 3);
+        for s in &sources {
+            assert_eq!(s.with(|st| st.mempool_txids_calls), 1);
+            s.with(|st| st.request_delay = None);
+            s.set_chain(&blocks);
+        }
+        node.tick().await;
+        assert_ne!(node.with_chain(|c| c.tip_hash()), tip);
+        assert!(lookup.await.is_err());
+        let cache = lock(&node.history_cache);
+        assert!(cache.map.values().all(|entry| entry.tip != tip));
+        assert!(
+            cache
+                .scripts
+                .values()
+                .all(|script| script.scanned_to != Some((2, tip)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_pass_indexes_a_thousand_credits_within_the_history_budget() {
+        use crate::demo::fakes::{FakeSource, REGTEST_BITS, genesis, mine, spend, started_node};
+        let mut blocks = vec![genesis()];
+        let sources = ["a", "b"].map(|n| FakeSource::honest(n, &blocks));
+        let (node, _) = started_node(&sources, &blocks).await;
+        node.get_block(blocks[0].block_hash()).await.unwrap();
+        let mut payment = spend(&blocks[0].txdata[0], 0, 1, 7);
+        let mut scripts = BTreeSet::new();
+        payment.output = (0_u32..1000)
+            .map(|i| {
+                let mut out = payment.output[0].clone();
+                out.script_pubkey = bitcoin::ScriptBuf::from_bytes(i.to_le_bytes().to_vec());
+                scripts.insert(sha256::Hash::hash(out.script_pubkey.as_bytes()).to_byte_array());
+                out
+            })
+            .collect();
+        let mut pins = Vec::new();
+        for &sh in &scripts {
+            pins.push(node.pin_history(sh));
+            node.scripthash_history(sh).await.unwrap();
+        }
+        blocks.push(mine(&blocks[0].header, 1, vec![payment], 3, REGTEST_BITS));
+        for s in &sources {
+            s.set_chain(&blocks);
+        }
+        node.tick().await;
+        let tip = blocks[1].block_hash();
+        node.get_block(tip).await.unwrap();
+        let changed = node
+            .refresh_history(tip, 1, Instant::now() + TTL, None)
+            .await
+            .unwrap();
+        assert_eq!(changed.into_iter().collect::<BTreeSet<_>>(), scripts);
+        let cache = lock(&node.history_cache);
+        assert_eq!(cache.outpoints.len(), 1000);
+        assert!(cache.remembered_bytes + cache.verified.bytes <= HISTORY_BYTES);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_position_learned_during_transaction_get_selects_the_block_witness() {

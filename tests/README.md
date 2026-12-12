@@ -606,7 +606,7 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_changed_cookie_path_is_left_for_reuse | If the path changes after the inode check, the replacement cookie survives. |
 | the_state_file_is_private_and_replaced_in_one_step | `state.bin` is written at 0600 through `state.bin.tmp` (a leftover is replaced) and swapped in whole |
 
-## src/esplora.rs: unit tests (9)
+## src/esplora.rs: unit tests (13)
 
 | Test | Checks |
 |---|---|
@@ -619,6 +619,10 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_block_list_with_anything_wrong_is_refused_whole | Unknown fields are ignored. Refused whole: `bits` as a float or as hex, a negative or 33-bit version, no nonce, a merkle root or id that isn't hex, a changed field, another block's id, heights going up, skipped, repeated or off by one, no parent above genesis, an empty list, not a list, a list not starting at the height asked for, more blocks than allowed |
 | the_block_list_is_asked_for_by_height_and_cut_to_what_we_want | A loopback server sees `GET /blocks/12`; a list of 10 is cut to the 4 asked for |
 | an_oversized_block_list_is_cut_off_at_its_own_limit | A loopback server streams a chunked list with no length: refused as too large, and reading stops within one 16 KiB chunk past 256 KiB, far below the 8 MiB allowed for a block |
+| the_mempool_ids_are_asked_for_at_the_txids_path | A loopback server sees `GET /mempool/txids HTTP/1.1` and the client parses both IDs in order. |
+| a_streamed_mempool_id_list_is_cut_off_at_256_kib | The client rejects a chunked ID list within one 16 KiB chunk past 256 KiB and the server stops sending early. |
+| an_oversized_mempool_id_list_is_cut_off_at_its_own_limit | An in-memory HTTP response containing an empty list padded to 256 KiB succeeds. One byte more is refused before the reader takes any body bytes. |
+| a_mempool_id_list_requires_distinct_64_digit_hex_strings | Accepts distinct txids and rejects a non-array, non-strings, wrong lengths, non-hex digits and duplicates even with different letter case. |
 
 ## header_walk.rs: ten headers a request for the walk below the checkpoint (19)
 Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or have no list. Every walked header is checked against the real chain. Each node also has a `witness` source that only vouches for the tip (`tip_only`), so the node counts as synced (the wallet walk waits for that) while the witness stays out of the walk and its counts.
@@ -761,7 +765,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | history_unverifiable_alarm_clears_on_the_listers_next_good_proof | A missing proof for a confirmed listing raises a warning. Empty lists, a timeout and a peer's valid proof preserve it. The lister's valid proof clears it. |
 | a_false_confirmation_costs_only_its_claimant_a_vote | An unproved chain nomination leaves two independent mempool nominations and their funded receipt intact. |
 | a_foreign_mempool_spend_is_rejected_before_status_or_parent_proofs | A foreign prevout establishes that the spend does not touch the address. Its lister is quarantined with zero status or proof reads. |
-| refresh_retries_the_front_subscription_then_yields_after_three_failed_tips | Records list request order across four tips. The broken subscription goes first three times, then the healthy one leads. |
+| refresh_retries_the_front_subscription_then_yields_after_three_failed_tips | On the first tip only script 7 needs lists and script 8 refreshes locally. The next two tips request 7 before 8. After three failures 8 goes first. |
 | two_complete_voters_abandon_an_in_flight_list_or_page | An admitted explorer stalls its mempool list or chain page for 120 seconds. Two current voters finish in under two seconds in both cases. |
 | an_over_budget_list_cannot_cancel_the_needed_second_voter | An empty list and 26 exclusive entries still need the slower index. Its overlapping page allows a quorum. |
 | a_full_block_authenticates_a_64_byte_payment_and_ages_its_omission | A full block proves a 64-byte receipt and starts its omission timer. Displacing the block prevents reuse for a standalone branch. |
@@ -790,6 +794,38 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | an_explorer_that_fails_its_own_old_header_vote_is_flagged | Below the checkpoint, one explorer proves a made-up payment in its own block, names that block in its listing, then times out on our vote for the block at that height. Failing to name the block its own proof is in gets it history-bad-proof and history-unverifiable. |
 | a_bluewallet_balance_batch_over_slow_explorers_gets_every_balance | Explorers take 600 ms a request. BlueWallet's 200-address balance batch gets "Batch limit exceeded", and the same requests sent one at a time (as BlueWallet does next) all get a balance, where the batch used to end in "busy" after 120 s. |
 | a_bluewallet_verbose_batch_never_leaves_an_item_without_a_fallback | No explorer will give a transaction's status. A BlueWallet verbose batch never gets an item error BlueWallet can't recover from: it gets "Batch limit exceeded", the confirmed transaction then comes one at a time with 4 confirmations, and the unknown one is an error BlueWallet's unbatched path leaves out. |
+
+## open_wallet.rs: shared block scans and mempool lists (25)
+
+The request counts start after the node follows the new tip and the fixture warms the verified regtest block cache.
+
+| Test | Checks |
+|---|---|
+| forty_scripts_and_five_quiet_blocks_cost_a_constant_per_block | With 39, 40 or 41 scripts and a different first requester on each of five blocks, each explorer serves one mempool ID list and two lists for the first requester. |
+| one_slow_explorer_cannot_hold_the_shared_pass | Two prompt voters finish the sample and a concurrent local answer in under two seconds while the third explorer stalls for 120 seconds. |
+| a_lookup_before_the_body_arrives_does_not_use_up_the_pass | With 2 or 40 scripts a cold lookup returns busy. Warming the same tip lets one sample and one poll cover a 700-sat payment. |
+| without_subscriptions_the_asking_script_is_the_sample | Only the second and third scripts are requested. The second gets the sole full lookup. |
+| a_new_wallet_keeps_shallow_reorg_recovery_beside_an_older_idle_one | Three height-9 baselines share one poll and sample after a fork at height 8 despite an idle height-2 baseline. |
+| concurrent_readers_share_the_poll_and_expired_answers_need_new_lists | Three simultaneous lookups share the poll. After 60 seconds a fresh address lookup finds a pending payment on the same tip. |
+| a_vouched_spend_of_a_newly_scanned_coin_needs_the_script_lists | A pending transaction spends a coin from the new block. Independent lists confirm the debit, its fee and the removal of the coin. |
+| a_paying_block_changes_the_status_without_asking_and_matches_a_full_lookup | A 700-sat payment changes the status without a list request for the paid script. History, status, balance and coins match a fresh node. |
+| a_same_block_spend_is_caught_in_block_order | Spending a new coin later in its block and an older coin leaves four history entries, zero balance and no coins, matching a fresh node. |
+| reorgs_of_one_and_three_blocks_rescan_and_a_deeper_one_falls_back | One- and three-block forks replace a 700-sat credit with 600 sats at height 10 locally. A seven-block fork needs a full lookup for the same answer. |
+| a_missing_block_body_never_gets_a_wrong_answer | A missing intermediate block returns busy without a block download. Warming the cache reveals the payment. |
+| an_old_gap_only_disqualifies_scripts_that_need_the_missing_block | Two newer baselines still share the scan when an older script needs a full lookup across a gap. |
+| a_locally_scanned_payment_still_obeys_the_external_parent_limit | A payment with 101 external parents goes through the full path and fails closed before any parent fetch. |
+| a_hidden_confirmed_payment_still_shows_and_the_sample_alarm_fires | The payment appears immediately. Sampling at three confirmations after ten minutes raises an omission warning only for the explorer that hid it. |
+| a_hundred_scripts_on_ten_connections_share_one_pass | Ten clients subscribe to ten scripts each. A payment to one script per client triggers every expected notification with three requests per explorer in all. |
+| a_thousand_script_wallet_stays_in_budget | Refreshing 1,000 scripts after a quiet block costs three requests per explorer with no transaction or block reads. |
+| a_small_wallet_does_not_pay_for_a_busy_mempool | Two scripts and 30 unrelated IDs cost two byte reads in total on the first block. The next block costs just four script requests per explorer. |
+| a_mempool_burst_is_worked_off_over_later_blocks | Four scripts check 60 unrelated IDs ten per block, keeping what is already checked. Block 6 completes the work and is answered locally; block 7 needs no byte reads. |
+| the_poll_counts_retries_and_skips_unaffordable_lists | Two scripts allow just one byte request across three explorers for a missing ID. Four explorers get no shared poll. |
+| a_timed_out_poll_keeps_the_bytes_already_checked | A timeout during the second byte fetch forces full lookups. The next block needs only the remaining transaction. |
+| checked_bytes_from_a_full_lookup_are_not_fetched_again | A full lookup checks a pending payment and its parent. The following poll and fresh address lists reuse both. |
+| mempool_ids_need_two_explorers_and_honest_bytes | A single vote costs no byte fetch. Two votes trigger fee and balance checks, and disappearance prompts a fresh lookup. A wrong txid costs its supplier a ban. Unreadable copies force full lookups without blame. |
+| an_oversized_or_broken_id_list_falls_back_to_the_old_path | Invalid lists cost no byte reads. For 51 vouched IDs with no bytes, each explorer is tried once for the first ID. Both cases require four full lookups. |
+| a_script_baselined_at_an_older_tip_is_rescanned_from_its_own_mark | A quiet script takes the sole sample. Two paid scripts with different baseline heights recover their earlier credits and a shared payment locally. Both histories match fresh lookups. |
+| a_cached_mempool_id_is_rechecked_for_a_new_script_without_refetching_it | A previously unrelated transaction pays a newly watched script. Two address lists are still required, and only its parent needs another byte request. |
 
 ## electrum_limits.rs: Electrum request size and time limits (12)
 
@@ -832,7 +868,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | a_full_line_never_reserves_more_than_the_cap | Reading a full line in 8,191-byte chunks plus a final 128 bytes keeps capacity at or below 1 MiB. |
 | large_frame_storage_is_released_before_the_next_read | Recycling a maximum-size frame leaves at most 64 KiB of buffer capacity |
 
-## src/node/history.rs: unit tests (21)
+## src/node/history.rs: unit tests (32)
 
 | Test | Checks |
 |---|---|
@@ -857,6 +893,17 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | cached_mined_transactions_need_admission_and_decode_off_the_async_workers | Reading a confirmed transaction out of a cached block takes an Electrum admission permit (busy when both are taken) and decodes the block on the blocking pool, so wallets can't occupy the async workers LND's RPCs need |
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
+| wallet_outpoints_follow_replacements_retention_and_eviction | Remembering the same credit twice counts its outpoints once. Removing it clears the scan mark. Removal and idle eviction both release the index entries and their byte charge. |
+| a_refused_credit_invalidates_the_scan_mark | A full history budget refuses a new credit with busy, leaves no indexed outputs and clears the script’s scan mark. |
+| an_unreadable_cached_body_prevents_fast_answers_without_blame | An unreadable cached tip makes all three lookups return busy with no new alarm or block download. |
+| a_sample_proving_a_missing_old_credit_raises_a_critical_alarm | Both lists omitted an older payment from the baseline. Proving it on the next sample restores the coin, raises a critical `history-scan-missed` alarm and clears the baseline. |
+| a_tip_change_during_the_shared_poll_cannot_publish_a_stale_scan | While the shared poll waits, a new block arrives. The interrupted lookup fails and leaves no result or scan mark for the stale tip. |
+| a_poll_timeout_releases_the_gate_and_keeps_the_scan | With one of two voters stalled, the gate opens after 20 seconds or the caller’s shorter five-second wait. The pass reports the confirmed payment without publishing a pool. |
+| a_dropped_poll_retries_the_scan_without_polling_twice | Cancelling a pass in flight leaves the local scan retryable. Both explorers receive only one ID request and no pool is published. |
+| idle_histories_cannot_wipe_subscribed_fast_answers | A sample and 99 other subscriptions refresh for three requests per explorer even with 4,901 idle histories. |
+| pending_arrivals_and_departures_are_reported_by_the_pass | Quiet blocks report the paid script when a vouched pending transaction appears and when it disappears. |
+| an_idle_script_cannot_rewind_using_a_different_forks_ring | After a seven-block reorg only one script refreshes. The idle script loses its mark and looks up its history in full on the next block. |
+| one_pass_indexes_a_thousand_credits_within_the_history_budget | One transaction pays 1,000 pinned scripts. The pass reports all of them, indexes 1,000 outpoints and keeps verified and remembered bytes within 64 MiB. |
 
 ## src/zmq/tests.rs: publisher and RPC (21)
 
@@ -890,4 +937,4 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 760 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 800 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

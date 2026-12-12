@@ -166,6 +166,9 @@ pub struct FakeState {
     pub chain_pages: ChainPages,
     pub mempool_lists: HashMap<[u8; 32], Result<Vec<HistoryItem>, SourceError>>,
     pub mempool: HashMap<Txid, Transaction>,
+    pub mempool_txids_calls: usize,
+    /// Override the shared list independently of the available transaction bytes.
+    pub mempool_ids: Option<Result<Vec<Txid>, SourceError>>,
     /// Serve these transaction bytes independently of the block and its proof.
     pub raw_tx_override: Option<Transaction>,
     /// Lie: answer every status as confirmed in this block, known or not.
@@ -368,6 +371,17 @@ impl Source for FakeSource {
             order.push(sh);
         }
         state.mempool_lists.get(&sh).cloned().unwrap_or(Ok(vec![]))
+    }
+
+    async fn mempool_txids(&self) -> Result<Vec<Txid>, SourceError> {
+        self.with(|s| s.mempool_txids_calls += 1);
+        let state = self.guard().await?;
+        if let Some(reply) = &state.mempool_ids {
+            return reply.clone();
+        }
+        let mut ids: Vec<_> = state.mempool.keys().copied().collect();
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     async fn tip_hash(&self) -> Result<BlockHash, SourceError> {

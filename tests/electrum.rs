@@ -3221,7 +3221,9 @@ async fn refresh_retries_the_front_subscription_then_yields_after_three_failed_t
             .insert(script_hash(7), Err(SourceError::NotFound));
         s.list_order = Some(vec![]);
     });
-    for first in [7, 7, 7, 8] {
+    // The first sample fails for 7 while 8 refreshes locally. The failed
+    // script must retry in full, leaving 8 as the only remaining sample.
+    for expected in [vec![7], vec![7, 8], vec![7, 8], vec![8, 7]] {
         extend(&mut blocks, 1, 8);
         for source in &sources {
             source.set_chain(&blocks);
@@ -3231,13 +3233,17 @@ async fn refresh_retries_the_front_subscription_then_yields_after_three_failed_t
         assert_eq!(client.line().await.unwrap()["params"][0], wire_hash(8));
         for _ in 0..20 {
             tokio::task::yield_now().await;
-            if sources[0].with(|s| s.list_order.as_ref().unwrap().len()) == 2 {
+            if sources[0].with(|s| s.list_order.as_ref().unwrap().len()) == expected.len() {
                 break;
             }
             tokio::time::advance(Duration::from_millis(250)).await;
         }
         let order = sources[0].with(|s| std::mem::take(s.list_order.as_mut().unwrap()));
-        assert_eq!(order, [script_hash(first), script_hash(15 - first)]);
+        assert_eq!(
+            order,
+            expected.into_iter().map(script_hash).collect::<Vec<_>>()
+        );
+        assert_eq!(sources[0].with(|s| s.mempool_txids_calls), 1);
     }
 }
 

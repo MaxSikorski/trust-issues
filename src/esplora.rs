@@ -19,7 +19,8 @@ use serde::Deserialize;
 
 use crate::config::{Route, SourceSpec};
 use crate::source::{
-    FeeMap, HistoryItem, MerkleProof, Outspend, Source, SourceError, TxStatus, clean_text,
+    FeeMap, HistoryItem, MAX_MEMPOOL_TXIDS_BODY, MerkleProof, Outspend, Source, SourceError,
+    TxStatus, clean_text,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(90);
@@ -610,19 +611,17 @@ mod tests {
         assert_eq!(line, "GET /blocks/12 HTTP/1.1");
     }
 
-    /// A list is a few kilobytes: a streamed answer stops being read soon
-    /// after 256 KiB, far below the 8 MiB allowed for a block.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_oversized_block_list_is_cut_off_at_its_own_limit() {
+    const LIST_CHUNK: usize = 16 * 1024;
+
+    fn oversized_list() -> (String, std::thread::JoinHandle<(String, usize)>) {
         use std::io::Write;
-        const CHUNK: usize = 16 * 1024;
-        let (url, server) = answer_once(|s| {
+        answer_once(|s| {
             let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
             if s.write_all(head.as_bytes()).is_err() {
                 return 0;
             }
-            let chunk = vec![b' '; CHUNK];
-            let size = format!("{CHUNK:x}\r\n");
+            let chunk = vec![b' '; LIST_CHUNK];
+            let size = format!("{LIST_CHUNK:x}\r\n");
             let mut sent = 0;
             while sent < 32 * 1024 * 1024 {
                 let ok = s.write_all(size.as_bytes()).is_ok()
@@ -631,11 +630,18 @@ mod tests {
                 if !ok {
                     break;
                 }
-                sent += CHUNK;
+                sent += LIST_CHUNK;
             }
             let _ = s.write_all(b"0\r\n\r\n");
             sent
-        });
+        })
+    }
+
+    /// A list is a few kilobytes: a streamed answer stops being read soon
+    /// after 256 KiB, far below the 8 MiB allowed for a block.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_block_list_is_cut_off_at_its_own_limit() {
+        let (url, server) = oversized_list();
         let source = loopback(url);
         let res = source.headers_down_from(12, 10).await;
         assert!(
@@ -644,12 +650,111 @@ mod tests {
         );
         let taken = source.body_bytes.load(Ordering::Relaxed) as usize;
         assert!(taken > MAX_BLOCKS_BODY, "took {taken} bytes");
-        assert!(taken <= MAX_BLOCKS_BODY + CHUNK, "took {taken} bytes");
+        assert!(taken <= MAX_BLOCKS_BODY + LIST_CHUNK, "took {taken} bytes");
         drop(source);
         let (_, sent) = tokio::task::spawn_blocking(move || server.join().unwrap())
             .await
             .unwrap();
         assert!(sent < 32 * 1024 * 1024, "server sent {sent} bytes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mempool_ids_are_asked_for_at_the_txids_path() {
+        use std::io::Write;
+        let ids = [
+            Txid::from_byte_array([2; 32]),
+            Txid::from_byte_array([1; 32]),
+        ];
+        let body = serde_json::to_vec(&ids.map(|id| id.to_string())).unwrap();
+        let (url, server) = answer_once(move |s| {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(&body).unwrap();
+            body.len()
+        });
+        let got = loopback(url).mempool_txids().await.unwrap();
+        assert_eq!(got, ids);
+        let (line, _) = tokio::task::spawn_blocking(move || server.join().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(line, "GET /mempool/txids HTTP/1.1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_streamed_mempool_id_list_is_cut_off_at_256_kib() {
+        let (url, server) = oversized_list();
+        let source = loopback(url);
+        let res = source.mempool_txids().await;
+        assert!(matches!(
+            res,
+            Err(SourceError::Invalid(why)) if why.contains("too large")
+        ));
+        let taken = source.body_bytes.load(Ordering::Relaxed) as usize;
+        let limit = 256 * 1024;
+        assert!(taken > limit, "took {taken} bytes");
+        assert!(taken <= limit + LIST_CHUNK, "took {taken} bytes");
+        drop(source);
+        let (_, sent) = tokio::task::spawn_blocking(move || server.join().unwrap())
+            .await
+            .unwrap();
+        assert!(sent < 8 * 1024 * 1024, "server sent {sent} bytes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_mempool_id_list_is_cut_off_at_its_own_limit() {
+        // An empty list with trailing whitespace is valid even one byte over
+        // the cap. Only the length check can reject the second response.
+        let response = |len| {
+            let mut body = b"[]".to_vec();
+            body.resize(len, b' ');
+            axum::http::Response::new(body).into()
+        };
+        let taken = AtomicU64::new(0);
+        let read = |len| {
+            read_body_counted(
+                response(len),
+                &taken,
+                None,
+                MAX_MEMPOOL_TXIDS_BODY,
+                http_error,
+            )
+        };
+        let limit = 256 * 1024;
+        let bytes = read(limit).await.unwrap();
+        assert!(parse_mempool_txids(&bytes).unwrap().is_empty());
+        assert_eq!(taken.load(Ordering::Relaxed) as usize, limit);
+        assert!(matches!(
+            read(limit + 1).await,
+            Err(SourceError::Invalid(why)) if why.contains("too large")
+        ));
+        assert_eq!(taken.load(Ordering::Relaxed) as usize, limit);
+    }
+
+    #[test]
+    fn a_mempool_id_list_requires_distinct_64_digit_hex_strings() {
+        use serde_json::json;
+        let id = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let parse = |list| parse_mempool_txids(&serde_json::to_vec(&list).unwrap());
+        assert_eq!(
+            parse(json!([id, other])).unwrap(),
+            [id.parse::<Txid>().unwrap(), other.parse::<Txid>().unwrap()]
+        );
+        for list in [
+            json!({}),
+            json!([id, id]),
+            json!([id, id.to_ascii_uppercase()]),
+            json!([id, "ab".repeat(31)]),
+            json!([id, "ab".repeat(33)]),
+            json!([id, "gg".repeat(32)]),
+            json!([id, 42]),
+            json!([id, null]),
+        ] {
+            assert!(matches!(parse(list), Err(SourceError::Invalid(_))));
+        }
     }
 }
 
@@ -664,6 +769,21 @@ struct StatusJson {
     confirmed: bool,
     block_height: Option<u32>,
     block_hash: Option<String>,
+}
+
+fn parse_mempool_txids(bytes: &[u8]) -> Result<Vec<Txid>, SourceError> {
+    let invalid = || SourceError::Invalid("invalid mempool transaction list".into());
+    let rows: Vec<String> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let mut seen = std::collections::HashSet::new();
+    rows.into_iter()
+        .map(|row| {
+            let id = row.parse::<Txid>().map_err(|_| invalid())?;
+            if !seen.insert(id) {
+                return Err(invalid());
+            }
+            Ok(id)
+        })
+        .collect()
 }
 
 fn parse_history(bytes: &[u8], chain: bool) -> Result<Vec<HistoryItem>, SourceError> {
@@ -807,6 +927,13 @@ impl Source for EsploraSource {
     async fn scripthash_mempool_txs(&self, sh: [u8; 32]) -> Result<Vec<HistoryItem>, SourceError> {
         let path = format!("/scripthash/{}/txs/mempool", sh.as_hex());
         parse_history(&self.get_bytes(&path, None).await?, false)
+    }
+
+    async fn mempool_txids(&self) -> Result<Vec<Txid>, SourceError> {
+        let bytes = self
+            .get_bytes_up_to("/mempool/txids", None, MAX_MEMPOOL_TXIDS_BODY)
+            .await?;
+        parse_mempool_txids(&bytes)
     }
 
     async fn tip_hash(&self) -> Result<BlockHash, SourceError> {

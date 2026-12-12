@@ -580,12 +580,11 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (134)
+## electrum.rs: the Electrum TCP protocol (133)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
 | batches_preserve_request_styles_ids_and_notifications | Mixed 1.0 and 2.0 responses retain their IDs, a notification gets no reply, 100 requests succeed and 101 get an error |
-| line_limit_accepts_512_kib_and_closes_on_the_next_byte | A full 512 KiB frame succeeds, and an overlong frame closes the stream before a newline arrives |
 | features_banner_and_static_methods_describe_this_node | Regtest genesis, protocol and server versions, source count, sync status, relay fee, fee histogram and peers |
 | header_subscriber_receives_the_new_proven_tip_on_an_idle_socket | The initial tip and the notification both match generated headers, and a partially received ping survives the tip change |
 | single_headers_cross_check_old_heights_and_refuse_checkpoint_proofs | Local and cross-checked old headers, a missing vote, an old range, and both checkpoint proof refusals |
@@ -718,11 +717,37 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | a_bluewallet_balance_batch_over_slow_explorers_gets_every_balance | Explorers take 600 ms a request. BlueWallet's 200-address balance batch gets "Batch limit exceeded", and the same requests sent one at a time (as BlueWallet does next) all get a balance, where the batch used to end in "busy" after 120 s. |
 | a_bluewallet_verbose_batch_never_leaves_an_item_without_a_fallback | No explorer will give a transaction's status. A BlueWallet verbose batch never gets an item error BlueWallet can't recover from: it gets "Batch limit exceeded", the confirmed transaction then comes one at a time with 4 confirmations, and the unknown one is an error BlueWallet's unbatched path leaves out. |
 
-## src/electrum.rs: unit tests (2)
+## electrum_limits.rs: Electrum request size and time limits (12)
+
+| Test | Checks |
+|---|---|
+| a_synthetic_witness_v2_output_transaction_near_the_standard_weight_limit_is_broadcast_and_read_back | A synthetic transaction just under 400,000 weight units has a witness-v2 output and 5,777-byte witness items. It is not a valid spend. Both honest explorers receive it and the read-back matches byte for byte. |
+| an_explorer_can_swap_the_witness_of_an_unconfirmed_read_back | Records a known limit. An explorer can change one witness byte, keeping the txid but changing the wtxid, and the node returns the altered transaction. |
+| a_line_of_many_tiny_values_is_refused_before_parsing | A ping with 149,000 tiny objects fits the byte limit but gets one -32600 complexity error. The next ping succeeds on the same connection. |
+| a_line_at_the_value_limit_is_still_answered | A ping at 8,192 structural bytes succeeds. One more scalar or an enclosing batch exceeds the limit. Punctuation in strings is ignored and a refusal leaves the idle deadline unchanged. |
+| a_raw_value_string_cannot_hide_an_over_limit_array | A ping with 8,193 scalars hidden in a string under an escaped private RawValue key gets a -32700 parse error. |
+| a_line_exactly_at_the_cap_is_parsed | A ping padded to 1,048,576 bytes before the newline succeeds. |
+| a_line_one_byte_over_the_cap_gets_one_error_then_the_close | One byte over the cap gets a single JSON-RPC error with a null ID and code -32600. The connection closes without answering the next ping. |
+| an_endless_line_is_cut_off_at_the_cap_not_read_to_the_end | With no newline, the server reads at most 4 KiB past the cap and the writer sends at most 8 KiB past it. The error and close arrive before the frame timer expires. |
+| the_cap_is_per_line_not_per_connection | Three 600 KiB pings succeed on one connection before an oversized line gets the error and a close. |
+| an_oversized_batch_gets_the_same_single_error | An oversized batch gets one error object and the connection closes. |
+| a_slow_upload_is_cut_off_at_30_seconds_with_no_reply | Records a known limit we want to fix. A broadcast still arriving 30 seconds after its first byte is dropped without a reply or relay even with steady progress every 10 seconds. It succeeds with a 29-second pause. |
+| a_client_that_never_reads_cannot_hold_a_connection_open | The first 64 bytes of the size error reach the unread buffer before the original 30 seconds expire. An ordinary blocked reply returns a timeout. Both release the last slot for the peer. |
+
+## electrum_parse_memory.rs: peak allocation per request (1)
+
+| Test | Checks |
+|---|---|
+| a_request_line_cannot_cost_more_than_16_mib_to_parse | Peak live allocation rises by less than 4 MiB when refusing 149,000 small objects and less than 16 MiB when answering a 1 MiB ping with 4,094 small objects at the value limit. |
+
+## src/electrum.rs: unit tests (5)
 
 | Test | Checks |
 |---|---|
 | p2wpkh_scripthash_reverses_the_electrum_wire_bytes_once | Compares a fixed P2WPKH script digest with its reversed Electrum hex and rejects malformed lengths and characters |
+| the_value_limit_counts_openers_and_commas | Accepts exactly 8,192 opening delimiters and commas in total and refuses one more. |
+| the_value_limit_ignores_structure_inside_escaped_strings | Skips punctuation after an escaped quote and counts structure after a string ending in an escaped backslash. |
+| a_full_line_never_reserves_more_than_the_cap | Reading a full line in 8,191-byte chunks plus a final 128 bytes keeps capacity at or below 1 MiB. |
 | large_frame_storage_is_released_before_the_next_read | Recycling a maximum-size frame leaves at most 64 KiB of buffer capacity |
 
 ## src/node/history.rs: unit tests (21)
@@ -776,6 +801,6 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 
 | Test | Checks |
 |---|---|
-| a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
+| a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 670 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 685 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

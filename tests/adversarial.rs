@@ -1901,6 +1901,27 @@ async fn finding_a_transaction_in_a_verified_block_clears_its_refusal() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_body_confirmation_clears_our_broadcast_refusal_before_the_first_check() {
+    let (blocks, funding) = chain_with_funding();
+    let txid = funding.compute_txid();
+    let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    for source in &sources {
+        source.with(|s| s.raw_tx_bytes.insert(txid, vec![1, 2, 3]));
+    }
+    let (node, _) = started_node(&sources, &blocks).await;
+    assert!(node.get_raw_tx(txid).await.is_err());
+    assert!(has_alarm(&node, "undecodable-tx"));
+    node.broadcast(&tx_hex(&funding)).await.unwrap();
+    assert!(has_alarm(&node, "undecodable-tx"));
+
+    // A transaction lookup would clear the refusal itself. Only fetch the block.
+    node.get_block(blocks[2].block_hash()).await.unwrap();
+    assert!(node.our_mempool().is_empty());
+    assert!(!has_alarm(&node, "undecodable-tx"));
+    assert!(!has_alarm(&node, "source-bad:"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn serving_our_pending_broadcast_clears_its_transaction_refusal() {
     let blocks = build_chain(3, 1);
     let tx = spend(&blocks[1].txdata[0], 0, 4000, 8);

@@ -242,7 +242,7 @@ const ALREADY_CONFIRMED_MESSAGE: &str = "Transaction outputs already in utxo set
 
 /// Alarms shown on /status but kept out of the RPC `warnings` field that LND and
 /// Core Lightning read: notes that are on much of the time on a healthy node.
-pub const STATUS_ONLY_ALARMS: &[&str] = &["fee-two-sources"];
+pub const STATUS_ONLY_ALARMS: &[&str] = &["fee-two-sources", "fee-ceiling"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AlarmLevel {
@@ -4798,6 +4798,15 @@ impl Node {
     }
 
     fn update_fee_warnings(&self, now: u64) {
+        fn figure(value: f64) -> String {
+            // A finite quote can still print hundreds of digits.
+            if value >= 1e15 {
+                format!("{value:.1e}").replace(".0e", "e")
+            } else {
+                format!("{value:.1}").trim_end_matches(".0").to_owned()
+            }
+        }
+
         let (_, maps) = self.fee_maps(now);
         let band = self.fee_band(&self.read_chain(), now);
         let targets: Vec<_> = (1..=fees::URGENT_TARGET)
@@ -4811,32 +4820,44 @@ impl Node {
         let alone = urgent().find(|(_, d)| d.quotes == 1).map(|(t, _)| {
             format!("only one source has a recent fee estimate for {t} blocks; it can't be cross-checked")
         });
-        let message = |t: u16, d: &fees::Decision| {
+        let band_rule = |d: &fees::Decision| {
             let band_detail = band.p75.map_or_else(
                 || "no fee band yet, so the 50 sat/vB policy floor".into(),
-                |p| format!("fee band P75 {p:.1} sat/vB"),
+                |p| format!("fee band P75 {} sat/vB", figure(p)),
             );
-            let rule = if d.quotes == 2 {
-                format!(
-                    " (two-source rule would serve {}, {band_detail})",
-                    d.proposed.unwrap()
-                )
-            } else {
-                String::new()
-            };
             format!(
-                "sources' fee estimates differ by more than 2x for {t} blocks: lowest {:?}, highest {:?} sat/vB from {} sources; serving {}{rule}",
-                d.low.unwrap(),
-                d.high.unwrap(),
-                d.quotes,
-                d.served.unwrap(),
+                " (band cap would serve {}, {band_detail})",
+                figure(d.proposed.unwrap())
             )
         };
         // Only the time-critical targets, as before: slow targets often differ
         // by 2x between explorers and that isn't worth a warning.
-        let split = urgent()
-            .find(|(_, d)| d.disagreement())
-            .map(|(t, d)| message(*t, d));
+        let split = urgent().find(|(_, d)| d.disagreement()).map(|(t, d)| {
+            let rule = if d.quotes == 2 || d.proposed != d.served {
+                band_rule(d)
+            } else {
+                String::new()
+            };
+            format!(
+                "sources' fee estimates differ by more than 2x for {t} blocks: lowest {}, highest {} sat/vB from {} sources; serving {}{rule}",
+                figure(d.low.unwrap().max(fees::FLOOR_SAT_VB)),
+                figure(d.high.unwrap().max(fees::FLOOR_SAT_VB)),
+                d.quotes,
+                figure(d.served.unwrap()),
+            )
+        });
+        let ceiling = urgent().find(|(_, d)| d.at_ceiling >= 2).map(|(t, d)| {
+            let rule = band_rule(d);
+            format!(
+                "{} of {} sources quote at or above the {} sat/vB ceiling for {t} blocks: lowest {}, highest {} sat/vB; serving {}{rule}",
+                d.at_ceiling,
+                d.quotes,
+                figure(self.settings.fee_ceiling_sat_vb),
+                figure(d.low.unwrap().max(fees::FLOOR_SAT_VB)),
+                figure(d.high.unwrap().max(fees::FLOOR_SAT_VB)),
+                figure(d.served.unwrap()),
+            )
+        });
         let two_sources = (!two.is_empty()).then(|| {
             format!(
                 "exactly two fee quotes contribute for targets {}",
@@ -4848,6 +4869,7 @@ impl Node {
             ("fee-two-sources", two_sources),
             ("fee-single-source", alone),
             ("fee-disagreement", split),
+            ("fee-ceiling", ceiling),
         ] {
             if let Some(message) = message {
                 if let Some(alarm) = alarms.get_mut(code) {
@@ -6866,10 +6888,6 @@ impl Node {
             .into_iter()
             .map(|t| (t, self.fee_decision(&maps, t, band.p75)))
             .collect();
-        let targets: BTreeMap<_, _> = [1, 2, 3, 6, 12]
-            .into_iter()
-            .map(|t| (t, &decisions[&t]))
-            .collect();
         let counts = json!({"positive":band.positive,"zero":band.zero,"empty":band.empty,"missing":band.missing,"unsummarized":band.unsummarized});
         let alarms: Vec<Value> = self
             .status_alarms()
@@ -6892,7 +6910,7 @@ impl Node {
             "fee_band": band.p75.map(|p75| json!({"p25":band.p25,"p75":p75,"counts":counts})),
             "fee_band_reason":band.reason,
             "fee_band_counts":counts,
-            "fee_targets":targets,
+            "fee_targets":decisions,
             "fee_estimates_sat_vb": {
                 "2": decisions[&2].served,
                 "6": decisions[&6].served,

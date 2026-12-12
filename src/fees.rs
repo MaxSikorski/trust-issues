@@ -12,9 +12,9 @@
 //!
 //! With only two sources there's no way to tell which one is wrong, so we pay
 //! the higher one, as before: an underpaid justice transaction can lose the
-//! channel, while an overpaid one is limited by the ceiling. [`decision`] also
-//! works out a capped two-source figure (`proposed`), shown on /status only:
-//! it is never served.
+//! channel, while an overpaid one is limited by the ceiling. For any number
+//! of sources, [`decision`] also shows a band-capped figure (`proposed`) on
+//! /status. It is never served.
 
 use crate::source::FeeMap;
 
@@ -69,6 +69,9 @@ fn aggregate_sorted(quotes: &[f64], target: u16, ceiling: f64) -> Option<f64> {
 #[derive(Debug, serde::Serialize)]
 pub struct Decision {
     pub quotes: usize,
+    /// Valid quotes at or above the configured ceiling, for the alarm only.
+    #[serde(skip)]
+    pub at_ceiling: usize,
     pub low: Option<f64>,
     pub high: Option<f64>,
     pub served: Option<f64>,
@@ -91,22 +94,19 @@ fn too_far_apart((low, high): (f64, f64)) -> bool {
 pub fn decision(values: &[f64], target: u16, ceiling: f64, p75: Option<f64>) -> Decision {
     let v = sorted_quotes(values);
     let served = aggregate_sorted(&v, target, ceiling);
-    let proposed = match v.as_slice() {
-        [low, high] if high / low > DISAGREEMENT_RATIO => {
-            let limit = p75.map_or(50., |p| (2. * p).clamp(50., 100.));
-            // Never below the lower quote: a liar quoting high mustn't drag an
-            // honest quote down.
-            Some(
-                high.min(limit)
-                    .max(*low)
-                    .clamp(FLOOR_SAT_VB, ceiling.max(FLOOR_SAT_VB)),
-            )
-        }
-        _ => served,
-    };
+    let low = v.first().copied();
+    let proposed = served.zip(low).map(|(served, low)| {
+        let multiplier = if target <= URGENT_TARGET { 2. } else { 1. };
+        let cap = (multiplier * p75.unwrap_or_default()).max(50.);
+        // The band must never pull the estimate below the lowest quote.
+        served
+            .min(cap.max(low))
+            .clamp(FLOOR_SAT_VB, ceiling.max(FLOOR_SAT_VB))
+    });
     Decision {
         quotes: v.len(),
-        low: v.first().copied(),
+        at_ceiling: v.iter().filter(|&&q| q >= ceiling).count(),
+        low,
         high: v.last().copied(),
         served,
         proposed,

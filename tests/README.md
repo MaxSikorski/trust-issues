@@ -198,20 +198,26 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | quotes_below_the_floor_alone_are_not_a_disagreement | Quotes are compared after the 1 sat/vB floor, as served: 0.25 against 1 and 0.1 against 2 aren't a disagreement; 0.25 against 3 and 0.5 against 2.5 still are |
 | spare_tokens_preserve_the_reserve_and_never_book_future_slots | An idle one-token bucket at 0.25 req/s serves Electrum again after four seconds, and a bucket below 0.25 req/s never serves Electrum. In a two-token bucket, spare admissions preserve one ordinary token and leave tickets and refunds intact |
 
-## fee_coverage.rs: fee coverage and warnings (10)
+## fee_coverage.rs: fee coverage and warnings (16)
 
 | Test | Checks |
 |---|---|
-| proposed_rule_handles_splits_and_preserves_other_source_counts | Two-source splits in either order, exactly 2× and just over, P75 raising the limit, never below the lower quote (60 vs 121 proposes 60), and the ceiling across urgent and ordinary targets. Invalid, absent, single and larger sets retain the existing estimate. |
+| served_fees_never_depend_on_the_band | Served fees match the original aggregate across seven targets, four band settings and zero to four valid quotes, including invalid inputs and a quote of 1e300. |
+| proposed_caps_every_target_and_source_count | The cap uses twice P75 through six blocks and P75 thereafter, with a minimum of 50 even without a band. Covers both quote orders, exactly 2× and just over, the lowest quote, the relay floor, the ceiling and proposals never exceeding served fees. |
 | claimed_fee_observations_use_the_subsidy_and_full_weight | Both halving intervals (and mainnet/testnet without a panic), late shifts, multiple outputs including a witness commitment, money-range and overflow checks, fractional rates and an underclaim. |
 | fee_band_requires_recent_positive_observations | Empty, missing, zero and positive samples, nearest-rank quartiles with an outlier, six-observation minimum, future timestamps and both age boundaries. |
 | two_source_status_shows_the_proposal_while_rpc_serves_the_existing_fee | Authenticated status and fee RPC with a hand-set clock. At exactly 15 minutes the third quote counts. One second later two quotes serve 1,000 with a proposal of 50. Recovery clears the coverage warning. The two-source note stays out of getblockchaininfo `warnings`; the disagreement stays in. |
+| status_shows_proposals_for_six_targets_while_rpc_serves_the_ceiling | Six proposals follow P75 from verified bodies and fall to 50 when the tip expires. Status and fee RPCs keep serving 1,000 sat/vB, and reading status leaves the ceiling warning alone. |
+| the_ceiling_alarm_needs_two_quotes_at_the_ceiling_and_is_status_only | Two valid quotes at or above the ceiling trigger a status warning for the first urgent target. Its start time survives updates. A lower or stale quote clears it. Checks all three RPC warning fields and the fallback when only a 144-block quote exists. |
+| agreement_at_the_configured_fee_ceiling_is_status_only | When both sources quote the configured ceiling of 12 sat/vB, the node serves and proposes 12 without disagreement. All three RPC warning fields are empty. The ceiling alarm clears when one source quotes 11.9. |
+| fee_warning_text_is_rounded_to_one_decimal | Both alarms and the RPC disagreement warning show a proposal of 74.7 and P75 of 37.3, preserve 999999999999999.5, omit trailing zeros and stay under 400 characters even with a quote of 1e300. |
 | status_keeps_fee_warnings_until_the_next_poll | Downloading verified bodies changes the displayed fee band. Status and RPC warnings keep their previous message until the next poll, which updates it and preserves its original since time. |
 | a_verified_body_without_a_fee_summary_is_not_missing | A verified body with an out-of-range coinbase changes the count from missing to unsummarized and supplies no fee observation. |
 | fee_sampling_has_the_same_request_budget_with_and_without_a_band | Positive and zero-claim chains match the original per-explorer call counts through poll, historical and repeated getblock, fee RPCs, status reads, a 429 and restore. Only twelve heights count. |
 | only_verified_bodies_on_the_current_best_branch_contribute | A verified losing branch leaves the band intact. Tip expiry or a winning fork drops the proposal from 80 to 50, and the new branch contributes its previously cached bodies. |
 | a_split_only_at_long_targets_raises_no_disagreement_alarm | Explorers agree for the next block and differ 9x at 144 blocks: no fee-disagreement alarm (urgent targets only, as before). |
 | quotes_below_the_relay_floor_dont_raise_a_disagreement | One explorer quotes 0.25 sat/vB (Core's newer 0.1 relay minimum), two quote 1: the node serves 1 and raises no fee-disagreement alarm. |
+| fee_disagreement_shows_quotes_after_the_relay_floor | With quotes of 0.04, 3 and 3 sat/vB, the disagreement warning shows a low of 1 and a high of 3 on /status and in getblockchaininfo. |
 
 ## config_rules.rs: safety rails (19)
 | Test | Checks |
@@ -872,4 +878,4 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 742 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 748 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

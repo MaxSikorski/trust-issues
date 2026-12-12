@@ -5693,11 +5693,14 @@ impl Node {
         (chain.tip_hash(), chain.tip_height())
     }
 
-    /// An "unspent", "unconfirmed" or "not found" vote needs a source that
-    /// showed us this exact tip before we asked. A poll while we wait can't
-    /// qualify an earlier answer. Even a same-height fork can miss a spend.
+    /// The explorer's last successful poll put this exact tip on our chain at
+    /// this height. A same-height fork can miss a spend, so the hash must
+    /// match too.
     fn at_tip(&self, st: &SourceState, stamp: (BlockHash, u32)) -> bool {
-        st.usable(self.now()) && st.follows_us && st.traced_tip == Some(stamp.0)
+        st.usable(self.now())
+            && st.follows_us
+            && st.traced_tip == Some(stamp.0)
+            && st.tip_height == Some(stamp.1)
     }
 
     fn vote_state(&self, i: usize, stamp: (BlockHash, u32)) -> (bool, u64) {

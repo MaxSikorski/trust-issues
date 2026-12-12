@@ -6189,3 +6189,35 @@ async fn a_not_found_cast_while_banned_does_not_count_after_the_ban_expires() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_explorer_paused_while_its_outspend_is_in_flight_makes_gettxout_unsure() {
+    let (blocks, funding) = chain_with_funding();
+    let sources = ["a", "b", "c"].map(|name| FakeSource::honest(name, &blocks));
+    let [a, b, c] = &sources;
+    let (node, _) = started_node(&sources, &blocks).await;
+    c.with(|s| s.request_delay = Some(Duration::from_secs(10)));
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    let pause = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for source in [a, b] {
+            assert_eq!(source.with(|s| s.outspend_calls), 1);
+        }
+        assert_eq!(c.with(|s| s.outspend_calls), 0);
+        let (_, v) = rpc(&node, "pausesource", json!(["c"])).await;
+        assert!(v["error"].is_null());
+    };
+    // C was at our tip when we asked and its answer is thrown away by the
+    // pause: it might have known of a spend, so this one call is unsure.
+    let ((status, v), ()) = tokio::join!(rpc(&node, "gettxout", params.clone()), pause);
+    assert_eq!(c.with(|s| s.outspend_calls), 1);
+    assert_eq!(status, 200);
+    assert!(v["error"].is_null());
+    assert_eq!(v.get("result"), Some(&Value::Null));
+
+    // The next call doesn't ask the paused explorer, and A and B agree.
+    let (_, v) = rpc(&node, "gettxout", params).await;
+    assert!(v["error"].is_null());
+    assert_eq!(v["result"]["value"], 0.01);
+    assert_eq!(c.with(|s| s.outspend_calls), 1);
+}

@@ -345,7 +345,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | finding_a_transaction_in_a_verified_block_clears_its_refusal | A broadcast follow-up finds the transaction in a verified block and clears the warning without a new tip or a ban. |
 | serving_our_pending_broadcast_clears_its_transaction_refusal | Both plain and verbose lookups clear the warning when they serve our own verified broadcast. |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (179)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (180)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -527,6 +527,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | an_unspent_voter_that_cools_off_during_the_funding_lookup_does_not_count | A tip poll rate-limits one of two voters. Even with proof of the funding tx, `gettxout` gives null |
 | an_unspent_vote_does_not_revive_when_the_voter_returns_to_our_tip | Two unspent voters leave our tip and return before the last reply. Our tip still spends the coin and `gettxout` gives null |
 | a_not_found_cast_while_banned_does_not_count_after_the_ban_expires | An explorer at our tip says "not found" while banned. Even if its ban expires before the last reply, plain and verbose `getrawtransaction` give -1 |
+| an_explorer_paused_while_its_outspend_is_in_flight_makes_gettxout_unsure | An explorer at our tip is paused while its outspend answer is on the way. That `gettxout` gives null, and the next one answers from the other two |
 
 ## big_limits.rs: large witnesses, blocks and RPC bodies (23)
 
@@ -937,4 +938,4 @@ The request counts start after the node follows the new tip and the fixture warm
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 800 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 801 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

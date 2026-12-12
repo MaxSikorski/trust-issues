@@ -1348,6 +1348,883 @@ async fn too_few_sources_seeing_a_broadcast_raises_a_critical_alarm() {
     assert!(has_alarm(&node, "broadcast-not-seen"));
 }
 
+impl RelayPair {
+    fn transaction_calls(&self) -> [[usize; 4]; 2] {
+        [&self.a, &self.b].map(|source| {
+            source.with(|s| {
+                [
+                    s.status_calls,
+                    s.merkle_calls,
+                    s.raw_tx_calls,
+                    s.received.len(),
+                ]
+            })
+        })
+    }
+
+    fn block_calls(&self) -> usize {
+        self.a.with(|s| s.raw_block_calls) + self.b.with(|s| s.raw_block_calls)
+    }
+
+    async fn poll_chain(&self, blocks: &[bitcoin::Block]) {
+        self.a.set_chain(blocks);
+        self.b.set_chain(blocks);
+        self.node.poll_round().await;
+        assert_eq!(
+            self.node.with_chain(|c| c.tip_hash()),
+            blocks.last().unwrap().block_hash()
+        );
+    }
+
+    async fn confirm_in_four(&self) -> Vec<bitcoin::Block> {
+        self.send().await;
+        let blocks = mined_in_four(&self.tx);
+        self.poll_chain(&blocks).await;
+        self.node.get_block(blocks[4].block_hash()).await.unwrap();
+        self.assert_watched_in_four(blocks[4].block_hash()).await;
+        blocks
+    }
+
+    async fn assert_watched_in_four(&self, hash: bitcoin::BlockHash) {
+        let txid = self.tx.compute_txid();
+        assert!(self.node.our_mempool().is_empty());
+        assert_eq!(self.node.get_tx(txid).await.unwrap().1, Some((hash, 4)));
+        let saved = trust_issues::state::decode(&self.node.save_state().unwrap()).unwrap();
+        assert_eq!(saved.pending.len(), 1);
+        assert_eq!(saved.pending[0].txid, txid);
+        assert_eq!(saved.pending[0].checks, 0);
+    }
+}
+
+fn mined_in_four(tx: &bitcoin::Transaction) -> Vec<bitcoin::Block> {
+    let mut blocks = build_chain(3, 1);
+    blocks.push(mine(
+        &blocks[3].header,
+        4,
+        vec![tx.clone()],
+        1,
+        REGTEST_BITS,
+    ));
+    blocks
+}
+
+async fn mempool_views(node: &Node, txid: bitcoin::Txid) -> (bool, bool, bool) {
+    let id = json!(txid.to_string());
+    let (_, list) = rpc(node, "getrawmempool", json!([])).await;
+    let listed = list["result"].as_array().unwrap().contains(&id);
+    let (_, entry) = rpc(node, "getmempoolentry", json!([id])).await;
+    let present = entry["result"].is_object();
+    if !present {
+        assert_eq!(entry["error"]["code"], -5);
+    }
+    let pending = node.status()["pending_broadcasts"]
+        .as_array()
+        .unwrap()
+        .contains(&id);
+    assert_eq!(listed, present, "getrawmempool and getmempoolentry");
+    assert_eq!(listed, pending, "getrawmempool and status");
+    (listed, present, pending)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verified_block_body_confirms_our_broadcast_without_asking_an_explorer() {
+    let pair = RelayPair::new().await;
+    let sent = pair.node.now();
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    let before = pair.transaction_calls();
+    let bodies = pair.block_calls();
+    let blocks = mined_in_four(&pair.tx);
+    let hash = blocks[4].block_hash();
+    pair.poll_chain(&blocks).await;
+    assert_eq!(pair.node.our_mempool()[0].0, txid);
+    pair.node.get_block(hash).await.unwrap();
+    pair.assert_watched_in_four(hash).await;
+    assert_eq!(pair.node.now(), sent);
+    assert_eq!(pair.transaction_calls(), before);
+    assert_eq!(pair.block_calls(), bodies + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_block_follower_confirms_our_broadcast_in_the_same_poll() {
+    let pair = RelayPair::new().await;
+    let worker = tokio::spawn({
+        let node = pair.node.clone();
+        async move { node.follow_recent_blocks().await }
+    });
+    // On regtest the follower downloads bodies after the headers connect.
+    // Let it warm the original chain, including genesis.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pair.block_calls() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let sent = pair.node.now();
+    pair.send().await;
+    let before = pair.transaction_calls();
+    let bodies = pair.block_calls();
+    let blocks = mined_in_four(&pair.tx);
+    pair.poll_chain(&blocks).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !pair.node.our_mempool().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    pair.assert_watched_in_four(blocks[4].block_hash()).await;
+    assert_eq!(pair.node.now(), sent);
+    assert_eq!(pair.block_calls(), bodies + 1);
+    assert_eq!(pair.transaction_calls(), before);
+}
+
+#[cfg(feature = "signet-check")]
+#[tokio::test(start_paused = true)]
+async fn a_signet_block_confirms_our_broadcast_when_its_header_connects() {
+    use bitcoin::consensus::deserialize;
+    use bitcoin::hex::FromHex;
+    use bitcoin::{Block, Network};
+
+    let checkpoint = Block {
+        header: deserialize(
+            &Vec::<u8>::from_hex(include_str!("fixtures/signet-331313-header.hex").trim()).unwrap(),
+        )
+        .unwrap(),
+        txdata: Vec::new(),
+    };
+    let block: Block = deserialize(
+        &Vec::<u8>::from_hex(include_str!("fixtures/signet-331314-block.hex").trim()).unwrap(),
+    )
+    .unwrap();
+    let signet_source = |name| {
+        let source = FakeSource::honest(name, &[checkpoint.clone(), block.clone()]);
+        source.with(|s| {
+            s.genesis_override =
+                Some(bitcoin::constants::genesis_block(Network::Signet).block_hash())
+        });
+        source
+    };
+    let a = signet_source("alice");
+    let b = signet_source("bob");
+    let mut signet_settings = settings(Some((331_313, checkpoint.block_hash())));
+    signet_settings.network = Network::Signet;
+    let clock = Arc::new(ManualClock::new(u64::from(block.header.time) + 60));
+    let node = Arc::new(Node::new(
+        signet_settings,
+        vec![a.clone(), b.clone()],
+        clock.clone(),
+    ));
+    node.start().await.unwrap();
+    let pair = RelayPair {
+        node,
+        clock,
+        a,
+        b,
+        tx: block.txdata[1].clone(),
+    };
+    let txid = pair.node.broadcast(&tx_hex(&pair.tx)).await.unwrap();
+    assert_eq!(pair.node.our_mempool()[0].0, txid);
+    let before = pair.transaction_calls();
+    let bodies = pair.block_calls();
+    // signed_prefix caches the body before its header is on the best chain.
+    pair.node.poll_round().await;
+    assert!(pair.node.our_mempool().is_empty());
+    assert_eq!(
+        pair.node.get_tx(txid).await.unwrap().1,
+        Some((block.block_hash(), 331_314))
+    );
+    assert_eq!(pair.transaction_calls(), before);
+    assert_eq!(pair.block_calls(), bodies + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn our_mempool_answers_agree_at_every_step_around_a_block() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    assert_eq!(mempool_views(&pair.node, txid).await, (true, true, true));
+
+    let blocks = mined_in_four(&pair.tx);
+    let hash = blocks[4].block_hash();
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.withheld_blocks.insert(hash));
+    }
+    pair.poll_chain(&blocks).await;
+    assert_eq!(mempool_views(&pair.node, txid).await, (true, true, true));
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.withheld_blocks.clear());
+    }
+    pair.node.get_block(hash).await.unwrap();
+    assert_eq!(mempool_views(&pair.node, txid).await, (false, false, false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn getmempoolentry_that_proves_our_confirmation_records_it() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let blocks = mined_in_four(&pair.tx);
+    pair.poll_chain(&blocks).await;
+    let txid = pair.tx.compute_txid();
+    assert_eq!(pair.node.our_mempool()[0].0, txid);
+    let bodies = pair.block_calls();
+    let (_, entry) = rpc(&pair.node, "getmempoolentry", json!([txid.to_string()])).await;
+    assert_eq!(entry["error"]["code"], -5);
+    assert_eq!(
+        rpc(&pair.node, "getrawmempool", json!([])).await.1["result"],
+        json!([])
+    );
+    assert_eq!(pair.node.status()["pending_broadcasts"], json!([]));
+    assert_eq!(pair.block_calls(), bodies + 1);
+    assert_eq!(
+        pair.a.with(|s| s.merkle_calls) + pair.b.with(|s| s.merkle_calls),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn getmempoolentry_rechecks_a_watch_removed_during_the_fee_lookup() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    let mut blocks = mined_in_four(&pair.tx);
+    extend(&mut blocks, 5, 1);
+    let hash = blocks[4].block_hash();
+    pair.poll_chain(&blocks).await;
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| {
+            s.withheld_blocks.insert(hash);
+            s.raw_tx_delay = Some(Duration::from_secs(10));
+        });
+    }
+    let mut entry = std::pin::pin!(rpc(
+        &pair.node,
+        "getmempoolentry",
+        json!([txid.to_string()])
+    ));
+    assert!(futures::poll!(&mut entry).is_pending());
+    // Both proofs and both withheld bodies have answered. Only the parent
+    // read sleeps, and the fake counts that read when it returns.
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| {
+            assert_eq!(
+                (s.merkle_calls, s.raw_block_calls, s.raw_tx_calls),
+                (1, 1, 0)
+            );
+            s.withheld_blocks.remove(&hash);
+        });
+    }
+    pair.node.get_block(hash).await.unwrap();
+    let saved = trust_issues::state::decode(&pair.node.save_state().unwrap()).unwrap();
+    assert!(saved.pending.is_empty(), "six deep drops the watch");
+    assert_eq!(entry.await.1["error"]["code"], -5);
+    assert_eq!(
+        pair.a.with(|s| s.raw_tx_calls) + pair.b.with(|s| s.raw_tx_calls),
+        1
+    );
+    assert_eq!(
+        rpc(&pair.node, "getrawmempool", json!([])).await.1["result"],
+        json!([])
+    );
+}
+
+async fn check_slow_mempool_bodies(both_slow: bool) {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    pair.poll_chain(&mined_in_four(&pair.tx)).await;
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.raw_block_delay = Some(Duration::from_secs(80)));
+    }
+    let started = tokio::time::Instant::now();
+    let mut entry = std::pin::pin!(rpc(
+        &pair.node,
+        "getmempoolentry",
+        json!([txid.to_string()])
+    ));
+    assert!(futures::poll!(&mut entry).is_pending());
+    // Source order rotates. Only the first fake has sampled its delay.
+    assert_eq!(pair.block_calls(), 1);
+    if !both_slow {
+        for source in [&pair.a, &pair.b] {
+            source.with(|s| {
+                if s.raw_block_calls == 0 {
+                    s.raw_block_delay = None;
+                }
+            });
+        }
+    }
+    let (_, entry) = tokio::time::timeout(Duration::from_secs(60), entry)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(31),
+        "one shared 30 s body deadline"
+    );
+    assert_eq!(pair.block_calls(), 2);
+    assert_eq!(pair.node.in_flight_len(), 0);
+    if both_slow {
+        assert_eq!(
+            entry["result"]["wtxid"],
+            pair.tx.compute_wtxid().to_string()
+        );
+        assert_eq!(mempool_views(&pair.node, txid).await, (true, true, true));
+    } else {
+        assert_eq!(entry["error"]["code"], -5);
+        assert_eq!(mempool_views(&pair.node, txid).await, (false, false, false));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn getmempoolentry_tries_a_ready_prover_when_the_first_body_stalls() {
+    check_slow_mempool_bodies(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn getmempoolentry_keeps_the_pending_entry_when_both_bodies_stall() {
+    check_slow_mempool_bodies(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_one_block_reorg_returns_a_body_confirmed_broadcast_to_pending() {
+    let pair = RelayPair::new().await;
+    let blocks = pair.confirm_in_four().await;
+    let txid = pair.tx.compute_txid();
+    pair.clock.advance(4 * BROADCAST_ALARM_SECS);
+    pair.poll_chain(&fork(&blocks, 3, 2, 2)).await;
+    assert_eq!(mempool_views(&pair.node, txid).await, (true, true, true));
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts(), [2, 2]);
+    let alarm = format!("broadcast-not-seen:{txid}");
+    assert!(!has_alarm(&pair.node, &alarm));
+    // A lost copy after the disconnect must get a fresh five minutes.
+    pair.b.with(|s| {
+        s.mempool.clear();
+        s.reject_body = Some("dropped".into());
+    });
+    pair.clock.advance(BROADCAST_ALARM_SECS - 1);
+    pair.node.recheck_broadcasts().await;
+    assert!(!has_alarm(&pair.node, &alarm));
+    pair.clock.advance(1);
+    pair.node.recheck_broadcasts().await;
+    assert!(has_alarm(&pair.node, &alarm));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reorg_back_onto_a_block_we_hold_confirms_again_without_a_download() {
+    let pair = RelayPair::new().await;
+    let mut original = pair.confirm_in_four().await;
+    let txid = pair.tx.compute_txid();
+    let before = pair.transaction_calls();
+    let bodies = pair.block_calls();
+    pair.poll_chain(&fork(&original, 3, 2, 2)).await;
+    assert_eq!(pair.node.our_mempool()[0].0, txid);
+    extend(&mut original, 2, 1);
+    pair.poll_chain(&original).await;
+    assert!(pair.node.our_mempool().is_empty());
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(
+        pair.node.get_tx(txid).await.unwrap().1,
+        Some((original[4].block_hash(), 4))
+    );
+    assert_eq!(pair.block_calls(), bodies);
+    assert_eq!(pair.transaction_calls(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reorg_onto_a_branch_that_also_holds_it_moves_the_confirmation() {
+    let pair = RelayPair::new().await;
+    let original = pair.confirm_in_four().await;
+    let mut branch = fork(&original, 3, 1, 2);
+    branch.push(mine(
+        &branch[4].header,
+        5,
+        vec![pair.tx.clone()],
+        2,
+        REGTEST_BITS,
+    ));
+    let hash = branch[5].block_hash();
+    let before = pair.transaction_calls();
+    let bodies = pair.block_calls();
+    pair.poll_chain(&branch).await;
+    let txid = pair.tx.compute_txid();
+    assert_eq!(pair.node.our_mempool()[0].0, txid);
+    pair.node.get_block(hash).await.unwrap();
+    assert!(pair.node.our_mempool().is_empty());
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.node.get_tx(txid).await.unwrap().1, Some((hash, 5)));
+    assert_eq!(pair.block_calls(), bodies + 1);
+    assert_eq!(pair.transaction_calls(), before);
+    assert_eq!(pair.posts(), [1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_block_without_our_transaction_changes_nothing() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let before = pair.transaction_calls();
+    let bodies = pair.block_calls();
+    let blocks = build_chain(4, 1);
+    pair.poll_chain(&blocks).await;
+    pair.node.get_block(blocks[4].block_hash()).await.unwrap();
+    assert_eq!(pair.node.our_mempool()[0].0, pair.tx.compute_txid());
+    assert_eq!(pair.transaction_calls(), before);
+    assert_eq!(pair.block_calls(), bodies + 1);
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS - 1);
+    pair.node.tick().await;
+    assert_eq!(pair.transaction_calls(), before);
+    pair.clock.advance(1);
+    pair.node.tick().await;
+    for source in [&pair.a, &pair.b] {
+        assert_eq!(source.with(|s| s.status_calls), 1);
+    }
+    assert_eq!(pair.posts(), [1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_off_the_best_chain_confirms_nothing_and_sends_nothing() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let best = build_chain(5, 1);
+    pair.poll_chain(&best).await;
+    let side = mined_in_four(&pair.tx);
+    let hash = side[4].block_hash();
+    pair.a.set_chain(&side);
+    pair.b.set_chain(&side);
+    pair.node.poll_round().await;
+    assert!(
+        pair.node
+            .with_chain(|c| c.contains(&hash) && !c.is_best(&hash))
+    );
+    let before = pair.transaction_calls();
+    let bodies = pair.block_calls();
+    pair.node.get_block(hash).await.unwrap();
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.node.our_mempool()[0].0, pair.tx.compute_txid());
+    assert_eq!(pair.block_calls(), bodies + 1);
+    assert_eq!(pair.transaction_calls(), before);
+    assert_eq!(pair.posts(), [1, 1]);
+}
+
+async fn check_mined_witness(items: &[[u8; 1]]) {
+    use bitcoin::hashes::Hash;
+
+    let mut pair = RelayPair::new().await;
+    pair.tx.input[0].witness.push([1]);
+    let mut mined = pair.tx.clone();
+    mined.input[0].witness = bitcoin::Witness::from_slice(items);
+    let txid = pair.tx.compute_txid();
+    assert_eq!(mined.compute_txid(), txid);
+    let ours = pair.tx.compute_wtxid();
+    let theirs = mined.compute_wtxid();
+    let changed = pair.tx != mined;
+    assert_eq!(ours != theirs, changed);
+
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    pair.send().await;
+    let mut blocks = mined_in_four(&mined);
+    let block = &mut blocks[4];
+    // The fake miner only sets the txid merkle root. Commit to the mined
+    // witness too, then redo the coinbase's merkle root and proof of work.
+    let reserved = [0; 32];
+    block.txdata[0].input[0].witness.push(reserved);
+    let commitment =
+        bitcoin::Block::compute_witness_commitment(&block.witness_root().unwrap(), &reserved);
+    let mut script = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+    script.extend(commitment.to_byte_array());
+    block.txdata[0].output.push(bitcoin::TxOut {
+        value: bitcoin::Amount::ZERO,
+        script_pubkey: bitcoin::ScriptBuf::from_bytes(script),
+    });
+    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    while block.header.validate_pow(block.header.target()).is_err() {
+        block.header.nonce += 1;
+    }
+    assert!(block.check_witness_commitment());
+    let hash = block.block_hash();
+    pair.poll_chain(&blocks).await;
+    pair.node.get_block(hash).await.unwrap();
+    assert!(pair.node.our_mempool().is_empty());
+    assert_eq!(pair.node.get_tx(txid).await.unwrap().1, Some((hash, 4)));
+    let (_, raw) = rpc(&pair.node, "getrawtransaction", json!([txid.to_string()])).await;
+    let mined_hex = tx_hex(&mined);
+    assert!(raw["result"] == mined_hex);
+    let saved = trust_issues::state::decode(&pair.node.save_state().unwrap()).unwrap();
+    assert_eq!(saved.pending.len(), 1);
+    assert_eq!(saved.pending[0].txid, txid);
+    assert!(saved.pending[0].raw == bitcoin::consensus::serialize(&mined));
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts(), [1, 1]);
+    assert!(!has_alarm(&pair.node, "broadcast-"));
+
+    let log = sink.text();
+    assert!(!log.contains(&tx_hex(&pair.tx)));
+    assert!(!log.contains(&mined_hex));
+    let mut warnings = log
+        .lines()
+        .filter(|line| line.contains("different witness"));
+    if changed {
+        let line = warnings.next().expect("missing witness warning");
+        assert!(line.contains("WARN"));
+        assert!(line.contains(&txid.to_string()));
+        assert!(line.contains(&hash.to_string()));
+        assert!(line.contains(&ours.to_string()));
+        assert!(line.contains(&theirs.to_string()));
+    }
+    assert!(warnings.next().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_block_bytes_replace_ours_when_the_witness_differs() {
+    check_mined_witness(&[[1], [2]]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mined_copy_with_a_stripped_witness_still_confirms_and_is_logged() {
+    check_mined_witness(&[]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exact_mined_copy_logs_no_witness_warning() {
+    check_mined_witness(&[[1]]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disconnected_proof_keeps_our_witness_for_the_resend() {
+    let mut pair = RelayPair::new().await;
+    let stripped = pair.tx.clone();
+    pair.tx.input[0].witness.push([1]);
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    assert_eq!(stripped.compute_txid(), txid);
+    assert_ne!(stripped.compute_wtxid(), pair.tx.compute_wtxid());
+    let first = mined_in_four(&stripped);
+    pair.poll_chain(&first).await;
+    let hash = first[4].block_hash();
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| {
+            s.raw_block_delay = Some(Duration::from_secs(5));
+            // The fake looks up the bytes after the delay, even after set_chain.
+            s.raw_block_bytes
+                .insert(hash, bitcoin::consensus::serialize(&first[4]));
+        });
+    }
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    let mut check = std::pin::pin!(pair.node.recheck_broadcasts());
+    assert!(futures::poll!(&mut check).is_pending());
+    assert_eq!(pair.block_calls(), 1);
+    pair.poll_chain(&fork(&first, 3, 2, 2)).await;
+    check.await;
+
+    let saved = trust_issues::state::decode(&pair.node.save_state().unwrap()).unwrap();
+    assert_eq!(saved.pending.len(), 1);
+    let kept: bitcoin::Transaction =
+        bitcoin::consensus::deserialize(&saved.pending[0].raw).unwrap();
+    assert_eq!(kept.compute_wtxid(), pair.tx.compute_wtxid());
+    assert!(!sink.text().contains("different witness"));
+    assert_eq!(pair.node.our_mempool()[0].0, txid);
+    assert_eq!(pair.posts(), [1, 1]);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts(), [2, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_not_seen_alarm_is_unaffected_by_block_checks() {
+    let pair = RelayPair::new().await;
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.forget_broadcasts = true);
+    }
+    pair.send().await;
+    // The first accepted resend counts as a sighting. Keep the count
+    // below two from the start so the five minutes run from submission.
+    pair.b.with(|s| s.reject_body = Some("dropped".into()));
+    let txid = pair.tx.compute_txid();
+    let unseen = format!("broadcast-not-seen:{txid}");
+    let forgotten = format!("broadcast-forgotten:{txid}");
+    let mut blocks = build_chain(3, 1);
+    for _ in 1..BROADCAST_ALARM_SECS / BROADCAST_FIRST_CHECK_SECS {
+        pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+        extend(&mut blocks, 1, 1);
+        pair.poll_chain(&blocks).await;
+        pair.node
+            .get_block(blocks.last().unwrap().block_hash())
+            .await
+            .unwrap();
+        pair.node.recheck_broadcasts().await;
+        assert!(!has_alarm(&pair.node, &unseen));
+    }
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS - 1);
+    pair.node.tick().await;
+    assert!(!has_alarm(&pair.node, &unseen));
+    pair.clock.advance(1);
+    pair.node.tick().await;
+    assert!(has_alarm(&pair.node, &unseen));
+    assert!(has_alarm(&pair.node, &forgotten));
+
+    let block = mine(
+        &blocks.last().unwrap().header,
+        blocks.len() as u32,
+        vec![pair.tx.clone()],
+        1,
+        REGTEST_BITS,
+    );
+    let hash = block.block_hash();
+    blocks.push(block);
+    pair.poll_chain(&blocks).await;
+    assert!(has_alarm(&pair.node, &unseen));
+    pair.node.get_block(hash).await.unwrap();
+    assert!(pair.node.our_mempool().is_empty());
+    assert!(!has_alarm(&pair.node, &unseen));
+    assert!(!has_alarm(&pair.node, &forgotten));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_confirmation_retires_our_replaced_broadcast() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let original = pair.tx.compute_txid();
+    let mut replacement = pair.tx.clone();
+    replacement.output[0].value = bitcoin::Amount::from_sat(3000);
+    let newer = pair.node.broadcast(&tx_hex(&replacement)).await.unwrap();
+    assert_eq!(pair.node.our_mempool()[0].0, newer);
+    let blocks = mined_in_four(&replacement);
+    pair.poll_chain(&blocks).await;
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.mempool.clear());
+    }
+    let before = pair.transaction_calls();
+    pair.node.get_block(blocks[4].block_hash()).await.unwrap();
+    assert!(pair.node.our_mempool().is_empty());
+    assert_eq!(pair.node.status()["pending_broadcasts"], json!([]));
+    // A merely superseded original would still be checked and re-sent.
+    pair.clock.advance(BROADCAST_RECHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.transaction_calls(), before);
+    assert_eq!(pair.posts(), [2, 2]);
+    assert!(!has_alarm(
+        &pair.node,
+        &format!("broadcast-not-seen:{original}")
+    ));
+    assert!(!has_alarm(
+        &pair.node,
+        &format!("broadcast-forgotten:{original}")
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reorg_that_mines_our_replaced_original_confirms_it_from_the_body() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let original = pair.tx.compute_txid();
+    let mut replacement = pair.tx.clone();
+    replacement.output[0].value = bitcoin::Amount::from_sat(3000);
+    let newer = pair.node.broadcast(&tx_hex(&replacement)).await.unwrap();
+    let first = mined_in_four(&replacement);
+    pair.poll_chain(&first).await;
+    let hash = first[4].block_hash();
+    pair.node.get_block(hash).await.unwrap();
+    assert_eq!(pair.node.get_tx(newer).await.unwrap().1, Some((hash, 4)));
+    assert!(pair.node.our_mempool().is_empty());
+
+    let mut other = mined_in_four(&pair.tx);
+    extend(&mut other, 1, 2);
+    let hash = other[4].block_hash();
+    let before = pair.transaction_calls();
+    pair.poll_chain(&other).await;
+    pair.node.get_block(hash).await.unwrap();
+    assert!(pair.node.our_mempool().is_empty());
+    assert_eq!(pair.node.status()["pending_broadcasts"], json!([]));
+    assert_eq!(pair.node.get_tx(original).await.unwrap().1, Some((hash, 4)));
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.transaction_calls(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cached_body_restores_our_only_watch_after_a_conflict_disconnects() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    let mut conflict = pair.tx.clone();
+    conflict.output[0].value = bitcoin::Amount::from_sat(3000);
+    let mut first = mined_in_four(&conflict);
+    extend(&mut first, 1, 1);
+    pair.poll_chain(&first).await;
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| {
+            s.mempool.clear();
+            s.unknown_status_404 = true;
+            s.reject_body = Some(MISSING_INPUTS.into());
+        });
+    }
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    pair.node.recheck_broadcasts().await;
+    assert!(
+        pair.node.our_mempool().is_empty(),
+        "the conflict retired our only watch"
+    );
+
+    let mut other = mined_in_four(&pair.tx);
+    let hash = other[4].block_hash();
+    for source in [&pair.a, &pair.b] {
+        source.set_chain(&other);
+        source.with(|s| s.reject_body = None);
+    }
+    pair.node.poll_round().await;
+    assert!(
+        pair.node
+            .with_chain(|c| c.contains(&hash) && !c.is_best(&hash))
+    );
+    pair.node.get_block(hash).await.unwrap();
+    let bodies = pair.block_calls();
+    let before = pair.transaction_calls();
+    extend(&mut other, 2, 2);
+    pair.poll_chain(&other).await;
+    assert!(pair.node.our_mempool().is_empty());
+    assert_eq!(pair.node.status()["pending_broadcasts"], json!([]));
+    assert_eq!(pair.node.get_tx(txid).await.unwrap().1, Some((hash, 4)));
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.transaction_calls(), before);
+    assert_eq!(pair.block_calls(), bodies);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_check_waiting_for_a_slot_skips_a_body_confirmed_watch() {
+    let pair = RelayPair::new().await;
+    let mut blocks = build_chain(4, 1);
+    let txs: Vec<_> = blocks[1..]
+        .iter()
+        .map(|b| spend(&b.txdata[0], 0, 4000, 8))
+        .collect();
+    for tx in &txs {
+        pair.node.broadcast(&tx_hex(tx)).await.unwrap();
+    }
+    blocks.push(mine(&blocks[4].header, 5, txs, 1, REGTEST_BITS));
+    pair.poll_chain(&blocks).await;
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.request_delay = Some(Duration::from_secs(5)));
+    }
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    let mut check = std::pin::pin!(pair.node.recheck_broadcasts());
+    assert!(futures::poll!(&mut check).is_pending());
+    // Three checks hold the batch slots. The fourth has only claimed its watch.
+    let before = pair.transaction_calls();
+    assert_eq!(before, [[3, 0, 0, 4]; 2]);
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.request_delay = None);
+    }
+    pair.node.get_block(blocks[5].block_hash()).await.unwrap();
+    assert!(pair.node.our_mempool().is_empty());
+    check.await;
+    assert_eq!(pair.transaction_calls(), before);
+}
+
+async fn check_budgeted_resend(final_send: bool, explicit: bool) {
+    let tx = spend(&build_chain(1, 1)[1].txdata[0], 0, 4000, 8);
+    let hex = tx_hex(&tx);
+    let blocks = mined_in_four(&tx);
+    let a = FakeSource::honest("alice", &blocks);
+    let b = FakeSource::honest("bob", &blocks);
+    let mut cfg = settings(Some((0, genesis().block_hash())));
+    cfg.burst = 1.0;
+    cfg.requests_per_sec = 1.0;
+    let clock = Arc::new(ManualClock::new(u64::from(blocks[4].header.time) + 60));
+    let node = Arc::new(Node::new(cfg, vec![a.clone(), b.clone()], clock.clone()));
+    node.tick().await;
+    let txid = node.broadcast(&hex).await.unwrap();
+    if final_send {
+        // The initial POST just took each source's only token.
+        clock.advance(BROADCAST_GIVE_UP_SECS);
+    } else {
+        // Give each source one token for a stale 404. The resend has to wait.
+        for source in [&a, &b] {
+            source.with(|s| s.missing_status = Some(txid));
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    }
+    let mut check = std::pin::pin!(node.recheck_broadcasts());
+    assert!(futures::poll!(&mut check).is_pending());
+    for source in [&a, &b] {
+        assert_eq!(source.with(|s| s.status_calls), usize::from(!final_send));
+        assert_eq!(source.with(|s| s.received.len()), 1);
+    }
+    if explicit && final_send {
+        // Exercise the server's fanout as well as the ordinary send path.
+        node.enable_broadcast_drains(tokio::runtime::Handle::current());
+    }
+    let mut retry = std::pin::pin!(node.broadcast(&hex));
+    if explicit {
+        assert!(futures::poll!(&mut retry).is_pending());
+    }
+    // Keep the reserved POSTs unpolled while the body arrives.
+    node.get_block(blocks[4].block_hash()).await.unwrap();
+    assert!(node.our_mempool().is_empty());
+    check.await;
+    // The original reservations must serve any explicit waiter, even
+    // before we poll that waiter again.
+    for source in [&a, &b] {
+        assert_eq!(source.with(|s| s.received.len()), 1 + usize::from(explicit));
+    }
+    if explicit {
+        assert_eq!(retry.await.unwrap(), txid);
+        for source in [&a, &b] {
+            assert_eq!(source.with(|s| s.received.len()), 2);
+        }
+    }
+    assert!(node.our_mempool().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_cancels_automatic_posts_waiting_for_source_budget() {
+    check_budgeted_resend(false, false).await;
+    check_budgeted_resend(true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explicit_send_sharing_a_queued_resend_still_posts_after_confirmation() {
+    check_budgeted_resend(false, true).await;
+    check_budgeted_resend(true, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_in_flight_when_the_body_lands_does_not_undo_it() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    let blocks = mined_in_four(&pair.tx);
+    let hash = blocks[4].block_hash();
+    pair.poll_chain(&blocks).await;
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    pair.clock.advance(BROADCAST_FIRST_CHECK_SECS);
+    // One late confirmation and one stale 404 that would trigger a resend.
+    pair.b.with(|s| s.missing_status = Some(txid));
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.request_delay = Some(Duration::from_secs(10)));
+    }
+    let mut check = std::pin::pin!(pair.node.recheck_broadcasts());
+    assert!(futures::poll!(&mut check).is_pending());
+    for source in [&pair.a, &pair.b] {
+        assert_eq!(source.with(|s| s.status_calls), 1);
+        source.with(|s| s.request_delay = None);
+    }
+    let bodies = pair.block_calls();
+    pair.node.get_block(hash).await.unwrap();
+    assert!(pair.node.our_mempool().is_empty());
+    check.await;
+    assert!(pair.node.our_mempool().is_empty());
+    assert_eq!(pair.node.get_tx(txid).await.unwrap().1, Some((hash, 4)));
+    assert_eq!(pair.block_calls(), bodies + 1);
+    assert_eq!(pair.posts(), [1, 1]);
+    assert_eq!(sink.text().matches("our broadcast is confirmed").count(), 1);
+}
+
 #[tokio::test]
 async fn a_proven_broadcast_is_watched_until_six_confirmations() {
     let mut blocks = build_chain(3, 1);

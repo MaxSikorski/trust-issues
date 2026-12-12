@@ -270,7 +270,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_url_that_cannot_be_shown_safely_is_never_echoed | Malformed source URLs with a login (env and file) never appear in the output |
 | a_tor_address_with_a_login_is_refused_and_never_printed | `tor_socks` with `user:pw@` is refused from env and file, never printed |
 
-## adversarial.rs: lying, hiding and failing sources (71)
+## adversarial.rs: lying, hiding and failing sources (72)
 | Test | Checks |
 |---|---|
 | two_honest_sources_mean_synced_at_their_tip | Synced at the shared tip, with only the two-source fee coverage warning |
@@ -343,9 +343,10 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | getmempoolentry_retries_an_unreadable_transaction_instead_of_reporting_absence | Fresh and remembered refusals give a retryable error after one download. An unknown txid still gets -5. |
 | an_unreadable_saved_tip_warns_until_its_work_is_exceeded | A restart at height 1 keeps the warning through the saved height of 3 and clears it at height 4. |
 | finding_a_transaction_in_a_verified_block_clears_its_refusal | A broadcast follow-up finds the transaction in a verified block and clears the warning without a new tip or a ban. |
+| a_body_confirmation_clears_our_broadcast_refusal_before_the_first_check | Fetching the block clears the transaction's decode warning before a follow-up or transaction lookup can clear it. |
 | serving_our_pending_broadcast_clears_its_transaction_refusal | Both plain and verbose lookups clear the warning when they serve our own verified broadcast. |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (180)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (205)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -409,6 +410,31 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_timed_out_raw_follow_up_is_unknown | A 90-second raw transaction timeout leaves the last completed check unchanged, sends no POST and raises no drop or source-bad alarm. |
 | a_404_after_35_seconds_still_triggers_a_resend | Both explorers evict the transaction. Each takes 35 seconds to return a 404 and another 35 seconds to accept the re-send. Both acceptances count toward clearing the alarm. |
 | too_few_sources_seeing_a_broadcast_raises_a_critical_alarm | Fewer than two after 5 min means an alarm |
+| a_verified_block_body_confirms_our_broadcast_without_asking_an_explorer | One block download confirms the broadcast immediately. No transaction lookup or resend occurs, and the saved watch remains at depth one. |
+| the_block_follower_confirms_our_broadcast_in_the_same_poll | On regtest the follower downloads the body once after the header connects and confirms the broadcast without a wallet request or a clock advance. |
+| a_signet_block_confirms_our_broadcast_when_its_header_connects | Signet verifies block 331314 before connecting its header. The cached body then confirms our broadcast without another download, transaction lookup or resend. |
+| our_mempool_answers_agree_at_every_step_around_a_block | Checks agreement among `getrawmempool`, `getmempoolentry` and `/status` after a send, while the body is withheld and after verification. |
+| getmempoolentry_that_proves_our_confirmation_records_it | One RPC call proves the txid, obtains the block and returns −5. The transaction immediately disappears from the mempool list and status. |
+| getmempoolentry_rechecks_a_watch_removed_during_the_fee_lookup | A body six blocks deep removes the watch while the RPC reads a parent. The RPC returns −5 and the mempool list is empty. |
+| getmempoolentry_tries_a_ready_prover_when_the_first_body_stalls | A second explorer supplies the body before the RPC timeout. All three mempool views show the transaction gone. |
+| getmempoolentry_keeps_the_pending_entry_when_both_bodies_stall | Both body downloads share a 30-second deadline. The RPC returns our pending entry and the list and status still include it. |
+| a_one_block_reorg_returns_a_body_confirmed_broadcast_to_pending | A heavier branch drops the confirming block. All three views show the transaction again, both explorers receive it again and the alarm clock restarts. |
+| a_reorg_back_onto_a_block_we_hold_confirms_again_without_a_download | Reconnecting a cached block restores its confirmation with no block download, transaction lookup or resend. |
+| a_reorg_onto_a_branch_that_also_holds_it_moves_the_confirmation | When a new branch mines the same transaction at a different height, its verified body moves the confirmation before any resend. |
+| a_block_without_our_transaction_changes_nothing | An unrelated body leaves the broadcast listed and the first status request to each explorer due at 60 seconds. |
+| a_body_off_the_best_chain_confirms_nothing_and_sends_nothing | Fetching a known side branch's block leaves the broadcast pending and schedules no resend. |
+| the_block_bytes_replace_ours_when_the_witness_differs | A changed witness confirms the same txid. RPC and saved state keep the mined bytes. One warning names both wtxids without exposing transaction hex. |
+| a_mined_copy_with_a_stripped_witness_still_confirms_and_is_logged | A mined copy with no witness replaces our witnessed copy, logs both wtxids once and causes no alarm or resend. |
+| an_exact_mined_copy_logs_no_witness_warning | Mining the exact witnessed transaction confirms it without a witness warning. |
+| a_disconnected_proof_keeps_our_witness_for_the_resend | A delayed block with a stripped witness arrives after a reorg. The watch keeps our witness, logs no mismatch and resends immediately. |
+| the_not_seen_alarm_is_unaffected_by_block_checks | Empty blocks leave the five-minute alarm on schedule. The confirming body clears both the not-seen and forgotten alarms. |
+| a_body_confirmation_retires_our_replaced_broadcast | Mining our replacement stops follow-up on the original, including resends and alarms. |
+| a_reorg_that_mines_our_replaced_original_confirms_it_from_the_body | A heavier branch mines the retired original. Its downloaded body confirms the original and retires the replacement before either is resent. |
+| a_cached_body_restores_our_only_watch_after_a_conflict_disconnects | A third party's spend retires the last watch. A reorg onto our cached block confirms the original without a lookup or resend. |
+| a_first_check_waiting_for_a_slot_skips_a_body_confirmed_watch | A fourth first check waits behind three others. A body confirms all four, so the queued check makes no requests. |
+| a_body_cancels_automatic_posts_waiting_for_source_budget | A body arrives during the budget wait and stops both a resend after a 404 and a final send at 14 days. |
+| an_explicit_send_sharing_a_queued_resend_still_posts_after_confirmation | An explicit retry sharing a queued automatic send still reaches both sources once and leaves the watch confirmed. |
+| a_check_in_flight_when_the_body_lands_does_not_undo_it | A delayed confirmation and a stale 404 arrive after the body. The watch records one confirmation and sends nothing again. |
 | a_proven_broadcast_is_watched_until_six_confirmations | A single status read and a verified proof hide the transaction from our mempool without a raw transaction read. Its bytes stay in state through five confirmations and are retired at six. |
 | a_broadcast_aged_59_seconds_is_checked_during_the_poll | A transaction one second short of its first check gets resent while headers are still arriving. |
 | an_rpc_broadcast_during_the_poll_gets_its_first_check | A transaction submitted through RPC during catch-up gets resent in the same round. |
@@ -650,10 +676,11 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | failed_lists_come_on_top_of_the_rounds_steps_once_an_hour | One source without lists and one whose list is from another chain: the round takes its 64 steps of one header each, and the two lists that proved nothing come on top (66 requests); the next round sends exactly 64 |
 | saved_headers_spliced_in_partway_through_a_list_end_it_quietly | A node walks down to 16, restarts much later at a fresh checkpoint (444), and its lists reach the saved headers partway through one (153 to 144, linking below 151): the rest of that list is dropped quietly, the saved headers 150 to 16 come in without a request, and two more lists reach the floor in the same round (32 lists, no single headers, every header the real one); saved again and restored, the 443 walked headers come back unchanged |
 
-## src/node.rs: unit tests (4, plus 1 in the browser build)
+## src/node.rs: unit tests (5, plus 1 in the browser build)
 | Test | Checks |
 |---|---|
 | historical_fee_summaries_cannot_evict_the_tip_window | Filling the 4,096-entry cache with historical summaries preserves all twelve current best-chain entries at the same capacity. |
+| a_body_confirms_a_batch_and_retires_replacements_with_linear_decodes | One body confirms 32 of our broadcasts and retires a replaced original and its child. The remaining watches are decoded at most 34 times in all, and the next recheck asks and sends nothing. |
 | hybrid_checks_eligibility_in_configured_order | Bob reports an already-confirmed transaction before Alice accepts. Disqualifying Alice between the two eligibility checks gives the same success with and without the server opt-in. |
 | a_list_held_up_by_our_own_budget_isnt_held_against_the_source | At 1 request every 10 s, other lookups have booked the source 50 s ahead, so the wallet walk's list isn't sent before the 30 s round ends: nothing is walked and nothing held against the source; a minute later it's asked for lists again (before the fix, our own wait counted as a slow list and lists stopped for an hour) |
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
@@ -938,4 +965,4 @@ The request counts start after the node follows the new tip and the fixture warm
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 801 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 828 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

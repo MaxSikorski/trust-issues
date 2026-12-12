@@ -346,7 +346,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_body_confirmation_clears_our_broadcast_refusal_before_the_first_check | Fetching the block clears the transaction's decode warning before a follow-up or transaction lookup can clear it. |
 | serving_our_pending_broadcast_clears_its_transaction_refusal | Both plain and verbose lookups clear the warning when they serve our own verified broadcast. |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (216)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (221)
 | Test | Checks |
 |---|---|
 | status_counts_every_request_each_source_was_sent | Counts a poll while it is in flight. Compares all three counts per explorer with fake calls through startup, polling, block and output lookups, and broadcast. Repeated status reads leave counts unchanged. |
@@ -565,6 +565,11 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | an_unspent_vote_does_not_revive_when_the_voter_returns_to_our_tip | Two unspent voters leave our tip and return before the last reply. Our tip still spends the coin and `gettxout` gives null |
 | a_not_found_cast_while_banned_does_not_count_after_the_ban_expires | An explorer at our tip says "not found" while banned. Even if its ban expires before the last reply, plain and verbose `getrawtransaction` give -1 |
 | an_explorer_paused_while_its_outspend_is_in_flight_makes_gettxout_unsure | An explorer at our tip is paused while its outspend answer is on the way. That `gettxout` gives null, and the next one answers from the other two |
+| an_explorer_that_withheld_the_last_block_waits_for_its_next_poll | One signet explorer withholds the last block and another supplies it. Plain and verbose `getrawtransaction` give -1 for an unknown tx until we poll the first explorer again, then -5 |
+| a_not_found_is_not_final_when_our_own_tip_moves_during_the_lookup | Two explorers stay at block 5 while a third moves our tip to 6. Plain and verbose `getrawtransaction` give -1 for an unknown tx in every source order tested |
+| a_poll_that_changes_nothing_keeps_the_unspent_votes | Both explorers show the same tip again during the funding lookup. `gettxout` returns the unspent output with four confirmations |
+| a_voter_that_stops_following_us_and_returns_on_the_same_tip_does_not_count | One voter reports a tip with no header and returns to our unchanged tip. That `gettxout` gives null and the next call returns the output |
+| electrum_history_still_counts_an_explorer_with_no_height_of_its_own_at_our_tip | Pins today's behaviour until history follows the same rule as `getrawtransaction`. History counts an explorer with no height for our tip and returns `[]` both times. For an unknown transaction, `getrawtransaction` changes from -1 to -5 after the explorer's next poll |
 
 ## big_limits.rs: large witnesses, blocks and RPC bodies (23)
 
@@ -1013,4 +1018,4 @@ The request counts start after the node follows the new tip and the fixture warm
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 876 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 881 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -7680,3 +7680,306 @@ async fn an_explorer_paused_while_its_outspend_is_in_flight_makes_gettxout_unsur
     assert_eq!(v["result"]["value"], 0.01);
     assert_eq!(c.with(|s| s.outspend_calls), 1);
 }
+
+#[cfg(feature = "signet-check")]
+#[tokio::test(start_paused = true)]
+async fn an_explorer_that_withheld_the_last_block_waits_for_its_next_poll() {
+    use bitcoin::consensus::deserialize;
+    use bitcoin::hex::FromHex;
+    use bitcoin::{Block, Network};
+
+    let checkpoint = Block {
+        header: deserialize(
+            &Vec::<u8>::from_hex(include_str!("fixtures/signet-331279-header.hex").trim()).unwrap(),
+        )
+        .unwrap(),
+        txdata: Vec::new(),
+    };
+    let block = |hex: &str| deserialize(&Vec::<u8>::from_hex(hex.trim()).unwrap()).unwrap();
+    let blocks = [
+        checkpoint,
+        block(include_str!("fixtures/signet-331280-block.hex")),
+        block(include_str!("fixtures/signet-331281-block.hex")),
+        block(include_str!("fixtures/signet-331282-block.hex")),
+    ];
+    let tip = blocks[3].block_hash();
+    let [a, b] = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    let genesis = bitcoin::constants::genesis_block(Network::Signet).block_hash();
+    for source in [&a, &b] {
+        source.with(|s| {
+            s.genesis_override = Some(genesis);
+            s.visible = 0;
+        });
+    }
+    let mut signet_settings = settings(Some((331_279, blocks[0].block_hash())));
+    signet_settings.network = Network::Signet;
+    let clock = Arc::new(ManualClock::new(u64::from(blocks[3].header.time) + 60));
+    let node = Node::new(signet_settings, vec![a.clone(), b.clone()], clock);
+    node.start().await.unwrap();
+
+    a.with(|s| {
+        s.visible = 3;
+        s.withheld_blocks.insert(tip);
+    });
+    // Let A finish its poll at 331281 before B connects the last block.
+    b.with(|s| {
+        s.visible = 3;
+        s.request_delay = Some(Duration::from_secs(5));
+    });
+    node.tick().await;
+    b.with(|s| s.request_delay = None);
+    assert_eq!(node.with_chain(|ch| ch.tip_hash()), tip);
+    let status = node.status();
+    assert_eq!(status["sources"][0].get("tip_height"), Some(&Value::Null));
+    assert_eq!(status["sources"][1]["tip_height"], 331_282);
+    // A still follows us with no height of its own.
+    assert_eq!(status["sources"][0]["healthy"], true);
+    assert!(!has_alarm(&node, "source-bad:"));
+
+    let id = "00".repeat(32);
+    let check_lookup = async |code: i32, message: &str| {
+        for verbose in [false, true] {
+            let (_, v) = rpc(&node, "getrawtransaction", json!([id, verbose])).await;
+            assert_eq!(v["error"]["code"], code, "verbose={verbose}");
+            assert_eq!(v["error"]["message"], message);
+        }
+    };
+    check_lookup(-1, "Transaction lookup failed; try again").await;
+
+    // A still withholds the body, but now its poll finds the tip on our chain.
+    node.tick().await;
+    assert_eq!(node.status()["sources"][0]["tip_height"], 331_282);
+    check_lookup(-5, "No such mempool or blockchain transaction").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_not_found_is_not_final_when_our_own_tip_moves_during_the_lookup() {
+    let (blocks, funding) = chain_with_spend();
+    let id = spend(&funding, 0, 800_000, 9).compute_txid().to_string();
+    for verbose in [false, true] {
+        for rotation in 0..4 {
+            let race = TipRace::start(&blocks, 5, rotation).await;
+            let poll = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(
+                    race.slow.with(|s| (s.raw_tx_starts, s.raw_tx_calls)),
+                    (1, 0)
+                );
+                // A and A2 stay at block 5 even as our tip moves to 6.
+                race.show_block_six_on_c_only(blocks[5].block_hash()).await;
+            };
+            let params = json!([id, verbose]);
+            let ((_, v), ()) = tokio::join!(rpc(&race.node, "getrawtransaction", params), poll);
+            assert_eq!(
+                v["error"]["code"], -1,
+                "verbose={verbose}, rotation={rotation}"
+            );
+            assert_eq!(
+                v["error"]["message"],
+                "Transaction lookup failed; try again"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_changes_nothing_keeps_the_unspent_votes() {
+    let (blocks, funding) = chain_with_funding();
+    let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    let (node, _) = started_node(&sources, &blocks).await;
+    for source in &sources {
+        source.with(|s| s.raw_tx_delay = Some(Duration::from_secs(10)));
+    }
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    let poll = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for source in &sources {
+            assert_eq!(source.with(|s| s.outspend_calls), 1);
+        }
+        node.tick().await;
+    };
+    let ((status, v), ()) = tokio::join!(rpc(&node, "gettxout", params), poll);
+    assert_eq!(status, 200);
+    assert!(v["error"].is_null());
+    assert!(v["result"].is_object());
+    assert_eq!(v["result"]["value"], 0.01);
+    assert_eq!(v["result"]["bestblock"], blocks[5].block_hash().to_string());
+    assert_eq!(v["result"]["confirmations"], 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_voter_that_stops_following_us_and_returns_on_the_same_tip_does_not_count() {
+    let (blocks, funding) = chain_with_funding();
+    let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    let (node, _) = started_node(&sources, &blocks).await;
+    for source in &sources {
+        source.with(|s| s.raw_tx_delay = Some(Duration::from_secs(10)));
+    }
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    let poll = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for source in &sources {
+            assert_eq!(source.with(|s| s.outspend_calls), 1);
+        }
+        // A can't supply this header, so it stops following us without tracing a new tip.
+        sources[0].with(|s| s.tip_lie = Some(build_chain(1, 33)[1].block_hash()));
+        node.tick().await;
+        assert_eq!(node.with_chain(|ch| ch.tip_hash()), blocks[5].block_hash());
+        assert_eq!(
+            node.status()["sources"][0].get("tip_height"),
+            Some(&Value::Null)
+        );
+        sources[0].with(|s| s.tip_lie = None);
+        node.tick().await;
+        assert_eq!(node.with_chain(|ch| ch.tip_hash()), blocks[5].block_hash());
+        assert_eq!(node.status()["sources"][0]["tip_height"], 5);
+    };
+    let ((status, v), ()) = tokio::join!(rpc(&node, "gettxout", params.clone()), poll);
+    assert_eq!(status, 200);
+    assert!(v["error"].is_null());
+    assert_eq!(v.get("result"), Some(&Value::Null));
+
+    for source in &sources {
+        source.with(|s| s.raw_tx_delay = None);
+    }
+    let (_, v) = rpc(&node, "gettxout", params).await;
+    assert!(v["error"].is_null());
+    assert_eq!(v["result"]["value"], 0.01);
+}
+
+// As in chain_rules.rs, retarget every 16 blocks. At 800 seconds per
+// block the target stays at regtest's limit across each retarget.
+fn retargeting_regtest() -> bitcoin::params::Params {
+    let mut p = bitcoin::params::Params::new(bitcoin::Network::Regtest);
+    p.no_pow_retargeting = false;
+    p.pow_target_timespan = 16 * 600;
+    p
+}
+
+fn slow_chain(n: u32) -> Vec<bitcoin::Block> {
+    let mut blocks = vec![genesis()];
+    for h in 1..=n {
+        let prev = blocks.last().unwrap().header;
+        let mut b = mine(&prev, h, vec![], 1, REGTEST_BITS);
+        b.header.time = prev.time + 800;
+        b.header.nonce = 0;
+        while b.header.validate_pow(b.header.target()).is_err() {
+            b.header.nonce += 1;
+        }
+        blocks.push(b);
+    }
+    blocks
+}
+
+#[tokio::test(start_paused = true)]
+async fn electrum_history_still_counts_an_explorer_with_no_height_of_its_own_at_our_tip() {
+    use std::net::Ipv4Addr;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use trust_issues::electrum::serve_connection;
+
+    // The retarget at 160 needs header 144, below our checkpoint. All
+    // six blocks needed for history (155 through 160) are above it.
+    let blocks = slow_chain(160);
+    let [a, b] = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    let cfg = settings(Some((154, blocks[154].block_hash())));
+    let clock = Arc::new(ManualClock::new(u64::from(blocks[160].header.time) + 60));
+    let node = Arc::new(
+        Node::new(cfg, vec![a.clone(), b.clone()], clock).with_chain_params(retargeting_regtest()),
+    );
+
+    // Let both explorers trace 160 before either connects 159. Otherwise
+    // held_below_retarget makes the second poll return early.
+    for source in [&a, &b] {
+        source.with(|s| s.header_delay = Some(Duration::from_millis(10)));
+    }
+    node.tick().await;
+    for source in [&a, &b] {
+        source.with(|s| s.header_delay = None);
+    }
+    let status = node.status();
+    assert_eq!(status["tip"]["height"], 159);
+    assert!(node.alarms().contains_key("retarget-held"));
+    assert!(node.with_chain(|ch| ch.walk_back_done()));
+    for i in 0..2 {
+        assert_eq!(status["sources"][i].get("tip_height"), Some(&Value::Null));
+        assert_eq!(status["sources"][i]["healthy"], true);
+    }
+
+    // Fail only B's tip request. NotFound leaves B reachable without
+    // cooling it, so it can answer both lookups after A connects 160.
+    b.with(|s| s.fail_next.push_back(SourceError::NotFound));
+    node.tick().await;
+    assert!(b.with(|s| s.fail_next.is_empty()));
+    assert!(!node.alarms().contains_key("retarget-held"));
+    assert!(!has_alarm(&node, "source-bad:"));
+    assert_eq!(
+        node.with_chain(|ch| ch.tip_hash()),
+        blocks[160].block_hash()
+    );
+    let status = node.status();
+    assert_eq!(status["tip"]["height"], 160);
+    assert_eq!(status["sources"][0]["tip_height"], 160);
+    assert_eq!(status["sources"][1].get("tip_height"), Some(&Value::Null));
+    assert_eq!(status["sources"][1]["healthy"], true);
+    assert_eq!(status["sources"][1]["cooling"], false);
+
+    let params = json!(["00".repeat(32)]);
+    let (_, v) = rpc(&node, "getrawtransaction", params.clone()).await;
+    assert_eq!(v["error"]["code"], -1);
+    assert_eq!(
+        v["error"]["message"],
+        "Transaction lookup failed; try again"
+    );
+    assert_eq!(b.with(|s| s.raw_tx_calls), 1);
+
+    // Regtest follows headers alone. Load the verified bodies before
+    // history checks the votes, or it will return busy first.
+    for block in &blocks[155..=160] {
+        node.get_block(block.block_hash()).await.unwrap();
+    }
+    let (client, server) = tokio::io::duplex(4096);
+    tokio::spawn(serve_connection(
+        node.clone(),
+        Ipv4Addr::LOCALHOST.into(),
+        server,
+    ));
+    let mut client = BufReader::new(client);
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "blockchain.scripthash.get_history",
+        "params": ["00".repeat(32)],
+    });
+    let mut get_history = async || {
+        client
+            .get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(65), client.read_line(&mut line))
+            .await
+            .expect("Electrum reply")
+            .unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let empty = json!({"jsonrpc": "2.0", "id": 1, "result": []});
+    // Pin today's behaviour. history_vote_version still counts B without
+    // a height. When it shares at_tip's rule, expect need_explorers here.
+    assert_eq!(get_history().await, empty);
+
+    node.tick().await;
+    assert_eq!(node.status()["sources"][1]["tip_height"], 160);
+    let (_, v) = rpc(&node, "getrawtransaction", params).await;
+    assert_eq!(v["error"]["code"], -5);
+    assert_eq!(
+        v["error"]["message"],
+        "No such mempool or blockchain transaction"
+    );
+
+    // Expire the first answer so the same script needs fresh votes.
+    let sessions = b.with(|s| s.history_isolations);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(get_history().await, empty);
+    assert!(b.with(|s| s.history_isolations) > sessions);
+}

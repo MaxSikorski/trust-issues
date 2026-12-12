@@ -345,7 +345,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | finding_a_transaction_in_a_verified_block_clears_its_refusal | A broadcast follow-up finds the transaction in a verified block and clears the warning without a new tip or a ban. |
 | serving_our_pending_broadcast_clears_its_transaction_refusal | Both plain and verbose lookups clear the warning when they serve our own verified broadcast. |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (167)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (180)
 | Test | Checks |
 |---|---|
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
@@ -515,6 +515,19 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | non_verbose_getrawtransaction_gives_bytes_without_a_block | Non-verbose `getrawtransaction` (LDK's default) gives our own broadcast's bytes with one or every explorer paused, and a tx below an unwalked checkpoint |
 | unconfirmed_and_unknown_count_only_from_explorers_at_our_tip | Two explorers stuck below the tx's block can't call it unconfirmed while the current one is paused (-1). Their "not found" for our tip block's coinbase gives -1, not -5, verbose or not, and so does a tx only a failing explorer knows |
 | explorers_left_on_the_losing_branch_cannot_call_a_tx_unconfirmed | Two explorers on the losing branch, whose block 6 holds the tx too, can't call it unconfirmed on ours (-1 while the winning explorer is paused) |
+| an_unspent_vote_cast_before_the_explorer_saw_our_tip_does_not_count | Two explorers say "unspent" before seeing our tip's spend. Catching up during the lookup still gives `gettxout` null |
+| a_gettxout_that_straddles_a_new_block_answers_unsure | A new block spends the coin while `gettxout` waits. The call returns null without an error and a fresh lookup proves the spend |
+| a_not_found_cast_before_the_explorer_saw_our_tip_is_not_final | Two explorers say "not found" before seeing the tx in our tip. Even if both catch up before the last reply, plain and verbose `getrawtransaction` give -1 |
+| an_unconfirmed_vote_cast_before_the_block_is_not_final | A mempool tx is mined while the status lookups are in flight. Verbose `getrawtransaction` gives -1 or the proven block hash |
+| two_explorers_at_our_tip_still_answer_and_cost_no_extra_requests | With two current explorers, checks the unspent output and best block, an unconfirmed tx and -5 for an unknown tx. Counts every request and checks one outspend per explorer |
+| a_voter_that_falls_off_our_tip_mid_call_does_not_count | One of two unspent voters moves to a same-height fork during the funding lookup. Our tip stays put and `gettxout` gives null |
+| gettxout_rejects_unspent_votes_left_at_the_old_tip | A third explorer shows us the block that spends the coin. Both unspent voters stay at the old tip and `gettxout` gives null |
+| getrawtransaction_rejects_unconfirmed_votes_left_at_the_old_tip | Only one explorer sees the block that mined the tx. Verbose `getrawtransaction` gives its block hash or -1 if that explorer already answered |
+| an_unconfirmed_vote_cast_before_the_explorer_saw_our_tip_is_not_final | Two explorers see our tip only after saying "unconfirmed". Their early replies give -1. A vote cast while a source is marked bad still fails when its ban expires |
+| an_unspent_voter_that_cools_off_during_the_funding_lookup_does_not_count | A tip poll rate-limits one of two voters. Even with proof of the funding tx, `gettxout` gives null |
+| an_unspent_vote_does_not_revive_when_the_voter_returns_to_our_tip | Two unspent voters leave our tip and return before the last reply. Our tip still spends the coin and `gettxout` gives null |
+| a_not_found_cast_while_banned_does_not_count_after_the_ban_expires | An explorer at our tip says "not found" while banned. Even if its ban expires before the last reply, plain and verbose `getrawtransaction` give -1 |
+| an_explorer_paused_while_its_outspend_is_in_flight_makes_gettxout_unsure | An explorer at our tip is paused while its outspend answer is on the way. That `gettxout` gives null, and the next one answers from the other two |
 
 ## big_limits.rs: large witnesses, blocks and RPC bodies (23)
 
@@ -925,4 +938,4 @@ The request counts start after the node follows the new tip and the fixture warm
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 788 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 801 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

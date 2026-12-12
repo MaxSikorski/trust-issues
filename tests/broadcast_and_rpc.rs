@@ -5650,3 +5650,574 @@ async fn explorers_left_on_the_losing_branch_cannot_call_a_tx_unconfirmed() {
     let v = rpc(&node, "getrawtransaction", json!([id, true])).await.1;
     assert_eq!(v["error"]["code"], -1, "{v}");
 }
+
+// ---------- Votes across a tip poll ----------
+
+fn chain_with_funding() -> (Vec<bitcoin::Block>, bitcoin::Transaction) {
+    use bitcoin::hashes::Hash;
+    use bitcoin::{ScriptBuf, WScriptHash};
+
+    let mut blocks = build_chain(1, 1);
+    let mut funding = spend(&blocks[1].txdata[0], 0, 1_000_000, 4);
+    funding.output[0].script_pubkey = ScriptBuf::new_p2wsh(&WScriptHash::from_byte_array([4; 32]));
+    let b2 = mine(&blocks[1].header, 2, vec![funding.clone()], 1, REGTEST_BITS);
+    blocks.push(b2);
+    extend(&mut blocks, 3, 1);
+    (blocks, funding)
+}
+
+fn chain_with_spend() -> (Vec<bitcoin::Block>, bitcoin::Transaction) {
+    let (mut blocks, funding) = chain_with_funding();
+    let spender = spend(&funding, 0, 900_000, 5);
+    blocks.push(mine(&blocks[5].header, 6, vec![spender], 1, REGTEST_BITS));
+    (blocks, funding)
+}
+
+// A and A2 answer from block 5. C sets our starting tip. Slow holds the
+// lookup open while we poll again, always one block behind us.
+struct TipRace {
+    node: Arc<Node>,
+    a: Arc<FakeSource>,
+    a2: Arc<FakeSource>,
+    c: Arc<FakeSource>,
+    slow: Arc<FakeSource>,
+}
+
+impl TipRace {
+    async fn start(blocks: &[bitcoin::Block], tip: u32, rotation: usize) -> Self {
+        let [a, a2, slow, c] =
+            ["a", "a2", "slow", "c"].map(|name| FakeSource::honest(name, blocks));
+        for source in [&a, &a2] {
+            source.with(|s| s.visible = 5);
+        }
+        c.with(|s| s.visible = tip);
+        slow.with(|s| s.visible = tip - 1);
+        let mut sources = [a.clone(), a2.clone(), slow.clone(), c.clone()];
+        // With C paused, the first three rotations still try each starting source.
+        sources.rotate_left(rotation);
+        let (node, _) = started_node(&sources, blocks).await;
+        assert_eq!(node.with_chain(|ch| ch.tip_height()), tip);
+        slow.with(|s| s.request_delay = Some(Duration::from_secs(10)));
+        Self {
+            node,
+            a,
+            a2,
+            c,
+            slow,
+        }
+    }
+
+    async fn pause_c(&self) {
+        let (_, pause) = rpc(&self.node, "pausesource", json!(["c"])).await;
+        assert!(pause["error"].is_null());
+    }
+
+    async fn show_block_six(&self) {
+        for source in [&self.a, &self.a2] {
+            source.with(|s| s.visible = 6);
+        }
+        self.poll_with_c_at_six().await;
+    }
+
+    async fn show_block_six_on_c_only(&self, block_five: bitcoin::BlockHash) {
+        for source in [&self.a, &self.a2] {
+            source.with(|s| s.tip_lie = Some(block_five));
+        }
+        self.poll_with_c_at_six().await;
+    }
+
+    async fn poll_with_c_at_six(&self) {
+        // Slow's in-flight request is already asleep. Let the poll run at once.
+        self.slow.with(|s| {
+            s.request_delay = None;
+            s.visible = 5;
+        });
+        self.c.with(|s| s.visible = 6);
+        self.node.tick().await;
+        assert_eq!(self.node.with_chain(|ch| ch.tip_height()), 6);
+    }
+
+    async fn get_txout_across_poll(&self, params: Value) {
+        let poll = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for source in [&self.a, &self.a2] {
+                assert_eq!(source.with(|s| s.outspend_calls), 1);
+            }
+            assert_eq!(self.slow.with(|s| s.outspend_calls), 0);
+            self.show_block_six().await;
+        };
+        let ((status, v), ()) = tokio::join!(rpc(&self.node, "gettxout", params), poll);
+        assert_eq!(status, 200);
+        assert!(v["error"].is_null());
+        assert_eq!(v.get("result"), Some(&Value::Null));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unspent_vote_cast_before_the_explorer_saw_our_tip_does_not_count() {
+    let (blocks, funding) = chain_with_spend();
+    let race = TipRace::start(&blocks, 6, 0).await;
+    // Only C has seen the block that spent the coin.
+    race.pause_c().await;
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    race.get_txout_across_poll(params).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gettxout_that_straddles_a_new_block_answers_unsure() {
+    let (blocks, funding) = chain_with_spend();
+    let race = TipRace::start(&blocks, 5, 0).await;
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    race.get_txout_across_poll(params.clone()).await;
+
+    // A fresh lookup gets the spender's bytes and proves the spend.
+    let spender = blocks[6].txdata[1].compute_txid();
+    let (status, v) = rpc(&race.node, "gettxout", params).await;
+    assert_eq!(status, 200);
+    assert!(v["error"].is_null());
+    assert_eq!(v.get("result"), Some(&Value::Null));
+    assert_eq!(race.a.with(|s| s.last_raw_tx), Some(spender));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_not_found_cast_before_the_explorer_saw_our_tip_is_not_final() {
+    let (blocks, _) = chain_with_spend();
+    let id = blocks[6].txdata[1].compute_txid().to_string();
+    for verbose in [true, false] {
+        let mut saw_both_early = false;
+        for rotation in 0..3 {
+            let race = TipRace::start(&blocks, 6, rotation).await;
+            race.pause_c().await;
+            let ((_, v), both_early) = tokio::join!(
+                rpc(&race.node, "getrawtransaction", json!([id, verbose])),
+                async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let reads = [&race.a, &race.a2].map(|s| s.with(|st| st.raw_tx_calls));
+                    race.show_block_six().await;
+                    reads == [1, 1]
+                }
+            );
+            if both_early {
+                saw_both_early = true;
+                assert_eq!(v["error"]["code"], -1);
+                assert_eq!(
+                    v["error"]["message"],
+                    "Transaction lookup failed; try again"
+                );
+            } else {
+                // A source asked after the poll can supply the transaction.
+                assert!(v["error"].is_null());
+                if verbose {
+                    assert_eq!(v["result"]["blockhash"], blocks[6].block_hash().to_string());
+                } else {
+                    assert!(v["result"].is_string());
+                }
+            }
+        }
+        assert!(
+            saw_both_early,
+            "both misses before the poll, verbose={verbose}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_vote_cast_before_the_block_is_not_final() {
+    let (blocks, _) = chain_with_spend();
+    let tx = &blocks[6].txdata[1];
+    let id = tx.compute_txid().to_string();
+    let mut saw_both_early = false;
+    for rotation in 0..3 {
+        let race = TipRace::start(&blocks, 5, rotation).await;
+        race.pause_c().await;
+        for source in [&race.a, &race.a2, &race.slow] {
+            source.with(|s| s.mempool.insert(tx.compute_txid(), tx.clone()));
+        }
+        let ((_, v), both_early) = tokio::join!(
+            rpc(&race.node, "getrawtransaction", json!([id, true])),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                // One raw copy suffices. The two votes are the status replies.
+                let reads = [&race.a, &race.a2].map(|s| s.with(|st| st.status_calls));
+                race.show_block_six().await;
+                reads == [1, 1]
+            }
+        );
+        saw_both_early |= both_early;
+        if v["error"].is_null() {
+            assert_eq!(v["result"]["blockhash"], blocks[6].block_hash().to_string());
+        } else {
+            assert_eq!(v["error"]["code"], -1);
+            assert_eq!(
+                v["error"]["message"],
+                "Transaction confirmation can't be checked yet; try again"
+            );
+        }
+    }
+    assert!(saw_both_early, "both unconfirmed replies before the poll");
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_explorers_at_our_tip_still_answer_and_cost_no_extra_requests() {
+    struct Counts {
+        calls: usize,
+        outspends: usize,
+        tx_reads: usize,
+        chain_reads: [usize; 4],
+    }
+
+    let (blocks, funding) = chain_with_funding();
+    let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    let (node, _) = started_node(&sources, &blocks).await;
+    let counts = || {
+        sources.each_ref().map(|source| {
+            source.with(|s| Counts {
+                calls: s.calls,
+                outspends: s.outspend_calls,
+                tx_reads: s.raw_tx_calls + s.status_calls + s.merkle_calls,
+                chain_reads: [
+                    s.raw_block_calls,
+                    s.header_calls,
+                    s.hash_at_calls,
+                    s.tip_height_calls,
+                ],
+            })
+        })
+    };
+    let check_cost = |before: [Counts; 2], outspends: usize, expected_reads: usize| {
+        let mut total_reads = 0;
+        for (old, new) in before.into_iter().zip(counts()) {
+            assert_eq!(new.outspends - old.outspends, outspends);
+            assert_eq!(new.chain_reads, old.chain_reads);
+            // tip_hash has no counter of its own. Every call must be accounted for.
+            let reads = new.tx_reads - old.tx_reads;
+            assert_eq!(new.calls - old.calls, outspends + reads);
+            total_reads += reads;
+        }
+        assert_eq!(total_reads, expected_reads);
+    };
+
+    let before = counts();
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    let (_, v) = rpc(&node, "gettxout", params).await;
+    assert_eq!(v["result"]["bestblock"], blocks[5].block_hash().to_string());
+    assert_eq!(v["result"]["confirmations"], 4);
+    check_cost(before, 1, 3); // Funding bytes, status and Merkle proof.
+
+    let pending = spend(&blocks[3].txdata[0], 0, 4000, 8);
+    for source in &sources {
+        source.with(|s| s.mempool.insert(pending.compute_txid(), pending.clone()));
+    }
+    let id = pending.compute_txid().to_string();
+    let before = counts();
+    let (_, v) = rpc(&node, "getrawtransaction", json!([id, true])).await;
+    assert_eq!(v["result"]["txid"], id);
+    assert!(v["result"].get("blockhash").is_none());
+    check_cost(before, 0, 3); // One copy and both statuses.
+
+    let unknown = spend(&blocks[1].txdata[0], 0, 1, 77).compute_txid();
+    let before = counts();
+    let params = json!([unknown.to_string(), true]);
+    let (_, v) = rpc(&node, "getrawtransaction", params).await;
+    assert_eq!(v["error"]["code"], -5);
+    check_cost(before, 0, 2); // Both raw lookups miss.
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_voter_that_falls_off_our_tip_mid_call_does_not_count() {
+    let (blocks, funding) = chain_with_funding();
+    let side = fork(&blocks, 4, 1, 9);
+    let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    let (node, _) = started_node(&sources, &blocks).await;
+    // Hold the funding lookup open after both unspent votes are in.
+    for source in &sources {
+        source.with(|s| s.raw_tx_delay = Some(Duration::from_secs(10)));
+    }
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    let poll = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for source in &sources {
+            assert_eq!(source.with(|s| s.outspend_calls), 1);
+        }
+        sources[0].set_chain(&side);
+        node.tick().await;
+        assert!(node.with_chain(|ch| ch.contains(&side[5].block_hash())));
+        assert_eq!(node.with_chain(|ch| ch.tip_hash()), blocks[5].block_hash());
+    };
+    let ((status, v), ()) = tokio::join!(rpc(&node, "gettxout", params), poll);
+    assert_eq!(status, 200);
+    assert!(v["error"].is_null());
+    assert_eq!(v.get("result"), Some(&Value::Null));
+}
+
+#[tokio::test(start_paused = true)]
+async fn gettxout_rejects_unspent_votes_left_at_the_old_tip() {
+    let (blocks, funding) = chain_with_spend();
+    let race = TipRace::start(&blocks, 5, 0).await;
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    let poll = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for source in [&race.a, &race.a2, &race.c] {
+            assert_eq!(source.with(|s| s.outspend_calls), 1);
+        }
+        assert_eq!(race.slow.with(|s| s.outspend_calls), 0);
+        race.show_block_six_on_c_only(blocks[5].block_hash()).await;
+    };
+    let ((status, v), ()) = tokio::join!(rpc(&race.node, "gettxout", params), poll);
+    assert_eq!(status, 200);
+    assert!(v["error"].is_null());
+    assert_eq!(v.get("result"), Some(&Value::Null));
+}
+
+fn assert_confirmation_retry(v: &Value) {
+    assert_eq!(v["error"]["code"], -1);
+    assert_eq!(
+        v["error"]["message"],
+        "Transaction confirmation can't be checked yet; try again"
+    );
+    assert!(v["result"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn getrawtransaction_rejects_unconfirmed_votes_left_at_the_old_tip() {
+    let (blocks, _) = chain_with_spend();
+    let tx = &blocks[6].txdata[1];
+    let id = tx.compute_txid().to_string();
+    let mut saw_both_early_retry = false;
+    for rotation in 0..4 {
+        let race = TipRace::start(&blocks, 5, rotation).await;
+        for source in [&race.a, &race.a2, &race.slow, &race.c] {
+            source.with(|s| s.mempool.insert(tx.compute_txid(), tx.clone()));
+        }
+        let ((_, v), both_early) = tokio::join!(
+            rpc(&race.node, "getrawtransaction", json!([id, true])),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let reads = [&race.a, &race.a2].map(|s| s.with(|st| st.status_calls));
+                race.show_block_six_on_c_only(blocks[5].block_hash()).await;
+                reads == [1, 1]
+            }
+        );
+        if v["error"].is_null() {
+            // Even with both replies in, C can prove the block if it follows Slow.
+            assert_eq!(v["result"]["blockhash"], blocks[6].block_hash().to_string());
+        } else {
+            assert_confirmation_retry(&v);
+            saw_both_early_retry |= both_early;
+        }
+    }
+    assert!(saw_both_early_retry, "C and both voters before the poll");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_vote_cast_before_the_explorer_saw_our_tip_is_not_final() {
+    let (blocks, funding) = chain_with_spend();
+    let tx = &blocks[6].txdata[1];
+    let id = tx.compute_txid().to_string();
+    let mut saw_both_early = false;
+    for rotation in 0..3 {
+        let race = TipRace::start(&blocks, 6, rotation).await;
+        race.pause_c().await;
+        for source in [&race.a, &race.a2, &race.slow] {
+            source.with(|s| s.mempool.insert(tx.compute_txid(), tx.clone()));
+        }
+        let ((_, v), both_early) = tokio::join!(
+            rpc(&race.node, "getrawtransaction", json!([id, true])),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let reads = [&race.a, &race.a2].map(|s| s.with(|st| st.status_calls));
+                race.show_block_six().await;
+                reads == [1, 1]
+            }
+        );
+        saw_both_early |= both_early;
+        if both_early || !v["error"].is_null() {
+            assert_confirmation_retry(&v);
+        } else {
+            assert_eq!(v["result"]["blockhash"], blocks[6].block_hash().to_string());
+        }
+    }
+    assert!(saw_both_early, "both unconfirmed replies before the poll");
+
+    // Isolate eligibility before the status request even when no tip changes.
+    // A serves the wrong bytes and is marked bad. A2 supplies the right ones.
+    let sources = ["a", "a2", "slow"].map(|name| FakeSource::honest(name, &blocks[..=5]));
+    let [a, a2, slow] = &sources;
+    slow.with(|s| s.visible = 4);
+    let (node, clock) = started_node(&sources, &blocks).await;
+    for source in &sources {
+        source.with(|s| s.mempool.insert(tx.compute_txid(), tx.clone()));
+    }
+    a.with(|s| s.raw_tx_override = Some(funding));
+    slow.with(|s| s.request_delay = Some(Duration::from_secs(10)));
+    let expire_ban = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!([a, a2].map(|s| s.with(|st| st.status_calls)), [1, 1]);
+        assert_eq!(node.status()["sources"][0]["bad"], true);
+        clock.advance(trust_issues::node::BAD_FOR_SECS);
+        assert_eq!(node.status()["sources"][0]["bad"], false);
+    };
+    let params = json!([id, true]);
+    let ((_, v), ()) = tokio::join!(rpc(&node, "getrawtransaction", params), expire_ban);
+    assert_confirmation_retry(&v);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unspent_voter_that_cools_off_during_the_funding_lookup_does_not_count() {
+    let (blocks, funding) = chain_with_funding();
+    let sources = ["a", "b"].map(|name| FakeSource::honest(name, &blocks));
+    let (node, _) = started_node(&sources, &blocks).await;
+    for source in &sources {
+        source.with(|s| s.raw_tx_delay = Some(Duration::from_secs(10)));
+    }
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    let poll = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for source in &sources {
+            assert_eq!(source.with(|s| s.outspend_calls), 1);
+        }
+        // The raw read is still asleep, so the tip poll takes the rate limit.
+        sources[0].with(|s| {
+            s.fail_next.push_back(SourceError::RateLimited {
+                retry_after: Some(60),
+            })
+        });
+        node.tick().await;
+        assert_eq!(node.status()["sources"][0]["cooling"], true);
+    };
+    let ((status, v), ()) = tokio::join!(rpc(&node, "gettxout", params), poll);
+    assert_eq!(sources[1].with(|s| s.merkle_calls), 1);
+    assert_eq!(status, 200);
+    assert!(v["error"].is_null());
+    assert_eq!(v.get("result"), Some(&Value::Null));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unspent_vote_does_not_revive_when_the_voter_returns_to_our_tip() {
+    let (blocks, funding) = chain_with_spend();
+    let sources = ["a", "a2", "slow", "c"].map(|name| FakeSource::honest(name, &blocks));
+    let [a, a2, slow, _] = &sources;
+    slow.with(|s| s.visible = 5);
+    let (node, _) = started_node(&sources, &blocks).await;
+    let check_voters = |height: u32| {
+        let status = node.status();
+        assert_eq!(status["sources"][0]["tip_height"], height);
+        assert_eq!(status["sources"][1]["tip_height"], height);
+        assert_eq!(node.with_chain(|ch| ch.tip_hash()), blocks[6].block_hash());
+    };
+    check_voters(6);
+    slow.with(|s| s.request_delay = Some(Duration::from_secs(10)));
+    let (_, pause) = rpc(&node, "pausesource", json!(["c"])).await;
+    assert!(pause["error"].is_null());
+    // They answer from block 5 before we learn that they left block 6.
+    for source in [a, a2] {
+        source.with(|s| s.visible = 5);
+    }
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    let poll = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for source in [a, a2] {
+            assert_eq!(source.with(|s| s.outspend_calls), 1);
+        }
+        assert_eq!(slow.with(|s| s.outspend_calls), 0);
+        slow.with(|s| s.request_delay = None);
+        node.tick().await;
+        check_voters(5);
+        for source in [a, a2] {
+            source.with(|s| s.visible = 6);
+        }
+        node.tick().await;
+        check_voters(6);
+    };
+    let ((status, v), ()) = tokio::join!(rpc(&node, "gettxout", params), poll);
+    assert_eq!(status, 200);
+    assert!(v["error"].is_null());
+    assert_eq!(v.get("result"), Some(&Value::Null));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_not_found_cast_while_banned_does_not_count_after_the_ban_expires() {
+    let (blocks, funding) = chain_with_funding();
+    let known = funding.compute_txid();
+    let missing = spend(&funding, 0, 900_000, 5).compute_txid();
+    for verbose in [true, false] {
+        // Startup leaves the rotation at zero. Only A and B are at our tip.
+        let sources = ["first", "a", "b", "last"].map(|name| FakeSource::honest(name, &blocks));
+        let [first, a, b, last] = &sources;
+        for source in [first, last] {
+            source.with(|s| s.visible = 4);
+        }
+        let (node, clock) = started_node(&sources, &blocks).await;
+        assert_eq!(node.with_chain(|ch| ch.tip_height()), 5);
+        for source in [first, last] {
+            source.with(|s| s.request_delay = Some(Duration::from_secs(10)));
+        }
+        a.with(|s| s.raw_tx_lie.insert(known, blocks[1].txdata[0].clone()));
+        let reads = || sources.each_ref().map(|s| s.with(|st| st.raw_tx_calls));
+        let ban_and_expire = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(reads(), [0, 0, 0, 0]);
+            assert_eq!(node.status()["sources"][1]["bad"], false);
+
+            // While First sleeps, the next lookup rotates to A. A lies only
+            // about the funding tx, which B then supplies.
+            let params = json!([known.to_string(), false]);
+            let (_, v) = rpc(&node, "getrawtransaction", params).await;
+            assert!(v["error"].is_null());
+            assert_eq!(reads(), [0, 1, 1, 0]);
+            assert_eq!(a.with(|s| s.last_raw_tx), Some(known));
+            assert_eq!(node.status()["sources"][1]["bad"], true);
+
+            // Wait for both misses, then let the ban end while Last sleeps.
+            // Neither voter's view of our tip changes.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert_eq!(reads(), [1, 2, 2, 0]);
+            for source in [a, b] {
+                assert_eq!(source.with(|s| s.last_raw_tx), Some(missing));
+            }
+            assert_eq!(node.status()["sources"][1]["bad"], true);
+            clock.advance(trust_issues::node::BAD_FOR_SECS);
+            assert_eq!(node.status()["sources"][1]["bad"], false);
+        };
+        let params = json!([missing.to_string(), verbose]);
+        let ((_, v), ()) = tokio::join!(rpc(&node, "getrawtransaction", params), ban_and_expire);
+        assert_eq!(reads(), [1, 2, 2, 1]);
+        assert_eq!(v["error"]["code"], -1, "verbose={verbose}");
+        assert_eq!(
+            v["error"]["message"],
+            "Transaction lookup failed; try again"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explorer_paused_while_its_outspend_is_in_flight_makes_gettxout_unsure() {
+    let (blocks, funding) = chain_with_funding();
+    let sources = ["a", "b", "c"].map(|name| FakeSource::honest(name, &blocks));
+    let [a, b, c] = &sources;
+    let (node, _) = started_node(&sources, &blocks).await;
+    c.with(|s| s.request_delay = Some(Duration::from_secs(10)));
+    let params = json!([funding.compute_txid().to_string(), 0]);
+    let pause = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for source in [a, b] {
+            assert_eq!(source.with(|s| s.outspend_calls), 1);
+        }
+        assert_eq!(c.with(|s| s.outspend_calls), 0);
+        let (_, v) = rpc(&node, "pausesource", json!(["c"])).await;
+        assert!(v["error"].is_null());
+    };
+    // C was at our tip when we asked and its answer is thrown away by the
+    // pause: it might have known of a spend, so this one call is unsure.
+    let ((status, v), ()) = tokio::join!(rpc(&node, "gettxout", params.clone()), pause);
+    assert_eq!(c.with(|s| s.outspend_calls), 1);
+    assert_eq!(status, 200);
+    assert!(v["error"].is_null());
+    assert_eq!(v.get("result"), Some(&Value::Null));
+
+    // The next call doesn't ask the paused explorer, and A and B agree.
+    let (_, v) = rpc(&node, "gettxout", params).await;
+    assert!(v["error"].is_null());
+    assert_eq!(v["result"]["value"], 0.01);
+    assert_eq!(c.with(|s| s.outspend_calls), 1);
+}

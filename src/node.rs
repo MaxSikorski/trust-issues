@@ -331,6 +331,8 @@ struct SourceState {
     /// hold kept the newest ones back: polling the same tip again keeps
     /// `follows_us`.
     traced_tip: Option<BlockHash>,
+    /// Invalidate earlier votes even if the source returns to the same tip.
+    tip_version: u64,
     /// Its latest tip runs past a header more than two hours ahead of our
     /// clock (see [`Node::follow_tip`]).
     ahead_of_clock: bool,
@@ -374,6 +376,14 @@ enum RequestKind {
 }
 
 impl SourceState {
+    fn set_tip_view(&mut self, follows_us: bool, traced_tip: Option<BlockHash>) {
+        if self.follows_us != follows_us || self.traced_tip != traced_tip {
+            self.tip_version += 1;
+            self.follows_us = follows_us;
+            self.traced_tip = traced_tip;
+        }
+    }
+
     fn allows_request(&self, now: u64, kind: RequestKind) -> bool {
         match kind {
             RequestKind::Lookup => self.paused_until <= now,
@@ -1505,6 +1515,7 @@ impl Node {
                     tip_height: None,
                     follows_us: false,
                     traced_tip: None,
+                    tip_version: 0,
                     ahead_of_clock: false,
                     catch_up_backoff: None,
                     resume_tip_walk: false,
@@ -3438,8 +3449,7 @@ impl Node {
             {
                 let mut st = lock(&self.sources[i].state);
                 st.tip_height = Some(h);
-                st.follows_us = true;
-                st.traced_tip = Some(tip);
+                st.set_tip_view(true, Some(tip));
                 st.ahead_of_clock = false;
             }
             self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
@@ -3450,7 +3460,8 @@ impl Node {
         // to our chain (held back by a retarget, say).
         {
             let mut st = lock(&self.sources[i].state);
-            st.follows_us = st.traced_tip == Some(tip);
+            let traced_tip = st.traced_tip;
+            st.set_tip_view(traced_tip == Some(tip), traced_tip);
             st.ahead_of_clock = false;
         }
         // Held just below a retarget until the walk back proves its
@@ -3583,8 +3594,7 @@ impl Node {
                         st.catch_up_backoff = None;
                     }
                     st.tip_height = h;
-                    st.follows_us = follows_us;
-                    st.traced_tip = follows_us.then_some(tip);
+                    st.set_tip_view(follows_us, follows_us.then_some(tip));
                 }
                 if follows_us {
                     self.clear_alarm(&format!("old-block-other-branch:{}", self.name(i)));
@@ -3827,7 +3837,8 @@ impl Node {
             wait_secs,
         });
         st.last_error = Some(reason);
-        st.follows_us = false;
+        let traced_tip = st.traced_tip;
+        st.set_tip_view(false, traced_tip);
     }
 
     /// Walk back from the checkpoint by up to `max` steps (see
@@ -5200,7 +5211,12 @@ impl Node {
     /// The first bytes from `order` that hash to `txid`. -5 only when two
     /// sources at our tip say they don't know it and none failed (one that's
     /// behind may not have the block it's in yet); anything else is "try again".
-    async fn source_tx(&self, txid: Txid, order: &[usize]) -> Result<Transaction, RpcError> {
+    async fn source_tx(
+        &self,
+        txid: Txid,
+        order: &[usize],
+        stamp: (BlockHash, u32),
+    ) -> Result<Transaction, RpcError> {
         let mut not_found = Vec::new();
         let mut unsure = false;
         let mut lookup = CopyLookup::new(self, DataId::Tx(txid));
@@ -5209,12 +5225,14 @@ impl Node {
                 unsure = true;
                 continue;
             }
+            let (eligible, version) = self.vote_state(i, stamp);
             match self.call(i, |s| source_raw_tx(s, txid)).await {
                 Ok(raw) => match self.check_tx_copy(i, txid, &raw, Some(&mut lookup)) {
                     Some(tx) => return Ok(tx),
                     None => unsure = true,
                 },
-                Err(SourceError::NotFound) => not_found.push(i),
+                Err(SourceError::NotFound) if eligible => not_found.push((i, version)),
+                Err(SourceError::NotFound) => {}
                 Err(_) => unsure = true,
             }
         }
@@ -5222,7 +5240,7 @@ impl Node {
         // an outstanding refusal for this transaction.
         if unsure
             || self.unreadable_warning(DataId::Tx(txid))
-            || self.count_at_our_tip(&not_found) < MIN_AGREEING
+            || self.votes_stand(stamp, &not_found) < MIN_AGREEING
         {
             return Err(RpcError::new(
                 RPC_MISC_ERROR,
@@ -5239,11 +5257,12 @@ impl Node {
     /// (non-verbose `getrawtransaction`): no confirmation lookups, so a
     /// failing status endpoint can't hide bytes we hold or can check.
     pub async fn get_raw_tx(&self, txid: Txid) -> Result<Transaction, RpcError> {
+        let stamp = self.tip_stamp();
         if let Some((tx, _)) = self.pending_tx(txid) {
             self.clear_unreadable(DataId::Tx(txid));
             return Ok(tx);
         }
-        self.source_tx(txid, &self.rotated()).await
+        self.source_tx(txid, &self.rotated(), stamp).await
     }
 
     /// A verified transaction and, when proven, the best-chain block it's in.
@@ -5255,6 +5274,14 @@ impl Node {
         &self,
         txid: Txid,
     ) -> Result<(Transaction, Option<(BlockHash, u32)>), RpcError> {
+        self.get_tx_at(txid, self.tip_stamp()).await
+    }
+
+    async fn get_tx_at(
+        &self,
+        txid: Txid,
+        stamp: (BlockHash, u32),
+    ) -> Result<(Transaction, Option<(BlockHash, u32)>), RpcError> {
         let ours = self
             .pending_tx(txid)
             .inspect(|_| self.clear_unreadable(DataId::Tx(txid)));
@@ -5265,11 +5292,12 @@ impl Node {
         let order = self.rotated();
         let tx = match ours {
             Some((tx, _)) => tx,
-            None => self.source_tx(txid, &order).await?,
+            None => self.source_tx(txid, &order, stamp).await?,
         };
         let mut unconfirmed = Vec::new();
         let mut unsure = false;
         for i in order {
+            let (eligible, version) = self.vote_state(i, stamp);
             match self.verified_confirmation(i, txid, None).await {
                 Ok(Some((block, height))) if our_broadcast => {
                     if let Some(mined) = self.transaction_in_block(i, txid, block, None).await {
@@ -5278,11 +5306,12 @@ impl Node {
                     unsure = true;
                 }
                 Ok(Some(conf)) => return Ok((tx, Some(conf))),
-                Ok(None) => unconfirmed.push(i),
+                Ok(None) if eligible => unconfirmed.push((i, version)),
+                Ok(None) => {}
                 Err(()) => unsure = true,
             }
         }
-        if unsure || self.count_at_our_tip(&unconfirmed) < MIN_AGREEING {
+        if unsure || self.votes_stand(stamp, &unconfirmed) < MIN_AGREEING {
             return Err(RpcError::new(
                 RPC_MISC_ERROR,
                 "Transaction confirmation can't be checked yet; try again",
@@ -5479,49 +5508,68 @@ impl Node {
         }
     }
 
-    /// Source `i` has seen every block a spend or a transaction could be in:
-    /// its latest tip is our tip, on our best chain. Only such a source may
-    /// say "unspent" (`gettxout`), "unconfirmed" or "not found"
-    /// (`getrawtransaction`). One block behind isn't enough: our tip block
-    /// can hold a spend, or the transaction itself, that never passed
-    /// through its mempool. (A lagging source is always further behind.)
-    fn at_our_tip(&self, i: usize, tip: u32) -> bool {
-        let traced = {
-            let st = lock(&self.sources[i].state);
-            let current =
-                st.usable(self.now()) && st.follows_us && st.tip_height.is_some_and(|t| t >= tip);
-            current.then_some(st.traced_tip).flatten()
-        };
-        // follows_us also holds for a known side branch, which may not
-        // have the block with the spend.
-        traced.is_some_and(|t| self.read_chain().is_best(&t))
+    /// One best block for the whole lookup, including any funding lookup.
+    fn tip_stamp(&self) -> (BlockHash, u32) {
+        let chain = self.read_chain();
+        (chain.tip_hash(), chain.tip_height())
     }
 
-    /// How many of `sources` are at our tip now (see [`Node::at_our_tip`]).
-    fn count_at_our_tip(&self, sources: &[usize]) -> usize {
-        let tip = self.read_chain().tip_height();
-        sources.iter().filter(|&&i| self.at_our_tip(i, tip)).count()
+    /// An "unspent", "unconfirmed" or "not found" vote needs a source that
+    /// showed us this exact tip before we asked. A poll while we wait can't
+    /// qualify an earlier answer. Even a same-height fork can miss a spend.
+    fn at_tip(&self, st: &SourceState, stamp: (BlockHash, u32)) -> bool {
+        st.usable(self.now()) && st.follows_us && st.traced_tip == Some(stamp.0)
+    }
+
+    fn vote_state(&self, i: usize, stamp: (BlockHash, u32)) -> (bool, u64) {
+        let st = lock(&self.sources[i].state);
+        (self.at_tip(&st, stamp), st.tip_version)
+    }
+
+    /// Count only voters still eligible whose tip view hasn't changed since we asked.
+    fn votes_stand(&self, stamp: (BlockHash, u32), voters: &[(usize, u64)]) -> usize {
+        let chain = self.read_chain();
+        if chain.tip_hash() != stamp.0 {
+            return 0;
+        }
+        voters
+            .iter()
+            .filter(|&&(i, version)| {
+                let st = lock(&self.sources[i].state);
+                // A cooling source at our tip can still veto an unspent
+                // answer by failing to respond, but its vote can't count.
+                st.tip_version == version
+                    && self.at_tip(&st, stamp)
+                    && st.cooling_until.is_none_or(|t| t <= Instant::now())
+            })
+            .count()
     }
 
     /// bitcoind's `gettxout`. "Spent" can be proven; "unspent" can't, so it
     /// needs two sources at our tip agreeing, none of them failing to answer,
     /// and a proven confirmation, or we answer null.
     pub async fn get_txout(&self, txid: Txid, vout: u32) -> Result<Option<Value>, RpcError> {
-        let list = self.usable_list();
+        let stamp = self.tip_stamp();
+        let list: Vec<_> = self
+            .usable_list()
+            .into_iter()
+            .map(|i| (i, self.vote_state(i, stamp)))
+            .collect();
         let answers = join_all(
             list.iter()
-                .map(|&i| self.call(i, move |s| async move { s.outspend(txid, vout).await })),
+                .map(|&(i, _)| self.call(i, move |s| async move { s.outspend(txid, vout).await })),
         )
         .await;
         let outpoint = OutPoint { txid, vout };
         let mut unspent_voters = Vec::new();
         let mut unsure = false;
-        let tip = self.read_chain().tip_height();
-        for (&i, answer) in list.iter().zip(answers) {
-            if self.paused(i, self.now()) {
-                continue;
-            }
+        for ((i, (eligible, version)), answer) in list.into_iter().zip(answers) {
             match answer {
+                // A source at our tip before or after the request might know of a spend.
+                Err(_) if eligible || self.at_tip(&lock(&self.sources[i].state), stamp) => {
+                    unsure = true;
+                }
+                Ok(_) if self.paused(i, self.now()) => continue,
                 Ok(o) if o.spent => match o.txid {
                     Some(spender) => match self.check_spend(i, spender, outpoint, None).await {
                         SpendCheck::Proven => return Ok(None),
@@ -5535,30 +5583,25 @@ impl Node {
                     },
                     None => unsure = true,
                 },
-                Ok(_) if self.at_our_tip(i, tip) => unspent_voters.push(i),
-                // A source at our tip that didn't answer might know of a spend.
-                Err(_) if self.at_our_tip(i, tip) => unsure = true,
+                Ok(_) if eligible => unspent_voters.push((i, version)),
                 _ => {}
             }
         }
-        if unsure || unspent_voters.len() < MIN_AGREEING {
+        if unsure || self.votes_stand(stamp, &unspent_voters) < MIN_AGREEING {
             return Ok(None);
         }
-        let Ok((tx, Some((_, height)))) = self.get_tx(txid).await else {
+        let Ok((tx, Some((_, height)))) = self.get_tx_at(txid, stamp).await else {
             return Ok(None);
         };
         let Some(out) = tx.output.get(vout as usize) else {
             return Ok(None);
         };
-        // get_tx can catch a voter lying (marked bad), and a voter can be
+        // get_tx_at can catch a voter lying (marked bad), and a voter can be
         // paused or fall behind meanwhile: count only those still eligible.
-        if self.count_at_our_tip(&unspent_voters) < MIN_AGREEING {
+        if self.votes_stand(stamp, &unspent_voters) < MIN_AGREEING {
             return Ok(None);
         }
-        let (tip_hash, tip_height) = {
-            let c = self.read_chain();
-            (c.tip_hash(), c.tip_height())
-        };
+        let (tip_hash, tip_height) = stamp;
         let script = &out.script_pubkey;
         let mut spk = json!({
             "hex": script.as_bytes().to_lower_hex_string(),

@@ -510,6 +510,36 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | unconfirmed_and_unknown_count_only_from_explorers_at_our_tip | Two explorers stuck below the tx's block can't call it unconfirmed while the current one is paused (-1). Their "not found" for our tip block's coinbase gives -1, not -5, verbose or not, and so does a tx only a failing explorer knows |
 | explorers_left_on_the_losing_branch_cannot_call_a_tx_unconfirmed | Two explorers on the losing branch, whose block 6 holds the tx too, can't call it unconfirmed on ours (-1 while the winning explorer is paused) |
 
+## big_limits.rs: large witnesses, blocks and RPC bodies (23)
+
+These generated regtest spends test which bytes are passed on. The fakes do not judge whether a spend could be mined or relayed by a real node.
+
+| Test | Checks |
+|---|---|
+| the_builders_hit_bitcoins_limits_exactly | Both scripts use an unknown witness version. Mixed witness items bring the spend to 400,000 weight units and the committed block to 4,000,000. |
+| a_max_weight_unknown_version_spend_is_broadcast_byte_for_byte | The router returns the txid and both explorers receive exactly the hex passed on by the client. |
+| testmempoolaccept_passes_a_max_weight_unknown_version_spend | Uppercase and lowercase hex give the same local preflight answer, virtual size and distinct txid and wtxid. Neither call broadcasts. |
+| getrawtransaction_returns_the_big_spend_whole | Plain and verbose reads reproduce the spend in the mempool and after mining. Checks every witness item, output address and the effect of specifying a block hash. |
+| gettxout_shows_an_unknown_version_output_then_null_once_the_big_spend_is_mined | Checks output scripts and addresses for versions 2 through 16. After mining, gettxout checks the spender's inputs and returns null. Separate verbose reads prove the confirmation through both explorers. |
+| gettxout_never_says_unspent_with_missing_or_wrong_proofs | Missing and false proofs both leave the output null. A false proof also gets its source marked bad. |
+| the_suites_own_merkle_proof_for_the_big_spend_passes_and_tampered_ones_fail | Builds and verifies the spend's branch in the full block. Changing a sibling, position, txid or header breaks the proof. |
+| validateaddress_accepts_unknown_version_addresses_and_pins_the_128_character_rule | Versions 2 through 16 include 40-byte programs and omit isscript. The parser sees 128 characters. The length guard rejects 129, so a future address longer than 128 would be called invalid. |
+| one_weight_unit_over_the_standard_limit_is_still_passed_to_the_explorers | A 400,001-weight spend is passed on unchanged to both explorers. |
+| a_64_byte_non_witness_part_is_refused_by_preflight_and_proofs_but_still_broadcast | Preflight and the proof checker refuse the 64-byte base even with a large witness. `sendrawtransaction` still passes the spend to both explorers. This test records the gap for a later lane. |
+| a_many_input_spend_stays_inside_the_normal_request_budget | With 4, 5, 9 and 101 parents, checks the default buckets, preflight cost per input, four-parent fee limit, eight conflict lookups per source and the next poll. History reads the parents and lists the 9-parent spend. It omits the 101-parent spend after reading only the child. |
+| verify_block_accepts_a_max_weight_block_and_refuses_tampered_copies | Verifies every byte of the full block. Flipped and stripped witnesses break its commitment. A short body fails to decode. |
+| todays_block_proof_still_checks_the_commitment_one_weight_unit_over | Today's proof checker authenticates a 4,000,001-weight body and still catches a changed witness. It does not enforce the block weight limit. |
+| a_bad_big_block_marks_its_source_and_only_the_honest_copy_is_cached | A flipped witness, stripped witnesses, a short body or a changed coinbase gets the source marked bad. Only the other explorer's copy is served and cached once available. |
+| todays_getrawtransaction_can_return_a_swapped_mined_witness_without_a_block_hash | Today's plain and verbose reads can return a changed witness with the same txid. Naming the block selects its committed copy. |
+| one_size_refusal_still_returns_the_txid_without_leaking_the_transaction | One explorer refuses for size and the other takes the spend. The logs and the RPC error on retry omit the first 40 and 80 hex characters, the last 80 and the previous output's txid in wire order. |
+| sixteen_max_weight_blocks_are_fetched_once_and_served_from_the_cache | One poll connects 16 blocks. Two rounds of getblock return every byte with one download per block. Reusing spends across blocks tests transport and the cache only. The same coins are spent 16 times, so this cannot establish spend validity. |
+| a_max_weight_sendrawtransaction_body_fits_the_rpc_body_limit | The body fits below the RPC limit and contains the hex exactly once. Its size equals the hex length plus the JSON overhead. Both explorers receive the same bytes. |
+| the_rpc_body_limit_is_exactly_two_mebibytes | A padded 2,097,152-byte request gets 200. One more byte gets 413 and an empty body. |
+| an_oversized_body_sent_in_chunks_is_still_refused | Without Content-Length, 64 KiB chunks followed by one extra byte still get 413. |
+| a_broken_or_stalled_body_never_dispatches_a_partial_broadcast | Even complete JSON waits for the end of the body. A stream error gets 400 and a stalled stream gets 408 on paused time. Neither broadcasts. |
+| an_oversized_body_without_a_login_gets_401_not_413 | The router returns 401 without polling the oversized body. |
+| a_batch_of_two_big_broadcasts_fits_and_three_do_not | Two distinct spends are passed on and return two txids. The three-spend batch exceeds the byte limit and gets 413 before any broadcast. |
+
 ## saved_state.rs: restarts (25)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
 
@@ -606,12 +636,11 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (134)
+## electrum.rs: the Electrum TCP protocol (133)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
 | batches_preserve_request_styles_ids_and_notifications | Mixed 1.0 and 2.0 responses retain their IDs, a notification gets no reply, 100 requests succeed and 101 get an error |
-| line_limit_accepts_512_kib_and_closes_on_the_next_byte | A full 512 KiB frame succeeds, and an overlong frame closes the stream before a newline arrives |
 | features_banner_and_static_methods_describe_this_node | Regtest genesis, protocol and server versions, source count, sync status, relay fee, fee histogram and peers |
 | header_subscriber_receives_the_new_proven_tip_on_an_idle_socket | The initial tip and the notification both match generated headers, and a partially received ping survives the tip change |
 | single_headers_cross_check_old_heights_and_refuse_checkpoint_proofs | Local and cross-checked old headers, a missing vote, an old range, and both checkpoint proof refusals |
@@ -744,6 +773,29 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | a_bluewallet_balance_batch_over_slow_explorers_gets_every_balance | Explorers take 600 ms a request. BlueWallet's 200-address balance batch gets "Batch limit exceeded", and the same requests sent one at a time (as BlueWallet does next) all get a balance, where the batch used to end in "busy" after 120 s. |
 | a_bluewallet_verbose_batch_never_leaves_an_item_without_a_fallback | No explorer will give a transaction's status. A BlueWallet verbose batch never gets an item error BlueWallet can't recover from: it gets "Batch limit exceeded", the confirmed transaction then comes one at a time with 4 confirmations, and the unknown one is an error BlueWallet's unbatched path leaves out. |
 
+## electrum_limits.rs: Electrum request size and time limits (12)
+
+| Test | Checks |
+|---|---|
+| a_synthetic_witness_v2_output_transaction_near_the_standard_weight_limit_is_broadcast_and_read_back | A synthetic transaction just under 400,000 weight units has a witness-v2 output and 5,777-byte witness items. It is not a valid spend. Both honest explorers receive it and the read-back matches byte for byte. |
+| an_explorer_can_swap_the_witness_of_an_unconfirmed_read_back | Records a known limit. An explorer can change one witness byte, keeping the txid but changing the wtxid, and the node returns the altered transaction. |
+| a_line_of_many_tiny_values_is_refused_before_parsing | A ping with 149,000 tiny objects fits the byte limit but gets one -32600 complexity error. The next ping succeeds on the same connection. |
+| a_line_at_the_value_limit_is_still_answered | A ping at 8,192 structural bytes succeeds. One more scalar or an enclosing batch exceeds the limit. Punctuation in strings is ignored and a refusal leaves the idle deadline unchanged. |
+| a_raw_value_string_cannot_hide_an_over_limit_array | A ping with 8,193 scalars hidden in a string under an escaped private RawValue key gets a -32700 parse error. |
+| a_line_exactly_at_the_cap_is_parsed | A ping padded to 1,048,576 bytes before the newline succeeds. |
+| a_line_one_byte_over_the_cap_gets_one_error_then_the_close | One byte over the cap gets a single JSON-RPC error with a null ID and code -32600. The connection closes without answering the next ping. |
+| an_endless_line_is_cut_off_at_the_cap_not_read_to_the_end | With no newline, the server reads at most 4 KiB past the cap and the writer sends at most 8 KiB past it. The error and close arrive before the frame timer expires. |
+| the_cap_is_per_line_not_per_connection | Three 600 KiB pings succeed on one connection before an oversized line gets the error and a close. |
+| an_oversized_batch_gets_the_same_single_error | An oversized batch gets one error object and the connection closes. |
+| a_slow_upload_is_cut_off_at_30_seconds_with_no_reply | Records a known limit we want to fix. A broadcast still arriving 30 seconds after its first byte is dropped without a reply or relay even with steady progress every 10 seconds. It succeeds with a 29-second pause. |
+| a_client_that_never_reads_cannot_hold_a_connection_open | The first 64 bytes of the size error reach the unread buffer before the original 30 seconds expire. An ordinary blocked reply returns a timeout. Both release the last slot for the peer. |
+
+## electrum_parse_memory.rs: peak allocation per request (1)
+
+| Test | Checks |
+|---|---|
+| a_request_line_cannot_cost_more_than_16_mib_to_parse | Peak live allocation rises by less than 4 MiB when refusing 149,000 small objects and less than 16 MiB when answering a 1 MiB ping with 4,094 small objects at the value limit. |
+
 ## electrum_unreadable.rs (3)
 
 | Test | Checks |
@@ -752,11 +804,14 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | electrum_refuses_an_unreadable_transaction_without_blame | A fresh or remembered refusal asks the wallet to retry without banning anyone. Three genuine misses still give -5. |
 | electrum_skips_an_unreadable_copy_seen_while_waiting_on_another_source | A wallet waiting on a slow miss reuses the refusal another wallet received meanwhile. The source sends the unreadable transaction once. |
 
-## src/electrum.rs: unit tests (2)
+## src/electrum.rs: unit tests (5)
 
 | Test | Checks |
 |---|---|
 | p2wpkh_scripthash_reverses_the_electrum_wire_bytes_once | Compares a fixed P2WPKH script digest with its reversed Electrum hex and rejects malformed lengths and characters |
+| the_value_limit_counts_openers_and_commas | Accepts exactly 8,192 opening delimiters and commas in total and refuses one more. |
+| the_value_limit_ignores_structure_inside_escaped_strings | Skips punctuation after an escaped quote and counts structure after a string ending in an escaped backslash. |
+| a_full_line_never_reserves_more_than_the_cap | Reading a full line in 8,191-byte chunks plus a final 128 bytes keeps capacity at or below 1 MiB. |
 | large_frame_storage_is_released_before_the_next_read | Recycling a maximum-size frame leaves at most 64 KiB of buffer capacity |
 
 ## src/node/history.rs: unit tests (21)
@@ -785,7 +840,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | below_base_omission_age_survives_decoded_eviction | Evicting all decoded transactions between two below-checkpoint proofs preserves the ten-minute omission warning. |
 | warmer_registering_between_install_and_ready_pins_six_blocks | The warmer registers with a chain installed before readiness. All six current bodies are pinned after readiness without a tip change. |
 
-## src/zmq/tests.rs: publisher and RPC (16)
+## src/zmq/tests.rs: publisher and RPC (21)
 
 | Test | Checks |
 |---|---|
@@ -805,11 +860,16 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | zmq_separate_endpoints_keep_only_peers_of_their_own_topic | With separate endpoints, a rawtx subscriber on the rawblock endpoint and a rawblock subscriber on the rawtx endpoint are closed (they would never be sent anything); a prefix of the endpoint's own topic stays and gets its notification. |
 | zmq_connections_use_tcp_keepalive | A subscriber connected through `PubSocket::bind` is held on a socket with TCP keepalive on, so one whose host vanishes without closing the connection is eventually dropped and its slot freed (Unix only). |
 | zmq_subscription_commands_and_legacy_cancels_match_prefixes | Exercises ZMTP 3.0 subscribe and unsubscribe, ZMTP 3.1 SUBSCRIBE and CANCEL, prefix matching, XSUB and PING/PONG. |
+| zmq_sixteen_max_weight_blocks_fit_a_stalled_peers_queue_with_framing | Sixteen serialized blocks plus the three frame headers, topic and sequence fit the byte cap. The 17th drops and the next message shows one gap. |
+| zmq_a_sixteen_block_catch_up_of_max_weight_blocks_reaches_a_stalled_subscriber_whole | After one node poll, the fast subscriber reads each of the 16 blocks under its own deadline. The stalled subscriber then receives all 16 in order. Reusing spends tests transport and cache behavior only. |
+| zmq_rawtx_carries_a_max_weight_unknown_version_broadcast_byte_for_byte | A repeated RPC broadcast is passed on to the subscriber once, with every byte intact and sequence zero. |
+| zmq_a_shared_endpoint_catch_up_of_big_blocks_gaps_but_never_stalls | With both topics on one endpoint the stalled peer misses 8 blocks and 73 transactions in this fixture. The chain reaches the tip and both sequences resume with whole messages. |
+| zmq_a_single_block_of_small_transactions_fills_a_shared_peers_message_queue | A block with 1,001 transactions reaches the message cap. The stalled peer misses one transaction and the block, then receives both topics again. |
 
 ## json_limits.rs: hostile JSON from the network (1)
 
 | Test | Checks |
 |---|---|
-| a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | Sends RUSTSEC-2026-0650 nesting (hidden in "$serde_json::private::RawValue" strings, as many layers as fit under the 512 KiB line limit) as Electrum params. Before serde_json 1.0.157 this overflowed the stack and aborted the process; now the request is refused and a new connection still gets server.version. |
+| a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 699 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 742 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

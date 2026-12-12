@@ -659,7 +659,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (133)
+## electrum.rs: the Electrum TCP protocol (142)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -723,6 +723,15 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | three_chain_pages_are_unioned_and_a_failed_second_page_is_incomplete | Both sources page through 60 entries. A cache hit makes no calls, and a failed second page after expiry leaves only one complete source |
 | two_hundred_full_pages_cannot_vote_for_completeness | One empty complete list bounds a 5,000-row pager. It stops after at most two chain pages and a mempool read. |
 | a_mempool_spend_subtracts_confirmed_funds_and_removes_only_its_prevout | Two confirmed outputs and a mempool spend produce a negative pending delta, one coin and a locally computed fee |
+| a_mempool_payment_notifies_between_blocks | A subscriber receives the pending payment's status on the same tip after one shared ID request per explorer. |
+| a_round_during_the_first_subscribe_keeps_the_wallet_connected | A poll during the first lookup leaves subscribe successful. The reply or a notification shows the payment, and removal still sends a null status. |
+| a_lagging_script_list_gets_another_look_on_the_same_tip | Both ID lists stay unchanged while one address index catches up. The second lookup notifies the wallet and shows 700 sats pending. |
+| a_slow_removal_cannot_hide_a_returning_payment | A payment returns while a removal lookup waits 35 seconds for chain pages. The wallet keeps or recovers the payment and its pending balance. |
+| an_idle_history_is_invalidated_before_a_new_subscription | A poll finds a payment to an idle script. A subscription inside the old answer's lifetime starts with the paid status. |
+| another_wallets_history_lookup_notifies_the_subscriber | After a failed poll and cache expiry, a second client's lookup notifies the first within two seconds without another address request. |
+| a_failed_push_recovers_from_another_history_lookup | An address request fails during a push. A successful direct lookup then supplies exactly one notification and no extra address requests. |
+| a_failed_refresh_after_another_wallets_lookup_retries_between_blocks | A subscriber fails to refresh after another wallet finds a payment. With unchanged ID lists, one retry after three polls delivers exactly one notification. |
+| mempool_notifications_arrive_in_order_one_at_a_time | Two delayed refreshes finish in subscription order, one delay apart. Both notifications match the histories read afterwards. |
 | address_subscriptions_retry_failed_tips_and_unsubscribe_stops_notifications | An initial null status survives a failed refresh, the next tip sends the changed status, and unsubscribe succeeds exactly once |
 | bluewallet_batches_and_sparrow_subscriptions_use_the_same_proven_payment | Checks all 60 BlueWallet batch replies across 20 hashes, then Sparrow’s version negotiation, tip, subscriptions, history, transaction and proof |
 | old_history_requires_a_cross_checked_header_for_wallet_followups | A missing deep-header vote fails closed. After agreement the wallet reuses the authenticated branch with zero explorer calls and retrieves the mined serialization. |
@@ -796,7 +805,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | a_bluewallet_balance_batch_over_slow_explorers_gets_every_balance | Explorers take 600 ms a request. BlueWallet's 200-address balance batch gets "Batch limit exceeded", and the same requests sent one at a time (as BlueWallet does next) all get a balance, where the batch used to end in "busy" after 120 s. |
 | a_bluewallet_verbose_batch_never_leaves_an_item_without_a_fallback | No explorer will give a transaction's status. A BlueWallet verbose batch never gets an item error BlueWallet can't recover from: it gets "Batch limit exceeded", the confirmed transaction then comes one at a time with 4 confirmations, and the unknown one is an error BlueWallet's unbatched path leaves out. |
 
-## open_wallet.rs: shared block scans and mempool lists (25)
+## open_wallet.rs: shared block scans and mempool lists (50)
 
 The request counts start after the node follows the new tip and the fixture warms the verified regtest block cache.
 
@@ -827,6 +836,31 @@ The request counts start after the node follows the new tip and the fixture warm
 | an_oversized_or_broken_id_list_falls_back_to_the_old_path | Invalid lists cost no byte reads. For 51 vouched IDs with no bytes, each explorer is tried once for the first ID. Both cases require four full lookups. |
 | a_script_baselined_at_an_older_tip_is_rescanned_from_its_own_mark | A quiet script takes the sole sample. Two paid scripts with different baseline heights recover their earlier credits and a shared payment locally. Both histories match fresh lookups. |
 | a_cached_mempool_id_is_rechecked_for_a_new_script_without_refetching_it | A previously unrelated transaction pays a newly watched script. Two address lists are still required, and only its parent needs another byte request. |
+| a_payment_listed_by_two_explorers_shows_within_one_poll | One poll finds a 700-sat receipt. Two ID lists, payment bytes and a full lookup including the parent cost 14 requests in total. |
+| a_payment_listed_by_one_explorer_is_not_shown | A lone nomination costs no byte reads. A second nomination triggers the lookup on the next round. |
+| a_list_counts_for_two_intervals_and_no_longer | One current nomination and one up to 60 seconds old can trigger a fetch. One millisecond later they cannot. A new tip or loss of voter status discards the vote. Showing the payment still needs two current script lists. |
+| a_third_list_can_vouch_after_two_fast_lists_disagree | The third explorer answers 100 ms after two disagreeing lists. Its vote triggers a byte fetch and finds the payment. |
+| a_missing_voters_nomination_counts_only_with_two_current_lists | An earlier nomination survives a slow reply. It can support a current nomination only when two lists arrived this round. |
+| leaving_and_regaining_the_tip_between_polls_costs_a_vote | A voter falls behind and catches up within one interval. Its earlier nomination cannot authorize a fetch. |
+| a_vote_can_expire_while_the_other_list_is_in_flight | A second vote arriving at 60 seconds counts. Starting at 60 seconds and arriving five seconds later does not. |
+| bytes_that_do_not_hash_to_the_id_are_rejected_on_the_timer_path | A wrong copy costs the supplier its vote. Retrying requires two remaining voters. With two liars the poll stops after one read. |
+| no_polling_while_nobody_is_subscribed | Ten minutes without subscriptions cost no ID requests. The next interval polls after subscribe and polling stops after unsubscribe. |
+| one_poll_per_interval_however_many_wallets | With 1, 40 or 100 scripts on up to ten connections, an hour after the baselines costs exactly 120 requests per explorer, all ID lists. Every script still has a cached answer at the end. |
+| a_block_gets_its_own_poll_after_discarding_a_timer_round | A block arrives during a five-second byte read. A fresh poll at the new tip leaves only the sample of ten subscriptions needing address requests. |
+| a_rate_limited_byte_read_keeps_the_vote_for_the_block_pass | One byte supplier returns HTTP 429. The other supplies both transactions and nine of ten subscriptions use the fast path. |
+| a_rate_limited_byte_read_keeps_the_vote_for_the_timer | The same byte limit during a timer poll allows the other explorer to supply both transactions. All ten answers survive their original expiry. |
+| a_confirmed_payment_does_not_leave_a_reused_pool_twice | A block confirms a pending payment inside the polling interval. The next round reports no departure and costs no address requests. |
+| a_block_scan_can_confirm_a_match_before_the_script_lists_agree | A block proves a payment missing from one address index. The reused poll leaves the locally confirmed answer available without another lookup. |
+| a_pass_at_the_same_tip_keeps_the_timers_nominations | A pass five seconds after the timer at the same tip preserves a lone nomination. A second explorer's next list triggers one byte fetch. |
+| a_new_block_and_the_timer_share_one_poll | Whichever starts first reserves the interval. A second poll five seconds later costs no list request. At 30 seconds the next poll is due. |
+| a_spend_of_a_known_coin_shows_unconfirmed | An outgoing transaction that pays no watched script removes the indexed coin and shows a 700-sat pending debit. |
+| a_transaction_irrelevant_to_every_script_is_fetched_once | Ten rounds read the transaction once. When a new script subscribes the next poll matches it from cached bytes. |
+| a_flood_of_ids_cannot_buy_more_than_the_fetch_cap | A 3,000-ID backlog costs 20 reads including retries, then skips five rounds. Skipping also works when nobody serves the first ID. Oversized, duplicate and malformed lists trigger no reads. |
+| one_flapping_list_cannot_buy_a_look_every_other_round | One explorer repeatedly drops and relists an ID but never lists it by address. Ten polls buy at most four full lookups and never show the payment. |
+| an_unresolved_match_shares_the_departure_limit_without_renewing_an_empty_answer | A recent departure defers a repeat lookup after the payment returns. The empty answer still expires, so a direct read finds the payment when both indexes agree. |
+| a_vouched_entry_that_disappears_gets_a_second_look | A disappearance triggers a full lookup. Subsequent disappearances wait three intervals per script, and a returning payment cancels a deferred lookup. |
+| a_round_that_fails_shows_nothing_and_breaks_nothing | Transport failure, a 60-second rate limit and a stalled source leave status unchanged. The 20-second deadline cuts two slow reads off after one completion. Recovery takes just one more dispatch. |
+| an_unchanged_script_costs_nothing_between_blocks | Fifty irrelevant transactions across ten rounds cost 50 byte reads and no script requests, even with a history read after every poll. |
 
 ## electrum_limits.rs: Electrum request size and time limits (12)
 
@@ -869,7 +903,7 @@ The request counts start after the node follows the new tip and the fixture warm
 | a_full_line_never_reserves_more_than_the_cap | Reading a full line in 8,191-byte chunks plus a final 128 bytes keeps capacity at or below 1 MiB. |
 | large_frame_storage_is_released_before_the_next_read | Recycling a maximum-size frame leaves at most 64 KiB of buffer capacity |
 
-## src/node/history.rs: unit tests (32)
+## src/node/history.rs: unit tests (34)
 
 | Test | Checks |
 |---|---|
@@ -903,6 +937,8 @@ The request counts start after the node follows the new tip and the fixture warm
 | a_dropped_poll_retries_the_scan_without_polling_twice | Cancelling a pass in flight leaves the local scan retryable. Both explorers receive only one ID request and no pool is published. |
 | idle_histories_cannot_wipe_subscribed_fast_answers | A sample and 99 other subscriptions refresh for three requests per explorer even with 4,901 idle histories. |
 | pending_arrivals_and_departures_are_reported_by_the_pass | Quiet blocks report the paid script when a vouched pending transaction appears and when it disappears. |
+| the_mempool_round_refuses_mainnet | With a ready generated regtest chain and a pinned script, changing the network setting to Bitcoin prevents all timer requests. |
+| a_tip_change_during_a_timer_round_discards_the_result | A fork during a pending byte read releases the shared gate without publishing an old pool or caching the returned transaction. |
 | an_idle_script_cannot_rewind_using_a_different_forks_ring | After a seven-block reorg only one script refreshes. The idle script loses its mark and looks up its history in full on the next block. |
 | one_pass_indexes_a_thousand_credits_within_the_history_budget | One transaction pays 1,000 pinned scripts. The pass reports all of them, indexes 1,000 outpoints and keeps verified and remembered bytes within 64 MiB. |
 
@@ -938,4 +974,4 @@ The request counts start after the node follows the new tip and the fixture warm
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 801 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 837 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

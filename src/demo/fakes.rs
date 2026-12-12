@@ -190,6 +190,8 @@ pub struct FakeState {
     pub missing_status: Option<Txid>,
     /// Return HTTP 404 for unknown txids. By default, return unconfirmed like Blockstream electrs.
     pub unknown_status_404: bool,
+    /// Includes reads cancelled during either delay.
+    pub raw_tx_starts: usize,
     pub raw_tx_calls: usize,
     pub last_raw_tx: Option<Txid>,
     pub isolated_calls: usize,
@@ -560,7 +562,10 @@ impl Source for FakeSource {
     }
 
     async fn raw_tx(&self, txid: Txid) -> Result<Vec<u8>, SourceError> {
-        if let Some(delay) = self.with(|s| s.raw_tx_delay) {
+        if let Some(delay) = self.with(|s| {
+            s.raw_tx_starts += 1;
+            s.raw_tx_delay
+        }) {
             crate::time::sleep(delay).await;
         }
         let mut s = self.guard().await?;

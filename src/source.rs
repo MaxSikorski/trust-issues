@@ -90,6 +90,10 @@ pub struct Outspend {
 /// Fee estimates in sat/vB, keyed by confirmation target in blocks.
 pub type FeeMap = BTreeMap<u16, f64>;
 
+/// Bound the shared /mempool/txids response before parsing it.
+#[cfg(feature = "server")]
+pub(crate) const MAX_MEMPOOL_TXIDS_BODY: usize = 256 * 1024;
+
 #[async_trait]
 pub trait Source: Send + Sync {
     /// A short label for logs and the status page (never a secret).
@@ -108,6 +112,10 @@ pub trait Source: Send + Sync {
         Err(SourceError::NotFound)
     }
     async fn scripthash_mempool_txs(&self, _sh: [u8; 32]) -> Result<Vec<HistoryItem>, SourceError> {
+        Err(SourceError::NotFound)
+    }
+    /// The complete list of distinct mempool transaction IDs, or an error.
+    async fn mempool_txids(&self) -> Result<Vec<Txid>, SourceError> {
         Err(SourceError::NotFound)
     }
 

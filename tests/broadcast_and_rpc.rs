@@ -61,6 +61,292 @@ impl RelayPair {
     }
 }
 
+fn counting_sources(blocks: &[bitcoin::Block]) -> [Arc<FakeSource>; 3] {
+    ["alice", "bob", "carol"].map(|name| {
+        let source = FakeSource::honest(name, blocks);
+        // A missing or broken bulk endpoint can return before the fake's
+        // guard. Give every request in these tests exactly one guard call.
+        source.with(|s| s.bulk_page = Some(10));
+        source
+    })
+}
+
+fn assert_recent_requests(node: &Node, sources: &[Arc<FakeSource>]) {
+    let status = node.status();
+    for (i, source) in sources.iter().enumerate() {
+        let n = calls(source);
+        assert_eq!(status["sources"][i]["name"], source.name());
+        assert_eq!(
+            status["sources"][i]["requests"],
+            json!({"total": n, "last_hour": n, "last_24h": n}),
+            "{}",
+            source.name()
+        );
+    }
+}
+
+fn assert_expired_requests(node: &Node, sources: &[Arc<FakeSource>]) {
+    let status = node.status();
+    for (i, source) in sources.iter().enumerate() {
+        assert_eq!(
+            status["sources"][i]["requests"],
+            json!({"total": calls(source), "last_hour": 0, "last_24h": 0})
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_counts_every_request_each_source_was_sent() {
+    let blocks = build_chain(5, 1);
+    let sources = counting_sources(&blocks);
+    let (node, _) = started_node(&sources, &blocks).await;
+    assert_recent_requests(&node, &sources);
+
+    // The fake increments calls after its delay. Status must already count
+    // the in-flight tip request. Let it finish before comparing totals.
+    let alice = &sources[0];
+    let before = calls(alice);
+    alice.with(|s| s.request_delay = Some(Duration::from_secs(1)));
+    let poll = node.tick();
+    tokio::pin!(poll);
+    assert!(futures::poll!(&mut poll).is_pending());
+    assert_eq!(node.status()["sources"][0]["requests"]["total"], before + 1);
+    poll.await;
+    alice.with(|s| s.request_delay = None);
+    assert_recent_requests(&node, &sources);
+
+    node.tick().await;
+    node.tick().await;
+    node.get_block(blocks[3].block_hash()).await.unwrap();
+    let parent = &blocks[2].txdata[0];
+    let out = node.get_txout(parent.compute_txid(), 0).await.unwrap();
+    assert!(out.is_some());
+    node.broadcast(&tx_hex(&spend(parent, 0, 4000, 8)))
+        .await
+        .unwrap();
+    let before = sources.each_ref().map(|s| calls(s));
+    assert_recent_requests(&node, &sources);
+    assert_recent_requests(&node, &sources);
+    assert_eq!(sources.each_ref().map(|s| calls(s)), before);
+}
+
+#[tokio::test]
+async fn request_counts_roll_off_after_an_hour_and_a_day() {
+    let blocks = build_chain(3, 1);
+    let sources = counting_sources(&blocks);
+    let (node, clock) = started_node(&sources, &blocks).await;
+    let initial = sources.each_ref().map(|s| calls(s));
+    clock.advance(3601);
+    let status = node.status();
+    for (i, n) in initial.into_iter().enumerate() {
+        assert!(n > 0);
+        assert_eq!(
+            status["sources"][i]["requests"],
+            json!({"total": n, "last_hour": 0, "last_24h": n})
+        );
+    }
+    node.tick().await;
+    let status = node.status();
+    for (i, source) in sources.iter().enumerate() {
+        let n = calls(source);
+        assert!(n > initial[i]);
+        assert_eq!(
+            status["sources"][i]["requests"],
+            json!({"total": n, "last_hour": n - initial[i], "last_24h": n})
+        );
+    }
+    clock.advance(86_400);
+    assert_expired_requests(&node, &sources);
+}
+
+#[tokio::test]
+async fn a_paused_source_counts_no_lookups_but_still_counts_broadcasts() {
+    let blocks = build_chain(3, 1);
+    let sources = counting_sources(&blocks);
+    let (node, _) = started_node(&sources, &blocks).await;
+    let [alice, bob, _] = &sources;
+    let (_, pause) = rpc(&node, "pausesource", json!(["alice"])).await;
+    assert!(pause["error"].is_null());
+    let before = calls(alice);
+    let bob_before = calls(bob);
+    assert_recent_requests(&node, &sources);
+    node.tick().await;
+    node.tick().await;
+    let parent = &blocks[1].txdata[0];
+    assert!(
+        node.get_txout(parent.compute_txid(), 0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(calls(alice), before);
+    assert!(calls(bob) > bob_before);
+    assert_recent_requests(&node, &sources);
+
+    node.broadcast(&tx_hex(&spend(parent, 0, 4000, 8)))
+        .await
+        .unwrap();
+    assert_eq!(alice.with(|s| s.received.len()), 1);
+    assert_eq!(calls(alice), before + 1);
+    assert_recent_requests(&node, &sources);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_refused_at_dispatch_by_a_pause_is_not_counted() {
+    use trust_issues::node::Clock;
+
+    struct StepBack {
+        next: ManualClock,
+        start: u64,
+    }
+
+    impl Clock for StepBack {
+        fn now(&self) -> u64 {
+            let now = self.next.now();
+            self.next.set(self.start);
+            now
+        }
+    }
+
+    let blocks = build_chain(1, 1);
+    let sources = [FakeSource::honest("alice", &blocks)];
+    let start = u64::from(blocks[1].header.time) + 60;
+    let clock = Arc::new(StepBack {
+        next: ManualClock::new(start),
+        start,
+    });
+    let mut limits = settings(Some((0, genesis().block_hash())));
+    limits.requests_per_sec = 1.0;
+    limits.burst = 1.0;
+    let node = Node::new(limits, vec![sources[0].clone()], clock.clone());
+    node.start().await.unwrap();
+    let before = calls(&sources[0]);
+    assert_eq!(before, 1); // The genesis check spent the only token.
+    assert_recent_requests(&node, &sources);
+
+    let mut lookup = std::pin::pin!(node.refresh_fees());
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let (_, pause) = rpc(&node, "pausesource", json!(["alice", 1])).await;
+    assert_eq!(pause["result"]["paused_until"], start + 60);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    // Let ReservedToken::dispatch see the pause expire for one clock read.
+    // Node::dispatched then sees the pause still in force.
+    clock.next.set(start + 60);
+    assert_eq!(lookup.await, 0);
+    assert_eq!(calls(&sources[0]), before);
+    assert_recent_requests(&node, &sources);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wallet_and_failed_requests_are_counted_too() {
+    let (blocks, funding) = chain_with_funding();
+    let sources = counting_sources(&blocks);
+    let (node, _) = started_node(&sources, &blocks).await;
+    let alice = &sources[0];
+    let before = calls(alice);
+    alice.with(|s| s.fail = Some(SourceError::Transport("down".into())));
+    node.tick().await;
+    assert_eq!(calls(alice), before + 1);
+    assert_recent_requests(&node, &sources);
+    alice.with(|s| {
+        s.fail = None;
+        s.fail_next.push_back(SourceError::RateLimited {
+            retry_after: Some(30),
+        });
+    });
+    node.tick().await;
+    assert_eq!(calls(alice), before + 1);
+    assert_recent_requests(&node, &sources);
+
+    // Cooldowns use the runtime timer, independent of the status clock.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    node.tick().await;
+    assert!(alice.with(|s| s.fail_next.is_empty()));
+    assert_eq!(calls(alice), before + 2);
+    assert_recent_requests(&node, &sources);
+    node.tick().await;
+    assert_eq!(calls(alice), before + 2);
+    assert_recent_requests(&node, &sources);
+
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let isolated = || {
+        sources
+            .iter()
+            .map(|s| s.with(|st| st.isolated_calls))
+            .sum::<usize>()
+    };
+    let before = isolated();
+    node.get_merkle(funding.compute_txid(), 2).await.unwrap();
+    assert!(isolated() > before);
+    assert_recent_requests(&node, &sources);
+}
+
+#[tokio::test]
+async fn request_counters_survive_a_clock_that_jumps() {
+    let blocks = build_chain(3, 1);
+    let sources = counting_sources(&blocks);
+    let (node, clock) = started_node(&sources, &blocks).await;
+    let start = node.now();
+    clock.set(start - 86_400);
+    node.tick().await;
+    assert_recent_requests(&node, &sources);
+    // The tick moved the newest bucket back a day, keeping all its calls.
+    // Returning to start ages even the calls made before the step by a day.
+    clock.set(start);
+    assert_expired_requests(&node, &sources);
+    for now in [start + 10 * 365 * 86_400, u64::MAX] {
+        let before = sources.each_ref().map(|s| calls(s));
+        clock.set(now);
+        node.tick().await;
+        let status = node.status();
+        for (i, source) in sources.iter().enumerate() {
+            let total = calls(source);
+            let new = total - before[i];
+            assert!(new > 0);
+            assert_eq!(
+                status["sources"][i]["requests"],
+                json!({"total": total, "last_hour": new, "last_24h": new})
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_windows_recover_after_the_clock_jumps_ahead_and_back() {
+    let blocks = build_chain(3, 1);
+    let sources = counting_sources(&blocks);
+    let (node, clock) = started_node(&sources, &blocks).await;
+    let start = node.now();
+    for ahead in [start + 10 * 365 * 86_400, u64::MAX] {
+        clock.set(ahead);
+        node.tick().await;
+        let before = sources.each_ref().map(|s| calls(s));
+        clock.set(start);
+        node.tick().await;
+        let status = node.status();
+        for (i, source) in sources.iter().enumerate() {
+            let total = calls(source);
+            let new = (total - before[i]) as u64;
+            assert!(new > 0);
+            let requests = &status["sources"][i]["requests"];
+            assert_eq!(requests["total"], total);
+            assert!(requests["last_hour"].as_u64().unwrap() >= new);
+            assert!(requests["last_24h"].as_u64().unwrap() >= new);
+        }
+
+        clock.advance(3601);
+        let status = node.status();
+        for (i, source) in sources.iter().enumerate() {
+            let requests = &status["sources"][i]["requests"];
+            assert_eq!(requests["total"], calls(source));
+            assert_eq!(requests["last_hour"], 0);
+            assert!(requests["last_24h"].as_u64().unwrap() > 0);
+        }
+        clock.advance(86_400);
+        assert_expired_requests(&node, &sources);
+    }
+}
+
 #[tokio::test]
 async fn pausing_sources_skips_polls_and_votes_without_weakening_agreement() {
     let blocks = build_chain(10, 1);
@@ -4119,6 +4405,79 @@ mod log;
 use log::LogSink;
 
 #[tokio::test]
+async fn the_log_says_when_an_operator_pauses_or_resumes_a_source() {
+    // Call the dispatcher directly to leave out the RPC method debug lines.
+    use trust_issues::rpc::dispatch;
+
+    let blocks = build_chain(3, 1);
+    let dirty = "ca\n\u{202e}rol";
+    let sources = ["alice", dirty, "same", "same"].map(|name| FakeSource::honest(name, &blocks));
+    let (node, _) = started_node(&sources, &blocks).await;
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    let pause = dispatch(&node, "pausesource", &json!(["alice", 5]))
+        .await
+        .unwrap();
+    let until = node.now() + 300;
+    assert_eq!(pause["paused_until"], until);
+    let text = sink.text();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("INFO") && text.contains("source=alice"));
+    assert!(text.contains("minutes=5") && text.contains(&format!("paused_until={until}")));
+
+    for was_paused in [true, false] {
+        let before = sink.text().len();
+        dispatch(&node, "resumesource", &json!(["alice"]))
+            .await
+            .unwrap();
+        let text = sink.text();
+        let line = &text[before..];
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(line.contains("INFO") && line.contains("source=alice"));
+        assert!(line.contains(&format!("was_paused={was_paused}")));
+    }
+
+    let before = sink.text();
+    for params in [
+        json!(["NOSUCH-SECRET"]),
+        json!(["Alice"]),
+        json!(["alice "]),
+        json!(["same"]),
+        json!(["alice", 1441]),
+    ] {
+        assert_eq!(
+            dispatch(&node, "pausesource", &params)
+                .await
+                .unwrap_err()
+                .code,
+            -8
+        );
+    }
+    for name in ["NOSUCH-SECRET", "Alice", "alice ", "same"] {
+        assert_eq!(
+            dispatch(&node, "resumesource", &json!([name]))
+                .await
+                .unwrap_err()
+                .code,
+            -8
+        );
+    }
+    assert_eq!(sink.text(), before);
+    assert!(!before.contains("NOSUCH-SECRET"));
+    dispatch(&node, "pausesource", &json!([dirty, 1]))
+        .await
+        .unwrap();
+    dispatch(&node, "resumesource", &json!([dirty]))
+        .await
+        .unwrap();
+    let text = sink.text();
+    let cleaned = &text[before.len()..];
+    assert_eq!(cleaned.lines().count(), 2, "{cleaned}");
+    assert!(cleaned.lines().all(|line| line.contains("source=carol")));
+    assert!(!cleaned.contains('\u{202e}'));
+}
+
+#[tokio::test]
 async fn the_log_names_the_method_but_never_the_params() {
     let blocks = build_chain(2, 1);
     let (node, _) = started_node(&[FakeSource::honest("a", &blocks)], &blocks).await;
@@ -6526,6 +6885,229 @@ async fn explorers_left_on_the_losing_branch_cannot_call_a_tx_unconfirmed() {
     let id = tx.compute_txid().to_string();
     let v = rpc(&node, "getrawtransaction", json!([id, true])).await.1;
     assert_eq!(v["error"]["code"], -1, "{v}");
+}
+
+// ---------- gettxout script descriptions ----------
+
+const GENERATOR_X: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+const DOUBLE_GENERATOR: &str = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+
+async fn mined_script_pubkeys(scripts: &[String]) -> Vec<Value> {
+    let mut blocks = build_chain(1, 1);
+    let mut funding = spend(&blocks[1].txdata[0], 0, 1_000_000, 4);
+    funding.output = scripts
+        .iter()
+        .map(|hex| bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000_000),
+            script_pubkey: bitcoin::ScriptBuf::from_hex(hex).unwrap(),
+        })
+        .collect();
+    let id = funding.compute_txid().to_string();
+    blocks.push(mine(&blocks[1].header, 2, vec![funding], 1, REGTEST_BITS));
+    extend(&mut blocks, 3, 1);
+    let sources = ["alice", "bob"].map(|name| FakeSource::honest(name, &blocks));
+    let (node, _) = started_node(&sources, &blocks).await;
+    let mut results = Vec::new();
+    for (i, hex) in scripts.iter().enumerate() {
+        let (_, reply) = rpc(&node, "gettxout", json!([id, i])).await;
+        assert!(reply["error"].is_null(), "{reply}");
+        let spk = &reply["result"]["scriptPubKey"];
+        assert_eq!(
+            reply["result"],
+            json!({
+                "bestblock": blocks[5].block_hash().to_string(),
+                "confirmations": 4,
+                "value": 0.01,
+                "scriptPubKey": spk,
+                "coinbase": false,
+            })
+        );
+        assert_eq!(spk["hex"], hex.as_str());
+        results.push(spk.clone());
+    }
+    results
+}
+
+fn assert_addr(spk: &Value, kind: &str, address: &str, checksum: &str) {
+    assert_eq!(spk["type"], kind);
+    assert_eq!(spk["address"], address);
+    assert_eq!(spk["desc"], format!("addr({address})#{checksum}"));
+}
+
+fn assert_raw(spk: &Value, kind: &str, checksum: &str) {
+    assert_eq!(spk["type"], kind);
+    assert!(spk.get("address").is_none());
+    let hex = spk["hex"].as_str().unwrap();
+    assert_eq!(spk["desc"], format!("raw({hex})#{checksum}"));
+}
+
+#[tokio::test]
+async fn gettxout_names_the_script_type_and_descriptor_like_core() {
+    let wpkh = "11".repeat(20);
+    let v2 = "22".repeat(32);
+    let wsh = "33".repeat(32);
+    let pkh = "44".repeat(20);
+    let sh = "55".repeat(20);
+    let key = format!("02{GENERATOR_X}");
+    let spk = mined_script_pubkeys(&[
+        format!("0014{wpkh}"),
+        format!("5120{GENERATOR_X}"),
+        format!("5220{v2}"),
+        format!("0020{wsh}"),
+        format!("76a914{pkh}88ac"),
+        format!("a914{sh}87"),
+        format!("21{key}ac"),
+        format!("5121{key}21{DOUBLE_GENERATOR}52ae"),
+        "6a02abcd".into(),
+        "51024e73".into(),
+    ])
+    .await;
+    let asm = [
+        format!("OP_0 OP_PUSHBYTES_20 {wpkh}"),
+        format!("OP_PUSHNUM_1 OP_PUSHBYTES_32 {GENERATOR_X}"),
+        format!("OP_PUSHNUM_2 OP_PUSHBYTES_32 {v2}"),
+        format!("OP_0 OP_PUSHBYTES_32 {wsh}"),
+        format!("OP_DUP OP_HASH160 OP_PUSHBYTES_20 {pkh} OP_EQUALVERIFY OP_CHECKSIG"),
+        format!("OP_HASH160 OP_PUSHBYTES_20 {sh} OP_EQUAL"),
+        format!("OP_PUSHBYTES_33 {key} OP_CHECKSIG"),
+        format!(
+            "OP_PUSHNUM_1 OP_PUSHBYTES_33 {key} OP_PUSHBYTES_33 {DOUBLE_GENERATOR} OP_PUSHNUM_2 OP_CHECKMULTISIG"
+        ),
+        "OP_RETURN OP_PUSHBYTES_2 abcd".into(),
+        "OP_PUSHNUM_1 OP_PUSHBYTES_2 4e73".into(),
+    ];
+    for (output, expected) in spk.iter().zip(asm) {
+        assert_eq!(output["asm"], expected);
+    }
+    assert_addr(
+        &spk[0],
+        "witness_v0_keyhash",
+        "bcrt1qzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3lgth6c",
+        "r4xeeasu",
+    );
+    assert_eq!(spk[1]["type"], "witness_v1_taproot");
+    assert_eq!(
+        spk[1]["address"],
+        "bcrt1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqc8gma6"
+    );
+    assert_eq!(spk[1]["desc"], format!("rawtr({GENERATOR_X})#xsjqcczm"));
+    assert_addr(
+        &spk[2],
+        "witness_unknown",
+        "bcrt1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qmdh8p8",
+        "h2a09pmh",
+    );
+    assert_addr(
+        &spk[3],
+        "witness_v0_scripthash",
+        "bcrt1qxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxveszjzva7",
+        "zskslqcv",
+    );
+    assert_addr(
+        &spk[4],
+        "pubkeyhash",
+        "mmjv2METU5E68VeWKkKzgx9oVo4thkSw5x",
+        "8he8sqmd",
+    );
+    assert_addr(
+        &spk[5],
+        "scripthash",
+        "2N12ReerZjRK2ES3LohjEscmnuNasK5rSM1",
+        "zadk0j9h",
+    );
+    assert_eq!(spk[6]["type"], "pubkey");
+    assert!(spk[6].get("address").is_none());
+    assert_eq!(spk[6]["desc"], format!("pk({key})#gn28ywm7"));
+    assert_eq!(spk[7]["type"], "multisig");
+    assert!(spk[7].get("address").is_none());
+    assert_eq!(
+        spk[7]["desc"],
+        format!("multi(1,{key},{DOUBLE_GENERATOR})#l5sy3u48")
+    );
+    assert_raw(&spk[8], "nulldata", "qyc2mpnf");
+    assert_addr(&spk[9], "anchor", "bcrt1pfeesnyr2tx", "swxgse0y");
+}
+
+#[tokio::test]
+async fn commitments_are_never_read_as_keys() {
+    let invalid = "ff".repeat(32);
+    let generator_y = "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
+    let spk = mined_script_pubkeys(&[
+        format!("5220{GENERATOR_X}"),
+        format!("5120{invalid}"),
+        format!("2102{invalid}ac"),
+        format!("4106{GENERATOR_X}{generator_y}ac"),
+        format!("512102{GENERATOR_X}2102{invalid}52ae"),
+    ])
+    .await;
+    assert_addr(
+        &spk[0],
+        "witness_unknown",
+        "bcrt1z0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqs635n3",
+        "906fgunm",
+    );
+    assert_addr(
+        &spk[1],
+        "witness_v1_taproot",
+        "bcrt1plllllllllllllllllllllllllllllllllllllllllllllllllllse0lp4e",
+        "f6jd6wfe",
+    );
+    assert_raw(&spk[2], "pubkey", "kelp485s");
+    assert_raw(&spk[3], "pubkey", "qhj9gd8d");
+    assert_raw(&spk[4], "multisig", "8rjaence");
+}
+
+#[tokio::test]
+async fn odd_scripts_get_a_type_and_never_break_gettxout() {
+    let key = format!("02{GENERATOR_X}");
+    let push = format!("21{key}");
+    let spk = mined_script_pubkeys(&[
+        format!("0015{}", "00".repeat(21)),
+        format!("5121{}", "22".repeat(33)),
+        format!("6028{}", "33".repeat(40)),
+        format!("5229{}", "44".repeat(41)),
+        String::new(),
+        // A 10,000-byte script with a long run of empty pushes.
+        format!("51{}", "00".repeat(9_999)),
+        format!("01012102{GENERATOR_X}51ae"), // non-minimal push of 1
+        "6a76".into(),                        // OP_RETURN followed by a non-push
+        "6a02ff".into(),                      // truncated push
+        format!("514c21{key}51ae"),
+        format!("514d2100{key}51ae"),
+        format!("514e21000000{key}51ae"),
+        format!("4c0101{push}51ae"),
+        format!("51{}0111ae", push.repeat(17)),
+        format!("51{}0114ae", push.repeat(290)),
+    ])
+    .await;
+    assert_raw(&spk[0], "nonstandard", "8r4uja8p");
+    assert_addr(
+        &spk[1],
+        "witness_unknown",
+        "bcrt1pyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zy55tc0z",
+        "d5r9yt8u",
+    );
+    assert_addr(
+        &spk[2],
+        "witness_unknown",
+        "bcrt1sxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxven0pawsz",
+        "65hpvt8g",
+    );
+    assert_raw(&spk[3], "nonstandard", "8pzfv2k3");
+    assert_raw(&spk[4], "nonstandard", "58lrscpx");
+    assert_raw(&spk[5], "nonstandard", "t33nhxvp");
+    assert_raw(&spk[6], "nonstandard", "w3gwnjfh");
+    assert_raw(&spk[7], "nonstandard", "n79zaxuc");
+    assert_raw(&spk[8], "nonstandard", "sd4fywkt");
+    assert_raw(&spk[9], "multisig", "y64c2an9");
+    assert_raw(&spk[10], "multisig", "2930hjyr");
+    assert_raw(&spk[11], "multisig", "7kd8f0sy");
+    assert_raw(&spk[12], "nonstandard", "u8v6vpqk");
+    let keys = [key.as_str(); 17].join(",");
+    assert_eq!(spk[13]["type"], "multisig");
+    assert!(spk[13].get("address").is_none());
+    assert_eq!(spk[13]["desc"], format!("multi(1,{keys})#58a7llg3"));
+    assert_raw(&spk[14], "nonstandard", "q9d2psz4");
 }
 
 // ---------- Votes across a tip poll ----------

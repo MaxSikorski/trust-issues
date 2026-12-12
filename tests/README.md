@@ -22,10 +22,11 @@ Run the wallet setup checks separately from Cargo.
 | the_demo_ends_not_synced_with_a_critical_tip_alarm | The last scene drops "synced" and raises the critical tip alarm |
 | the_demo_events_serialize_for_the_browser | The events become the JSON the web page reads |
 
-## service.rs: running as a service (9)
+## service.rs: running as a service (10)
 | Test | Checks |
 |---|---|
 | health_needs_no_login_and_says_only_up_and_synced | `/health` answers without a login with only up/ready/synced; `/status` still needs it; a source down 5+ minutes drops "synced" |
+| a_source_that_only_answers_a_refused_status_still_counts_as_reachable | After five minutes and one second, a 204 or 400 from one explorer keeps the node synced. An invalid answer lets that explorer's last success expire. |
 | progress_resets_on_every_poll_even_when_every_source_fails | The watchdog's progress clock resets every poll, even with every explorer down (down isn't hung) |
 | the_watchdog_pings_only_while_the_node_makes_progress | No ping once progress is older than one poll interval plus 180 s |
 | watchdog_settings_are_read_like_systemd_means_them | `WATCHDOG_USEC` halved; `WATCHDOG_PID` must be ours; bad values mean no watchdog |
@@ -346,7 +347,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_body_confirmation_clears_our_broadcast_refusal_before_the_first_check | Fetching the block clears the transaction's decode warning before a follow-up or transaction lookup can clear it. |
 | serving_our_pending_broadcast_clears_its_transaction_refusal | Both plain and verbose lookups clear the warning when they serve our own verified broadcast. |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (221)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (222)
 | Test | Checks |
 |---|---|
 | status_counts_every_request_each_source_was_sent | Counts a poll while it is in flight. Compares all three counts per explorer with fake calls through startup, polling, block and output lookups, and broadcast. Repeated status reads leave counts unchanged. |
@@ -406,6 +407,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | repeated_already_in_the_chain_claims_dont_hide_a_dropped_broadcast | Both explorers drop the transaction and answer "already in the block chain" to every re-send without ever showing it: the first claim counts, repeats don't, and both the forgotten warning and the not-seen alarm fire. |
 | a_short_drop_recovers_before_the_alarm_with_minute_checks | An explorer drops the transaction, refuses two re-sends, then takes one: the node keeps checking every minute inside the five-minute window, so no false alarm. |
 | garbled_raw_reads_dont_hide_a_dropped_broadcast_forever | Both explorers answer the raw read with garbage: that counts as not holding it, and the not-seen alarm fires. |
+| a_refused_raw_read_says_nothing_either_way_like_any_status_below_500 | After one good check, repeated 206 or 400 replies from both explorers on raw transaction reads leave the check count unchanged and the not-seen alarm off. |
 | a_status_5xx_round_is_unknown_not_a_drop | A round where both status reads get a 503 is unknown: no not-seen alarm. |
 | a_reorg_long_after_confirmation_doesnt_raise_an_instant_alarm | A reorg removes the confirming block long after it was mined: the not-seen clock starts again at the reorg, no instant alarm. |
 | an_unconfirmed_status_for_a_missing_broadcast_triggers_a_resend_and_alarm | The missing explorer reports unconfirmed and returns 404 for the bytes. It gets the transaction again after 60 seconds and continued refusal leaves the broadcast unseen by that explorer. |
@@ -649,13 +651,25 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | a_changed_cookie_path_is_left_for_reuse | If the path changes after the inode check, the replacement cookie survives. |
 | the_state_file_is_private_and_replaced_in_one_step | `state.bin` is written at 0600 through `state.bin.tmp` (a leftover is replaced) and swapped in whole |
 
-## src/esplora.rs: unit tests (13)
+## src/esplora.rs: unit tests (25)
 
 | Test | Checks |
 |---|---|
 | history_pages_parse_only_wallet_fields_and_reject_malformed_rows | Reads the typed fields from Esplora transactions, skips unrelated fields, and rejects malformed hashes, status and fees |
 | retry_after_on_a_503_is_a_rate_limit | A 503 with `Retry-After` is a slow-down like a 429; a bare 503 stays a server error |
 | retry_after_dates_and_malformed_headers_on_503_and_429 | Both statuses use the deadline in an HTTP date. A malformed header requests the default backoff. |
+| only_200_and_203_count_as_a_whole_answer | Reads accept 200 and 203. Other tested 2xx and 3xx answers, 400 and 500 keep their HTTP status, and 404 stays `NotFound`. |
+| a_refused_answer_below_400_is_dropped_without_reading_its_body | The bodies of refused 2xx and 3xx answers are never read. A 400 preserves `bad` and counts all three bytes. |
+| a_partial_raw_block_is_refused_and_never_marks_the_download_started | A 206 leaves the progress flag clear and the byte count at zero, even when the declared length exceeds the block limit. |
+| a_partial_answer_with_no_length_and_no_end_is_refused_at_once | A chunked 206 that closes after one chunk without a terminator leaves the block download unstarted and the byte count at zero. |
+| conflicting_length_headers_are_a_transport_failure_whatever_the_status | Conflicting `Content-Length` headers cause a transport failure before the client can act on a 206 or 429. |
+| a_partial_transaction_is_refused_even_when_its_bytes_would_parse | A 206 from `/tx/{txid}/hex` fails even when the body is valid hex. |
+| every_read_endpoint_refuses_a_partial_answer | All 15 read methods report a 206 as `SourceError::Http`, each using a fresh loopback server. |
+| fee_estimates_still_accepts_a_203 | A 203 from `/fee-estimates` yields the single estimate of 2.5 sat/vB for one block. |
+| a_redirect_is_not_followed_and_is_a_failed_request | A tip hash read and a broadcast both report a 302 without connecting to the redirect target. |
+| a_redirect_with_a_body_costs_no_bytes_whatever_its_length | A tip hash read reports a 302 and counts zero bytes even when the declared length exceeds the limit. |
+| a_broadcast_redirect_cut_short_stays_retryable_and_a_read_is_just_refused | A 302 that promises five bytes and sends none leaves a broadcast retryable with `Transport`. A tip hash read reports HTTP 302. |
+| a_broadcast_rejection_still_carries_its_reason | A 400 from `POST /tx` with `txn-already-known` gives the reason `already known`. Both 200 and 202 return the supplied txid. |
 | only_successful_body_bytes_mark_a_block_started_and_cancelled_bytes_count | A loopback 404 leaves the progress flag clear. The first body chunk of a 200 sets it, and cancelling the download retains its byte count. |
 | a_chunked_answer_is_cut_off_at_the_limit_while_streaming | A loopback HTTP server streams 64 MiB chunked with no length: refused as too large, and reading stops within one 64 KiB chunk past 8 MiB (counted on our side) |
 | a_block_list_rebuilds_each_header_byte_for_byte | A `/blocks/{height}` list written the way electrs writes it (extra fields included, a version with the top bit set as 3758096384, genesis with a null parent) rebuilds every 80-byte header exactly |
@@ -703,7 +717,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | with_the_signet_check_feature_signet_runs | With the checker built in, a signet node starts and signet's genesis passes |
 | without_the_signet_check_feature_signet_is_refused | Only in `cargo test --lib --no-default-features` (the browser build, as CI runs it): every signet block is refused, a signet node never starts and raises a critical alarm; regtest still works |
 
-## electrum.rs: the Electrum TCP protocol (142)
+## electrum.rs: the Electrum TCP protocol (143)
 | Test | Checks |
 |---|---|
 | wallets_negotiate_the_highest_common_version_once | Sparrow, Nunchuk, BlueWallet and Electrum offers, an exact 1.4.1 request, a repeated handshake and disconnect after an incompatible version |
@@ -761,7 +775,8 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | a_batch_relay_cannot_start_another_post_after_its_deadline | One source receives the relay before the batch ends. A second source exits cooldown after the deadline and receives no POST |
 | idle_time_starts_when_the_last_lookup_finishes | Slow single and batched requests start just before idle expiry and get a full 900 seconds of idle time after completion |
 | a_header_change_during_a_batch_precedes_the_next_queued_reply | A subscribed client receives the finished batch, the new proven tip, then its already queued ping reply |
-| a_history_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve clients request payments. During transaction and parent verification, LND fetches raw bytes and both explorers' statuses with zero elapsed time. Excess clients receive busy. |
+| a_history_lookup_flood_leaves_the_next_lnd_lookup_on_time | Twelve wallets request history. Once Merkle checks begin and while a wallet is still waiting, LND gets the expected unconfirmed transaction without waiting. It fetches the raw transaction once and asks each explorer for status once, exactly three requests in all. Wallets receive both busy replies and nonempty histories. |
+| lnd_stays_on_time_while_wallet_history_waits_for_a_decode_thread | Two wallets finish their lists but cannot start Merkle checks while the only decode thread is occupied. A thirteenth wallet gets a busy reply without any explorer request. LND gets one unconfirmed transaction during the hold and another after Merkle checks start, while a wallet is still waiting. Each lookup takes no time, fetches the raw transaction once and asks each explorer for status once. Each admitted wallet gets a single history entry for its own transaction. The other ten get busy replies. |
 | omission_requires_ten_minutes_and_three_confirmations_and_clears | At ten minutes an omission is quiet at two confirmations and warns at three. The lagging source stays quiet. A repeated omission renews the 24-hour warning. Clean lookups of both the same and another address preserve it until expiry. |
 | only_foreign_transactions_and_corrupt_bytes_quarantine_the_supplier | A foreign transaction and substituted bytes quarantine their suppliers. An invalid branch raises a source-specific history warning. |
 | three_chain_pages_are_unioned_and_a_failed_second_page_is_incomplete | Both sources page through 60 entries. A cache hit makes no calls, and a failed second page after expiry leaves only one complete source |
@@ -1018,4 +1033,4 @@ The request counts start after the node follows the new tip and the fixture warm
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 881 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 896 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -45,6 +45,7 @@ pub fn peer_allowed(ip: IpAddr) -> bool {
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const BATCH_TIMEOUT: Duration = Duration::from_secs(120);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const MEMPOOL_POLL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct Connections {
@@ -103,9 +104,31 @@ impl Drop for Connection {
     }
 }
 
+/// One timer for all clients. Measure from dispatch, so a slow round does
+/// not add its duration to every interval. Never catch up missed rounds.
+pub async fn mempool_timer(node: Arc<Node>) {
+    let mut next = Instant::now() + MEMPOOL_POLL;
+    loop {
+        sleep_until(next).await;
+        let start = Instant::now();
+        if node.is_ready() && node.has_subscriptions() {
+            node.mempool_round().await;
+        }
+        next = node
+            .next_mempool_poll()
+            .filter(|&due| due > Instant::now())
+            .unwrap_or(start + MEMPOOL_POLL);
+    }
+}
+
 pub async fn run(listener: TcpListener, node: Arc<Node>) {
     // Dropping the listener task during shutdown also cancels its clients.
     let mut clients = JoinSet::new();
+    let timer_node = node.clone();
+    clients.spawn(async move {
+        mempool_timer(timer_node).await;
+        Ok(())
+    });
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(connection) => connection,
@@ -130,6 +153,7 @@ struct Subscription {
     wire: String,
     v2: bool,
     status: Option<String>,
+    revision: u64,
     generation: u64,
     _slot: (OwnedSemaphorePermit, HistoryPin),
 }
@@ -226,6 +250,7 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_tip = node.with_chain(|c| c.tip_hash());
     let mut tip_number = 0u64;
+    let mut changes = 0;
     let mut queue = VecDeque::new();
     // At most one refresh per connection, in its own task so a slow explorer
     // cannot hold up pings, unsubscribes, partial frames or EOF. It also keeps
@@ -247,12 +272,13 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
                     refreshing = Some(sh);
                     refresh.spawn(async move {
                         let _turn = node.subscription_refresh.lock().await;
-                        (
-                            sh,
-                            generation,
-                            tip_number,
-                            node.scripthash_history(sh).await.map(|h| h.status()),
-                        )
+                        let before = node.history_revision(sh);
+                        // A successful lookup can itself publish a new revision.
+                        let (revision, answer) = match node.history_with_revision(sh).await {
+                            Ok((history, revision)) => (revision, Ok(history.status())),
+                            Err(error) => (before, Err(error)),
+                        };
+                        (sh, generation, tip_number, revision, answer)
                     });
                     break;
                 }
@@ -262,6 +288,8 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
                 _ = sleep_until(deadline) => return Ok(()),
                 _ = timer.tick(), if session.last_header.is_some() || !session.scripts.is_empty() => {
                     let tip_hash = node.with_chain(|c| c.tip_hash());
+                    let watched = session.scripts.iter().map(|(&sh, sub)| (sh, sub.revision));
+                    let mut changed = node.history_changes(&mut changes, watched);
                     if tip_hash != last_tip {
                         tip_number += 1;
                         let mut order: Vec<_> = session.scripts.iter_mut().map(|(&sh, sub)| {
@@ -270,6 +298,13 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
                         order.sort_unstable();
                         queue = order.into_iter().map(|(_, _, sh)| sh).collect();
                         last_tip = tip_hash;
+                    } else {
+                        changed.sort_unstable_by_key(|sh| (session.scripts[sh].refreshed, *sh));
+                        for sh in changed {
+                            if !queue.contains(&sh) {
+                                queue.push_back(sh);
+                            }
+                        }
                     }
                     let changed = node.with_chain(|chain| {
                         session.last_header.is_some_and(|h| h != chain.tip_hash()).then(|| {
@@ -283,17 +318,23 @@ async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
                 Some(result) = refresh.join_next(), if !refresh.is_empty() => {
-                    let Ok((sh, generation, attempted_tip, answer)) = result else { continue };
+                    let Ok((sh, generation, attempted_tip, revision, answer)) = result else { continue };
                     let Some(sub) = session.scripts.get_mut(&sh) else { continue };
-                    if generation != sub.generation { continue; }
+                    if generation != sub.generation || revision != node.history_revision(sh) { continue; }
                     let current = attempted_tip == tip_number && node.with_chain(|c| c.tip_hash()) == last_tip;
+                    if current && answer.is_ok() {
+                        sub.revision = revision;
+                    }
                     if (answer.is_err() || current)
                         && sub.advance_after_refresh(answer.is_ok(), attempted_tip, tip_number) {
                         session.generation += 1;
                         sub.refreshed = session.generation;
                         if let Some(at) = queue.iter().position(|&id| id == sh) {
                             queue.remove(at);
-                            queue.push_back(sh);
+                            // A tick can queue the answer we just received.
+                            if answer.is_err() {
+                                queue.push_back(sh);
+                            }
                         }
                     }
                     if let Ok(status) = answer && current && status != sub.status {
@@ -751,7 +792,7 @@ impl Session {
                 } else {
                     None
                 };
-                let history = node.scripthash_history(sh).await?;
+                let (history, revision) = node.history_with_revision(sh).await?;
                 match method {
                     "blockchain.scripthash.get_history" => Ok(history.history()),
                     "blockchain.scripthash.get_mempool" => Ok(history.mempool()),
@@ -770,6 +811,7 @@ impl Session {
                                     yield_next_tip: false,
                                     wire: wire.into(),
                                     status: status.clone(),
+                                    revision,
                                     v2,
                                     generation: self.generation,
                                     _slot: slot,
@@ -777,6 +819,7 @@ impl Session {
                             );
                         } else if let Some(sub) = self.scripts.get_mut(&sh) {
                             sub.status = status.clone();
+                            sub.revision = revision;
                             sub.v2 = v2;
                             sub.wire = wire.into();
                             sub.generation = self.generation;

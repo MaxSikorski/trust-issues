@@ -13,7 +13,7 @@ use bitcoin::{Block, Transaction};
 use common::*;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
-use trust_issues::electrum::serve_connection;
+use trust_issues::electrum::{MEMPOOL_POLL, mempool_timer, serve_connection};
 use trust_issues::node::{History, ManualClock, Node};
 use trust_issues::source::{HistoryItem, SourceError};
 
@@ -128,6 +128,7 @@ impl Wallet {
             source.with(|s| {
                 s.calls = 0;
                 s.isolated_calls = 0;
+                s.raw_tx_starts = 0;
                 s.raw_tx_calls = 0;
                 s.raw_block_calls = 0;
                 s.mempool_txids_calls = 0;
@@ -165,6 +166,13 @@ impl Wallet {
         self.sources
             .iter()
             .map(|s| s.with(|st| st.raw_tx_calls))
+            .sum()
+    }
+
+    fn raw_starts(&self) -> usize {
+        self.sources
+            .iter()
+            .map(|s| s.with(|st| st.raw_tx_starts))
             .sum()
     }
 
@@ -997,6 +1005,1013 @@ async fn a_cached_mempool_id_is_rechecked_for_a_new_script_without_refetching_it
             if s.raw_tx_calls > 0 {
                 assert_eq!(s.last_raw_tx, Some(parent_id));
             }
+        });
+    }
+}
+
+async fn wallet_request(
+    client: &mut BufReader<DuplexStream>,
+    method: &str,
+    params: Value,
+) -> Value {
+    let request = json!({"id":1,"method":method,"params":params});
+    client
+        .get_mut()
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let reply = line(client).await;
+    assert_eq!(reply["id"], 1);
+    assert!(reply["error"].is_null());
+    reply["result"].clone()
+}
+
+impl Wallet {
+    async fn subscribe(&self, tag: u8) -> BufReader<DuplexStream> {
+        let (client, server) = tokio::io::duplex(4096);
+        let peer = Ipv4Addr::new(127, 0, 0, tag);
+        tokio::spawn(serve_connection(self.node.clone(), peer.into(), server));
+        let mut client = BufReader::new(client);
+        let status = wallet_request(&mut client, SUBSCRIBE, json!([wire_hash(tag)])).await;
+        assert!(status.is_null() || status.is_string());
+        client
+    }
+
+    async fn timer_round(&self) -> Vec<Script> {
+        self.clock.advance(MEMPOOL_POLL.as_secs());
+        tokio::time::advance(MEMPOOL_POLL).await;
+        self.node.mempool_round().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_payment_listed_by_two_explorers_shows_within_one_poll() {
+    let [a] = tags::<1>();
+    let blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    let mut client = wallet.subscribe(a).await;
+    assert_eq!(wallet.lookup(a).await.status(), None);
+    wallet.reset_counts();
+    let payment = spend(&blocks[1].txdata[0], 0, 700, a);
+    let id = payment.compute_txid();
+    for source in &wallet.sources {
+        mem_list(source, a, &payment);
+    }
+
+    assert_eq!(wallet.timer_round().await, [script_hash(a)]);
+    assert_eq!(wallet.raw_reads(), 1);
+    for source in &wallet.sources {
+        source.with(|s| {
+            assert_eq!(s.mempool_txids_calls, 1);
+            if s.raw_tx_calls == 1 {
+                assert_eq!(s.last_raw_tx, Some(id));
+            }
+        });
+    }
+    let pending = wallet.lookup(a).await;
+    assert_eq!(
+        pending.status(),
+        Some(sha256::Hash::hash(format!("{id}:0:").as_bytes()).to_string())
+    );
+    assert_eq!(
+        pending.mempool(),
+        json!([{"tx_hash":id.to_string(),"height":0,"fee":5_000_000_000_u64 - 700}])
+    );
+    assert_eq!(
+        line(&mut client).await["params"],
+        json!([wire_hash(a), pending.status()])
+    );
+    assert_eq!(
+        wallet_request(
+            &mut client,
+            "blockchain.scripthash.get_mempool",
+            json!([wire_hash(a)])
+        )
+        .await,
+        pending.mempool()
+    );
+    wallet.assert_lists(&[script_hash(a)]);
+    assert_eq!(wallet.raw_reads(), 2, "only the parent needed another read");
+    // Two id lists and one payment fetch. The proven lookup asks both
+    // explorers for script pages, proof and status, then reads the parent,
+    // its proof and its status from one explorer each.
+    let calls: usize = wallet.sources.iter().map(|s| s.with(|st| st.calls)).sum();
+    assert_eq!(calls, 2 + 1 + 2 * 4 + 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_payment_listed_by_one_explorer_is_not_shown() {
+    let [a] = tags::<1>();
+    let blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    let _client = wallet.subscribe(a).await;
+    let payment = spend(&blocks[1].txdata[0], 0, 700, a);
+    wallet.reset_counts();
+    mem_list(&wallet.sources[0], a, &payment);
+    assert!(wallet.timer_round().await.is_empty());
+    assert_eq!(wallet.lookup(a).await.status(), None);
+    wallet.assert_lists(&[]);
+    assert_eq!(wallet.raw_reads(), 0);
+
+    mem_list(&wallet.sources[1], a, &payment);
+    assert_eq!(wallet.timer_round().await, [script_hash(a)]);
+    assert_eq!(
+        wallet.lookup(a).await.mempool()[0]["tx_hash"],
+        payment.compute_txid().to_string()
+    );
+    wallet.assert_lists(&[script_hash(a)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_counts_for_two_intervals_and_no_longer() {
+    let blocks = build_chain(2, 1);
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    let id = payment.compute_txid();
+    let tick = Duration::from_millis(1);
+    for (age, counts) in [
+        (MEMPOOL_POLL, true),
+        (2 * MEMPOOL_POLL, true),
+        (2 * MEMPOOL_POLL + tick, false),
+        (3 * MEMPOOL_POLL, false),
+    ] {
+        let wallet = history_setup(&blocks).await;
+        let _client = wallet.subscribe(7).await;
+        wallet.reset_counts();
+        for source in &wallet.sources {
+            source.with(|s| {
+                s.mempool.insert(id, payment.clone());
+                s.mempool_ids = Some(Ok(vec![]));
+            });
+        }
+        wallet.sources[0].with(|s| s.mempool_ids = Some(Ok(vec![id])));
+        assert!(wallet.timer_round().await.is_empty());
+        wallet.sources[0].with(|s| s.mempool_ids = Some(Ok(vec![])));
+        let mut remaining = age;
+        while remaining >= 2 * MEMPOOL_POLL {
+            assert!(wallet.timer_round().await.is_empty());
+            remaining -= MEMPOOL_POLL;
+        }
+        assert_eq!(wallet.raw_reads(), 0);
+        mem_list(&wallet.sources[1], 7, &payment);
+        wallet.sources[1].with(|s| s.mempool_ids = None);
+        tokio::time::advance(remaining - MEMPOOL_POLL).await;
+        let changed = wallet.timer_round().await;
+        assert_eq!(changed.contains(&script_hash(7)), counts, "age {age:?}");
+        assert_eq!(wallet.raw_reads(), usize::from(counts));
+        // The older nomination can buy a lookup. Only B currently lists
+        // the payment for this script, so the wallet must still see nothing.
+        assert_eq!(wallet.lookup(7).await.mempool(), json!([]));
+        wallet.assert_lists(&[script_hash(7)][..usize::from(counts)]);
+        mem_list(&wallet.sources[0], 7, &payment);
+        wallet.sources[0].with(|s| s.mempool_ids = None);
+        assert_eq!(wallet.timer_round().await, [script_hash(7)]);
+        assert_eq!(wallet.lookup(7).await.balance()["unconfirmed"], 700);
+    }
+
+    for move_tip in [false, true] {
+        let mut chain = blocks.clone();
+        let wallet = Wallet::new(&chain, &["a", "b", "c"]).await;
+        let _client = wallet.subscribe(7).await;
+        wallet.sources[0].with(|s| s.mempool_ids = Some(Ok(vec![id])));
+        assert!(wallet.timer_round().await.is_empty());
+        wallet.sources[0].with(|s| s.mempool_ids = None);
+        if move_tip {
+            extend(&mut chain, 1, 1);
+            wallet.follow(&chain).await;
+            warm_recent_blocks(&wallet.node, &chain).await;
+            wallet.empty(&[script_hash(7)]).await;
+        } else {
+            wallet.sources[0].set_chain(&chain[..2]);
+            wallet.node.tick().await;
+            assert!(wallet.timer_round().await.is_empty());
+            // Regaining voter status must not resurrect the earlier list.
+            wallet.sources[0].set_chain(&chain);
+            wallet.node.tick().await;
+        }
+        wallet.reset_counts();
+        mem_list(&wallet.sources[1], 7, &payment);
+        assert!(wallet.timer_round().await.is_empty());
+        assert_eq!(wallet.raw_reads(), 0);
+        assert_eq!(wallet.sources[1].with(|s| s.mempool_txids_calls), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_third_list_can_vouch_after_two_fast_lists_disagree() {
+    let blocks = build_chain(1, 1);
+    let wallet = Wallet::new(&blocks, &["a", "b", "c"]).await;
+    let _client = wallet.subscribe(7).await;
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    for source in &wallet.sources {
+        mem_list(source, 7, &payment);
+    }
+    // Any source may serve the bytes, but only A and C nominate the id.
+    wallet.sources[1].with(|s| s.mempool_ids = Some(Ok(vec![])));
+    wallet.sources[2].with(|s| s.request_delay = Some(Duration::from_millis(100)));
+    wallet.reset_counts();
+    assert_eq!(wallet.timer_round().await, [script_hash(7)]);
+    assert_eq!(wallet.raw_reads(), 1);
+    assert_eq!(wallet.lookup(7).await.balance()["unconfirmed"], 700);
+    for _ in 0..2 {
+        assert!(wallet.timer_round().await.is_empty());
+    }
+    for source in &wallet.sources {
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_voters_nomination_counts_only_with_two_current_lists() {
+    let blocks = build_chain(1, 1);
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    for two_lists in [false, true] {
+        let wallet = Wallet::new(&blocks, &["a", "b", "c"]).await;
+        let _client = wallet.subscribe(7).await;
+        for source in &wallet.sources {
+            mem_list(source, 7, &payment);
+        }
+        let a = &wallet.sources[0];
+        let b = &wallet.sources[1];
+        let c = &wallet.sources[2];
+        // C alone nominates. Make sure A and C reply first.
+        a.with(|s| s.mempool_ids = Some(Ok(vec![])));
+        b.with(|s| {
+            s.mempool_ids = Some(Ok(vec![]));
+            s.request_delay = Some(Duration::from_millis(100));
+        });
+        assert!(wallet.timer_round().await.is_empty());
+        wallet.reset_counts();
+        a.with(|s| s.mempool_ids = None);
+        b.with(|s| {
+            s.request_delay = None;
+            if !two_lists {
+                s.mempool_ids = Some(Err(SourceError::Transport("offline".into())));
+            }
+        });
+        c.with(|s| {
+            s.mempool_ids = Some(Err(SourceError::Transport("offline".into())));
+            s.request_delay = two_lists.then_some(Duration::from_secs(5));
+        });
+        let changed = wallet.timer_round().await;
+        assert_eq!(changed, &[script_hash(7)][..usize::from(two_lists)]);
+        assert_eq!(wallet.raw_reads(), usize::from(two_lists));
+        if two_lists {
+            // C's list was dispatched and cancelled. It may still serve bytes.
+            c.with(|s| {
+                assert_eq!(s.mempool_txids_calls, 1);
+                assert_eq!(s.calls, s.raw_tx_calls);
+            });
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn leaving_and_regaining_the_tip_between_polls_costs_a_vote() {
+    let blocks = build_chain(2, 1);
+    let wallet = Wallet::new(&blocks, &["a", "b", "c"]).await;
+    let _client = wallet.subscribe(7).await;
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    let a = &wallet.sources[0];
+    a.with(|s| s.mempool_ids = Some(Ok(vec![payment.compute_txid()])));
+    assert!(wallet.timer_round().await.is_empty());
+    a.with(|s| s.mempool_ids = None);
+    a.set_chain(&blocks[..2]);
+    wallet.node.tick().await;
+    a.set_chain(&blocks);
+    wallet.node.tick().await;
+    wallet.reset_counts();
+    mem_list(&wallet.sources[1], 7, &payment);
+    let changed = wallet.timer_round().await;
+    for source in &wallet.sources {
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+    }
+    assert_eq!(wallet.raw_reads(), 0);
+    assert!(changed.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vote_can_expire_while_the_other_list_is_in_flight() {
+    let blocks = build_chain(1, 1);
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    for delayed in [false, true] {
+        let wallet = history_setup(&blocks).await;
+        let _client = wallet.subscribe(7).await;
+        wallet.reset_counts();
+        mem_list(&wallet.sources[0], 7, &payment);
+        assert!(wallet.timer_round().await.is_empty());
+        wallet.sources[0].with(|s| s.mempool_ids = Some(Ok(vec![])));
+        assert!(wallet.timer_round().await.is_empty());
+        assert_eq!(wallet.raw_reads(), 0);
+        mem_list(&wallet.sources[1], 7, &payment);
+        wallet.sources[1].with(|s| s.request_delay = delayed.then_some(Duration::from_secs(5)));
+        // The poll starts at exactly two intervals in both cases.
+        let changed = wallet.timer_round().await;
+        assert_eq!(wallet.sources[1].with(|s| s.mempool_txids_calls), 3);
+        assert_eq!(wallet.raw_reads(), usize::from(!delayed));
+        assert_eq!(changed, &[script_hash(7)][..usize::from(!delayed)]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bytes_that_do_not_hash_to_the_id_are_rejected_on_the_timer_path() {
+    let [a] = tags::<1>();
+    let blocks = build_chain(1, 1);
+    let payment = spend(&blocks[1].txdata[0], 0, 700, a);
+    let id = payment.compute_txid();
+    // Rotate the liar through the three positions. When tried first it
+    // loses its vote, leaving two honest lists to authorize the retry.
+    let mut retried = false;
+    for bad in 0..3 {
+        let wallet = Wallet::new(&blocks, &["a", "b", "c"]).await;
+        let _client = wallet.subscribe(a).await;
+        wallet.reset_counts();
+        for source in &wallet.sources {
+            mem_list(source, a, &payment);
+        }
+        let liar = &wallet.sources[bad];
+        liar.with(|s| s.raw_tx_lie.insert(id, coinbase(20, 2)));
+        assert_eq!(wallet.timer_round().await, [script_hash(a)]);
+        if liar.with(|s| s.raw_tx_calls) == 1 {
+            assert_eq!(wallet.raw_reads(), 2);
+            assert!(
+                wallet
+                    .node
+                    .alarms()
+                    .contains_key(&format!("source-bad:{}", liar.name))
+            );
+            retried = true;
+        }
+        assert_eq!(
+            wallet.lookup(a).await.mempool()[0]["tx_hash"],
+            id.to_string()
+        );
+    }
+    assert!(retried);
+
+    let wallet = history_setup(&blocks).await;
+    let _client = wallet.subscribe(a).await;
+    wallet.reset_counts();
+    for source in &wallet.sources {
+        mem_list(source, a, &payment);
+        source.with(|s| s.raw_tx_lie.insert(id, coinbase(20, 2)));
+    }
+    assert!(wallet.timer_round().await.is_empty());
+    assert_eq!(wallet.raw_reads(), 1, "no retry after losing quorum");
+    assert!(
+        wallet
+            .node
+            .scripthash_history(script_hash(a))
+            .await
+            .is_err()
+    );
+    wallet.assert_lists(&[]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_polling_while_nobody_is_subscribed() {
+    let wallet = history_setup(&build_chain(1, 1)).await;
+    let timer = tokio::spawn(mempool_timer(wallet.node.clone()));
+    tokio::task::yield_now().await;
+    for _ in 0..20 {
+        tokio::time::advance(MEMPOOL_POLL).await;
+        tokio::task::yield_now().await;
+    }
+    for source in &wallet.sources {
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 0);
+    }
+    let mut client = wallet.subscribe(7).await;
+    tokio::time::advance(MEMPOOL_POLL).await;
+    tokio::task::yield_now().await;
+    for source in &wallet.sources {
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+    }
+    assert_eq!(
+        wallet_request(
+            &mut client,
+            "blockchain.scripthash.unsubscribe",
+            json!([wire_hash(7)])
+        )
+        .await,
+        true
+    );
+    tokio::time::advance(MEMPOOL_POLL).await;
+    tokio::task::yield_now().await;
+    for source in &wallet.sources {
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+    }
+    timer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_poll_per_interval_however_many_wallets() {
+    assert_eq!(MEMPOOL_POLL, Duration::from_secs(30));
+    for count in [1, 40, 100] {
+        let wallet = history_setup(&build_chain(1, 1)).await;
+        wallet.reset_counts();
+        let mut clients = Vec::new();
+        for group in tags::<100>()[..count].chunks(10) {
+            let mut client = wallet.subscribe(group[0]).await;
+            for &tag in &group[1..] {
+                assert!(
+                    wallet_request(&mut client, SUBSCRIBE, json!([wire_hash(tag)]))
+                        .await
+                        .is_null()
+                );
+            }
+            clients.push(client);
+        }
+        for source in &wallet.sources {
+            assert_eq!(source.with(|s| s.calls), 2 * count);
+        }
+        wallet.reset_counts();
+        let timer = tokio::spawn(mempool_timer(wallet.node.clone()));
+        tokio::task::yield_now().await;
+        for round in 1_usize..=120 {
+            wallet.clock.advance(MEMPOOL_POLL.as_secs());
+            tokio::time::advance(MEMPOOL_POLL).await;
+            tokio::task::yield_now().await;
+            // Keep the real connections open past their 15-minute idle timeout.
+            if round.is_multiple_of(20) {
+                for client in &mut clients {
+                    assert!(
+                        wallet_request(client, "server.ping", json!([]))
+                            .await
+                            .is_null()
+                    );
+                }
+            }
+            for source in &wallet.sources {
+                source.with(|s| {
+                    assert_eq!(s.mempool_txids_calls, round);
+                    assert_eq!(s.calls, round);
+                });
+            }
+        }
+        // Opening 100 scripts at two requests per second takes longer
+        // than the answer TTL. Even the earliest baseline stays usable.
+        for &tag in &tags::<100>()[..count] {
+            assert_eq!(wallet.lookup(tag).await.status(), None);
+        }
+        wallet.assert_lists(&[]);
+        timer.abort();
+    }
+}
+
+async fn subscribe_empty(wallet: &Wallet, tags: &[u8]) -> BufReader<DuplexStream> {
+    let mut client = wallet.subscribe(tags[0]).await;
+    for &tag in &tags[1..] {
+        assert!(
+            wallet_request(&mut client, SUBSCRIBE, json!([wire_hash(tag)]))
+                .await
+                .is_null()
+        );
+    }
+    client
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_block_gets_its_own_poll_after_discarding_a_timer_round() {
+    let mut blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    let tags = tags::<10>();
+    let _client = subscribe_empty(&wallet, &tags).await;
+    fill_pool(&wallet, 1);
+    for source in &wallet.sources {
+        source.with(|s| s.raw_tx_delay = Some(Duration::from_secs(5)));
+    }
+    wallet.reset_counts();
+    let mut round = std::pin::pin!(wallet.node.mempool_round());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), &mut round)
+            .await
+            .is_err()
+    );
+    assert_eq!(wallet.raw_starts(), 1);
+    assert_eq!(wallet.raw_reads(), 0);
+    for source in &wallet.sources {
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+        source.with(|s| s.raw_tx_delay = None);
+    }
+    extend(&mut blocks, 1, 1);
+    wallet.follow(&blocks).await;
+    warm_recent_blocks(&wallet.node, &blocks).await;
+    assert!(round.await.is_empty());
+    let scripts = tags.map(script_hash);
+    wallet.empty(&scripts).await;
+    for source in &wallet.sources {
+        source.with(|s| {
+            assert_eq!(s.list_order.as_deref(), Some(&scripts[..1]));
+            assert_eq!(s.mempool_txids_calls, 2);
+        });
+    }
+}
+
+fn rate_limit_one_byte_supplier(wallet: &Wallet) {
+    // Two ids ensure the rotating supplier reaches the first explorer.
+    fill_pool(wallet, 2);
+    wallet.sources[0].with(|s| {
+        s.raw_tx_fail = Some(SourceError::RateLimited {
+            retry_after: Some(5),
+        });
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_byte_read_keeps_the_vote_for_the_block_pass() {
+    let mut blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    let tags = tags::<10>();
+    let _client = subscribe_empty(&wallet, &tags).await;
+    rate_limit_one_byte_supplier(&wallet);
+    extend(&mut blocks, 1, 1);
+    wallet.refresh(&blocks).await;
+    let scripts = tags.map(script_hash);
+    wallet.empty(&scripts).await;
+    wallet.assert_lists(&scripts[..1]);
+    assert_eq!(wallet.sources[0].with(|s| s.raw_tx_calls), 1);
+    assert_eq!(wallet.sources[1].with(|s| s.raw_tx_calls), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_byte_read_keeps_the_vote_for_the_timer() {
+    let wallet = history_setup(&build_chain(1, 1)).await;
+    let tags = tags::<10>();
+    let _client = subscribe_empty(&wallet, &tags).await;
+    rate_limit_one_byte_supplier(&wallet);
+    wallet.reset_counts();
+    assert!(wallet.timer_round().await.is_empty());
+    // Past the original answers' TTL, only a published round keeps them fresh.
+    tokio::time::advance(MEMPOOL_POLL + Duration::from_secs(1)).await;
+    wallet.empty(&tags.map(script_hash)).await;
+    wallet.assert_lists(&[]);
+    assert_eq!(wallet.sources[0].with(|s| s.raw_tx_calls), 1);
+    assert_eq!(wallet.sources[1].with(|s| s.raw_tx_calls), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_payment_does_not_leave_a_reused_pool_twice() {
+    let [sample, quiet, a] = tags::<3>();
+    let mut blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    let _client = subscribe_empty(&wallet, &[sample, quiet, a]).await;
+    let payment = spend(&blocks[1].txdata[0], 0, 700, a);
+    for source in &wallet.sources {
+        mem_list(source, a, &payment);
+    }
+    assert_eq!(wallet.timer_round().await, [script_hash(a)]);
+    assert_eq!(wallet.lookup(a).await.balance()["unconfirmed"], 700);
+    append(&mut blocks, vec![payment]);
+    for source in &wallet.sources {
+        chain_list(source, a, &[mined(&blocks, 2, 1)]);
+    }
+    wallet.refresh(&blocks).await;
+    wallet.empty(&[sample, quiet].map(script_hash)).await;
+    assert_eq!(wallet.lookup(a).await.balance()["confirmed"], 700);
+    for source in &wallet.sources {
+        source.with(|s| {
+            assert_eq!(s.mempool_txids_calls, 0);
+            s.mempool.clear();
+            s.mempool_lists.clear();
+        });
+    }
+    wallet.reset_counts();
+    assert!(wallet.timer_round().await.is_empty());
+    assert_eq!(wallet.lookup(a).await.balance()["confirmed"], 700);
+    wallet.assert_lists(&[]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_block_scan_can_confirm_a_match_before_the_script_lists_agree() {
+    let [sample, paid] = tags::<2>();
+    let mut blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    let _client = subscribe_empty(&wallet, &[sample, paid]).await;
+    let payment = spend(&blocks[1].txdata[0], 0, 700, paid);
+    for source in &wallet.sources {
+        mem_list(source, paid, &payment);
+    }
+    wallet.sources[0].with(|s| s.mempool_lists.clear());
+    assert_eq!(wallet.timer_round().await, [script_hash(paid)]);
+    assert_eq!(wallet.lookup(paid).await.status(), None);
+    append(&mut blocks, vec![payment]);
+    for source in &wallet.sources {
+        chain_list(source, paid, &[mined(&blocks, 2, 1)]);
+        source.with(|s| {
+            s.mempool.clear();
+            s.mempool_lists.clear();
+        });
+    }
+    wallet.refresh(&blocks).await;
+    wallet.empty(&[script_hash(sample)]).await;
+    assert_eq!(wallet.lookup(paid).await.balance()["confirmed"], 700);
+    wallet.assert_lists(&[script_hash(sample)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_at_the_same_tip_keeps_the_timers_nominations() {
+    let mut blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    wallet.empty(&[script_hash(8)]).await;
+    // Keep the subscription pinned without letting a connection tick race the pass.
+    let (client, server) = tokio::io::duplex(4096);
+    let mut client = BufReader::new(client);
+    let mut connection = std::pin::pin!(serve_connection(
+        wallet.node.clone(),
+        Ipv4Addr::LOCALHOST.into(),
+        server
+    ));
+    tokio::select! {
+        result = &mut connection => panic!("connection ended: {result:?}"),
+        status = wallet_request(&mut client, SUBSCRIBE, json!([wire_hash(7)])) => {
+            assert!(status.is_null());
+        }
+    }
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    let id = payment.compute_txid();
+    extend(&mut blocks, 1, 1);
+    wallet.refresh(&blocks).await;
+    wallet.sources[0].with(|s| s.mempool.insert(id, payment.clone()));
+    assert!(wallet.node.mempool_round().await.is_empty());
+    tokio::time::advance(Duration::from_secs(5)).await;
+    wallet.empty(&[script_hash(7), script_hash(8)]).await;
+    wallet.assert_constant(script_hash(7));
+    wallet.sources[0].with(|s| s.mempool_ids = Some(Ok(vec![])));
+    wallet.sources[1].with(|s| s.mempool.insert(id, payment));
+    tokio::time::advance(MEMPOOL_POLL - Duration::from_secs(5)).await;
+    assert_eq!(wallet.node.mempool_round().await, [script_hash(7)]);
+    assert_eq!(wallet.raw_reads(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_block_and_the_timer_share_one_poll() {
+    for timer_first in [true, false] {
+        let mut blocks = build_chain(1, 1);
+        let wallet = history_setup(&blocks).await;
+        let _client = wallet.subscribe(7).await;
+        wallet.empty(&[script_hash(8)]).await;
+        wallet.reset_counts();
+        let five = Duration::from_secs(5);
+        if timer_first {
+            assert!(wallet.timer_round().await.is_empty());
+            tokio::time::advance(five).await;
+        }
+        extend(&mut blocks, 1, 1);
+        wallet.follow(&blocks).await;
+        warm_recent_blocks(&wallet.node, &blocks).await;
+        wallet.empty(&[script_hash(7), script_hash(8)]).await;
+        if !timer_first {
+            tokio::time::advance(five).await;
+            assert!(wallet.node.mempool_round().await.is_empty());
+        }
+        for source in &wallet.sources {
+            assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+            // Sharing a recent poll must not put the second script back
+            // on the full path. The one subscribed script is the sample.
+            source.with(|s| assert_eq!(s.list_order.as_deref(), Some([script_hash(7)].as_slice())));
+        }
+        tokio::time::advance(MEMPOOL_POLL - five).await;
+        assert!(wallet.node.mempool_round().await.is_empty());
+        for source in &wallet.sources {
+            assert_eq!(source.with(|s| s.mempool_txids_calls), 2);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spend_of_a_known_coin_shows_unconfirmed() {
+    let [a] = tags::<1>();
+    let mut blocks = build_chain(1, 1);
+    let credit = spend(&blocks[1].txdata[0], 0, 700, a);
+    let debit = spend(&credit, 0, 600, 2);
+    append(&mut blocks, vec![credit]);
+    let wallet = history_setup(&blocks).await;
+    for source in &wallet.sources {
+        chain_list(source, a, &[mined(&blocks, 2, 1)]);
+    }
+    let _client = wallet.subscribe(a).await;
+    assert_eq!(wallet.lookup(a).await.balance()["confirmed"], 700);
+    wallet.reset_counts();
+    for source in &wallet.sources {
+        mem_list(source, a, &debit);
+    }
+    assert_eq!(wallet.timer_round().await, [script_hash(a)]);
+    let history = wallet.lookup(a).await;
+    assert_eq!(
+        history.mempool(),
+        json!([{"tx_hash":debit.compute_txid().to_string(),"height":0,"fee":100}])
+    );
+    assert_eq!(
+        history.balance(),
+        json!({"confirmed":700,"unconfirmed":-700})
+    );
+    assert_eq!(history.unspent(), json!([]));
+    wallet.assert_lists(&[script_hash(a)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transaction_irrelevant_to_every_script_is_fetched_once() {
+    let [a, b] = tags::<2>();
+    let blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    let _first = wallet.subscribe(a).await;
+    let payment = spend(&blocks[1].txdata[0], 0, 700, b);
+    let id = payment.compute_txid();
+    for source in &wallet.sources {
+        source.with(|s| s.mempool.insert(id, payment.clone()));
+    }
+    wallet.reset_counts();
+    for _ in 0..10 {
+        assert!(wallet.timer_round().await.is_empty());
+        assert_eq!(wallet.raw_reads(), 1);
+    }
+    wallet.assert_lists(&[]);
+    for source in &wallet.sources {
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 10);
+    }
+
+    // B's baseline omits the transaction. Even with no change to the
+    // global id lists the next pass must match its cached bytes to B.
+    let _second = wallet.subscribe(b).await;
+    assert_eq!(wallet.lookup(b).await.status(), None);
+    for source in &wallet.sources {
+        mem_list(source, b, &payment);
+    }
+    assert_eq!(wallet.timer_round().await, [script_hash(b)]);
+    assert_eq!(wallet.raw_reads(), 1);
+    assert_eq!(
+        wallet.lookup(b).await.mempool()[0]["tx_hash"],
+        id.to_string()
+    );
+    assert_eq!(wallet.raw_reads(), 2, "only the external parent is new");
+    wallet.assert_lists(&[script_hash(b); 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_ids_cannot_buy_more_than_the_fetch_cap() {
+    let blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    let client = wallet.subscribe(7).await;
+    fill_pool(&wallet, 3_000);
+    wallet.sources[0].with(|s| s.raw_tx_fail = Some(SourceError::Transport("offline".into())));
+    wallet.reset_counts();
+    assert!(wallet.timer_round().await.is_empty());
+    assert_eq!(wallet.raw_reads(), 20);
+    assert!(
+        wallet.sources[0].with(|s| s.raw_tx_calls) > 0,
+        "retries counted"
+    );
+    // Even after four halvings the backlog exceeds six rounds of work.
+    for _ in 0..5 {
+        assert!(wallet.timer_round().await.is_empty());
+        assert_eq!(wallet.raw_reads(), 20);
+    }
+    for source in &wallet.sources {
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+    }
+    wallet.assert_lists(&[]);
+
+    drop(client);
+    let wallet = history_setup(&blocks).await;
+    let _client = wallet.subscribe(8).await;
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 8);
+    for source in &wallet.sources {
+        mem_list(source, 8, &payment);
+    }
+    fill_pool(&wallet, 4_000);
+    wallet.reset_counts();
+    assert!(wallet.timer_round().await.is_empty());
+    assert_eq!(wallet.lookup(8).await.status(), None);
+    let id = payment.compute_txid();
+    for invalid in [
+        Ok(vec![id, id]),
+        Err(SourceError::Invalid("bad list".into())),
+    ] {
+        wallet.sources[0].with(|s| s.mempool_ids = Some(invalid));
+        wallet.sources[1].with(|s| s.mempool_ids = Some(Ok(vec![id])));
+        assert!(wallet.timer_round().await.is_empty());
+    }
+    assert_eq!(wallet.raw_reads(), 0);
+    wallet.assert_lists(&[]);
+
+    // Even if nobody can serve the first id, remember the size of the
+    // backlog instead of trying the same two sources every interval.
+    let unknown: Vec<_> = (0..3_000).map(|n| coinbase(n, 3).compute_txid()).collect();
+    for source in &wallet.sources {
+        source.with(|s| s.mempool_ids = Some(Ok(unknown.clone())));
+    }
+    wallet.reset_counts();
+    assert!(wallet.timer_round().await.is_empty());
+    assert_eq!(wallet.raw_reads(), 2);
+    assert!(wallet.timer_round().await.is_empty());
+    assert_eq!(wallet.raw_reads(), 2);
+    for source in &wallet.sources {
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_flapping_list_cannot_buy_a_look_every_other_round() {
+    let blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    let _client = wallet.subscribe(7).await;
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    let id = payment.compute_txid();
+    mem_list(&wallet.sources[1], 7, &payment);
+    wallet.sources[0].with(|s| s.mempool.insert(id, payment));
+    wallet.reset_counts();
+    let mut looks = 0;
+    for round in 0_usize..10 {
+        // The first explorer never lists the payment by address.
+        let ids = if round.is_multiple_of(2) {
+            vec![id]
+        } else {
+            vec![]
+        };
+        wallet.sources[0].with(|s| s.mempool_ids = Some(Ok(ids)));
+        let changed = wallet.timer_round().await;
+        if round == 0 || !changed.is_empty() {
+            assert_eq!(changed, [script_hash(7)]);
+            assert_eq!(wallet.lookup(7).await.status(), None);
+            looks += 1;
+        }
+    }
+    // One first look, then at most one more every three intervals.
+    assert!(looks <= 1 + 10 / 3);
+    wallet.assert_lists(&vec![script_hash(7); looks]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unresolved_match_shares_the_departure_limit_without_renewing_an_empty_answer() {
+    let blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    let _client = wallet.subscribe(7).await;
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    // The departure spends the second look. The return is a new touch,
+    // but one address index still omits the payment.
+    for listed in [true, false, true] {
+        for source in &wallet.sources {
+            if listed {
+                mem_list(source, 7, &payment);
+            } else {
+                source.with(|s| {
+                    s.mempool.clear();
+                    s.mempool_lists.clear();
+                });
+            }
+        }
+        wallet.sources[0].with(|s| s.mempool_lists.clear());
+        assert_eq!(wallet.timer_round().await, [script_hash(7)]);
+        assert_eq!(wallet.lookup(7).await.status(), None);
+    }
+    wallet.reset_counts();
+    assert!(wallet.timer_round().await.is_empty());
+    wallet.assert_lists(&[]);
+    // The timer must leave the original expiry in place. A wallet asking
+    // after it can now see both script listings without waiting for a poll.
+    mem_list(&wallet.sources[0], 7, &payment);
+    tokio::time::advance(MEMPOOL_POLL + Duration::from_secs(1)).await;
+    assert_eq!(wallet.lookup(7).await.balance()["unconfirmed"], 700);
+    wallet.assert_lists(&[script_hash(7)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vouched_entry_that_disappears_gets_a_second_look() {
+    let [a] = tags::<1>();
+    let blocks = build_chain(1, 1);
+    let wallet = history_setup(&blocks).await;
+    let _client = wallet.subscribe(a).await;
+    let payment = spend(&blocks[1].txdata[0], 0, 700, a);
+    // Disappearances on rounds 2 and 6 get a second look. Round 4 is
+    // too soon and round 5 restores the same visible payment. A persistent
+    // disappearance on round 8 gets its turn exactly three rounds after 6.
+    for (listed, changed, visible) in [
+        (true, true, true),
+        (false, true, false),
+        (true, true, true),
+        (false, false, true),
+        (true, false, true),
+        (false, true, false),
+        (true, true, true),
+        (false, false, true),
+        (false, true, false),
+    ] {
+        wallet.reset_counts();
+        for source in &wallet.sources {
+            if listed {
+                mem_list(source, a, &payment);
+            } else {
+                source.with(|s| {
+                    s.mempool.clear();
+                    s.mempool_lists.clear();
+                });
+            }
+        }
+        let scripts = wallet.timer_round().await;
+        let expected = [script_hash(a)];
+        let expected = &expected[..usize::from(changed)];
+        assert_eq!(scripts, expected);
+        let history = wallet.lookup(a).await;
+        assert_eq!(history.status().is_some(), visible);
+        assert_eq!(
+            history.mempool().as_array().unwrap().len(),
+            usize::from(visible)
+        );
+        wallet.assert_lists(expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_that_fails_shows_nothing_and_breaks_nothing() {
+    let blocks = build_chain(1, 1);
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    for fault in [
+        Some(SourceError::Transport("offline".into())),
+        Some(SourceError::RateLimited {
+            retry_after: Some(60),
+        }),
+        None,
+    ] {
+        let wallet = history_setup(&blocks).await;
+        let _client = wallet.subscribe(7).await;
+        wallet.reset_counts();
+        for source in &wallet.sources {
+            mem_list(source, 7, &payment);
+        }
+        let limited = matches!(fault, Some(SourceError::RateLimited { .. }));
+        let slow = fault.is_none();
+        let source = &wallet.sources[0];
+        source.with(|s| {
+            s.mempool_ids = fault.map(Err);
+            s.request_delay = slow.then_some(Duration::from_secs(120));
+        });
+        let start = tokio::time::Instant::now();
+        assert!(wallet.timer_round().await.is_empty());
+        assert_eq!(
+            start.elapsed(),
+            MEMPOOL_POLL + Duration::from_secs(if slow { 20 } else { 0 })
+        );
+        assert_eq!(wallet.lookup(7).await.status(), None);
+        assert_eq!(wallet.raw_reads(), 0);
+        wallet.assert_lists(&[]);
+        source.with(|s| {
+            s.mempool_ids = None;
+            s.request_delay = None;
+        });
+        if limited {
+            assert!(wallet.timer_round().await.is_empty());
+            assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+        }
+        assert_eq!(wallet.timer_round().await, [script_hash(7)]);
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 2);
+        assert_eq!(wallet.lookup(7).await.balance()["unconfirmed"], 700);
+    }
+
+    // A slow second read must not make us re-download the first one.
+    let wallet = history_setup(&blocks).await;
+    let _client = wallet.subscribe(7).await;
+    fill_pool(&wallet, 2);
+    for source in &wallet.sources {
+        source.with(|s| s.raw_tx_delay = Some(Duration::from_secs(12)));
+    }
+    wallet.reset_counts();
+    assert!(wallet.timer_round().await.is_empty());
+    assert_eq!(wallet.raw_starts(), 2);
+    assert_eq!(wallet.raw_reads(), 1);
+    for source in &wallet.sources {
+        source.with(|s| s.raw_tx_delay = None);
+    }
+    assert!(wallet.timer_round().await.is_empty());
+    assert_eq!(wallet.raw_starts(), 3);
+    assert_eq!(wallet.raw_reads(), 2);
+    wallet.assert_lists(&[]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_script_costs_nothing_between_blocks() {
+    let wallet = history_setup(&build_chain(1, 1)).await;
+    let mut client = wallet.subscribe(7).await;
+    wallet.reset_counts();
+    for round in 1..=10 {
+        fill_pool(&wallet, round * 5);
+        assert!(wallet.timer_round().await.is_empty());
+        assert_eq!(
+            wallet_request(
+                &mut client,
+                "blockchain.scripthash.get_history",
+                json!([wire_hash(7)])
+            )
+            .await,
+            json!([])
+        );
+    }
+    tokio::time::advance(MEMPOOL_POLL / 2).await;
+    assert_eq!(wallet.lookup(7).await.history(), json!([]));
+    assert_eq!(wallet.raw_reads(), 50);
+    wallet.assert_lists(&[]);
+    for source in &wallet.sources {
+        source.with(|s| {
+            assert_eq!(s.mempool_txids_calls, 10);
+            assert_eq!(s.calls, 10 + s.raw_tx_calls);
         });
     }
 }

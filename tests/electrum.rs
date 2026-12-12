@@ -10,7 +10,7 @@ use bitcoin::{Block, TxMerkleNode};
 use common::*;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
-use trust_issues::electrum::{peer_allowed, serve_connection};
+use trust_issues::electrum::{MEMPOOL_POLL, mempool_timer, peer_allowed, serve_connection};
 use trust_issues::node::{BAD_FOR_SECS, ManualClock, Node, TIP_CRITICAL_SECS, header_hex};
 use trust_issues::proof::verify_merkle_branch;
 
@@ -1835,6 +1835,433 @@ async fn a_mempool_spend_subtracts_confirmed_funds_and_removes_only_its_prevout(
             .await["result"],
         json!([{"tx_hash":pay.compute_txid().to_string(),"height":0,"fee":100}])
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mempool_payment_notifies_between_blocks() {
+    let blocks = build_chain(1, 1);
+    let (node, sources, mut client) = history_setup(&blocks).await;
+    let method = format!("{SH_METHOD}.subscribe");
+    let sh = wire_hash(7);
+    assert_eq!(
+        client.call(&method, json!([sh])).await.get("result"),
+        Some(&Value::Null)
+    );
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    for source in &sources {
+        mem_list(source, 7, std::slice::from_ref(&payment));
+    }
+    let timer = tokio::spawn(mempool_timer(node.clone()));
+    tokio::task::yield_now().await;
+    tokio::time::advance(MEMPOOL_POLL).await;
+    let status =
+        sha256::Hash::hash(format!("{}:0:", payment.compute_txid()).as_bytes()).to_string();
+    assert_eq!(
+        client.line().await.unwrap(),
+        json!({"jsonrpc":"2.0","method":method,"params":[sh,status]})
+    );
+    timer.abort();
+    assert_eq!(
+        node.with_chain(|chain| chain.tip_hash()),
+        blocks[1].block_hash()
+    );
+    for source in &sources {
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_during_the_first_subscribe_keeps_the_wallet_connected() {
+    let blocks = build_chain(1, 1);
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    let method = format!("{SH_METHOD}.subscribe");
+    for already_listed in [true, false] {
+        let (node, sources, mut client) = history_setup(&blocks).await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        for source in &sources {
+            if already_listed {
+                mem_list(source, 7, std::slice::from_ref(&payment));
+            }
+            source.with(|s| s.history_delay = Some((true, Duration::from_secs(5))));
+        }
+        let reply = {
+            let mut request = std::pin::pin!(client.call(&method, json!([wire_hash(7)])));
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), &mut request)
+                    .await
+                    .is_err()
+            );
+            // Both mempool pages are in. In the second case only a later
+            // refresh can see the arrival while subscribe is still pending.
+            for source in &sources {
+                assert_eq!(source.with(|s| s.delayed_lists), 1);
+                source.with(|s| s.history_delay = None);
+                mem_list(source, 7, std::slice::from_ref(&payment));
+            }
+            assert_eq!(node.mempool_round().await, [script_hash(7)]);
+            request.await
+        };
+        assert!(reply["error"].is_null(), "{reply}");
+        if reply.get("result") == Some(&Value::Null) {
+            expect_payment(&mut client, &payment).await;
+        } else {
+            assert_eq!(reply["result"], payment_status(&payment));
+        }
+        expect_quiet(&mut client).await;
+        for source in &sources {
+            source.with(|s| {
+                s.mempool.clear();
+                s.mempool_lists.clear();
+            });
+        }
+        next_round(&node).await;
+        assert_eq!(
+            client.line().await.unwrap(),
+            json!({"jsonrpc":"2.0","method":method,"params":[wire_hash(7),null]})
+        );
+    }
+}
+
+async fn empty_subscription() -> (Arc<Node>, [Arc<FakeSource>; 2], Client, Transaction) {
+    let blocks = build_chain(1, 1);
+    let (node, sources, mut client) = history_setup(&blocks).await;
+    let reply = client
+        .call(&format!("{SH_METHOD}.subscribe"), json!([wire_hash(7)]))
+        .await;
+    assert_eq!(reply.get("result"), Some(&Value::Null));
+    for source in &sources {
+        source.with(|s| s.list_order = Some(vec![]));
+    }
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    (node, sources, client, payment)
+}
+
+async fn next_round(node: &Node) {
+    // Let spare tokens refill and refreshes run as paused time advances.
+    tokio::time::sleep(MEMPOOL_POLL).await;
+    node.mempool_round().await;
+}
+
+fn payment_status(payment: &Transaction) -> String {
+    sha256::Hash::hash(format!("{}:0:", payment.compute_txid()).as_bytes()).to_string()
+}
+
+async fn expect_payment(client: &mut Client, payment: &Transaction) {
+    let note = tokio::time::timeout(Duration::from_secs(10), client.line())
+        .await
+        .expect("payment notification")
+        .unwrap();
+    assert_eq!(
+        note,
+        json!({"jsonrpc":"2.0","method":format!("{SH_METHOD}.subscribe"),
+               "params":[wire_hash(7),payment_status(payment)]})
+    );
+}
+
+async fn expect_quiet(client: &mut Client) {
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), client.0.fill_buf())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lagging_script_list_gets_another_look_on_the_same_tip() {
+    let (node, sources, mut client, payment) = empty_subscription().await;
+    for source in &sources {
+        mem_list(source, 7, std::slice::from_ref(&payment));
+    }
+    sources[0].with(|s| s.mempool_lists.clear());
+    next_round(&node).await;
+    expect_quiet(&mut client).await;
+    let initial = node.scripthash_history(script_hash(7)).await.unwrap();
+    assert_eq!(initial.status(), None);
+    for source in &sources {
+        source.with(|s| assert_eq!(s.list_order.as_deref(), Some([script_hash(7)].as_slice())));
+    }
+    // The global lists never change. Only the script index catches up.
+    mem_list(&sources[0], 7, std::slice::from_ref(&payment));
+    for _ in 0..4 {
+        next_round(&node).await;
+    }
+    expect_payment(&mut client, &payment).await;
+    let balance = client
+        .call(&format!("{SH_METHOD}.get_balance"), json!([wire_hash(7)]))
+        .await;
+    assert_eq!(balance["result"]["unconfirmed"], 700);
+    for source in &sources {
+        source.with(|s| {
+            assert_eq!(
+                s.list_order.as_deref(),
+                Some([script_hash(7); 2].as_slice())
+            )
+        });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_removal_cannot_hide_a_returning_payment() {
+    let (node, sources, mut client, payment) = empty_subscription().await;
+    for source in &sources {
+        mem_list(source, 7, std::slice::from_ref(&payment));
+    }
+    next_round(&node).await;
+    expect_payment(&mut client, &payment).await;
+    for source in &sources {
+        source.with(|s| {
+            s.mempool.clear();
+            s.mempool_lists.clear();
+            s.history_delay = Some((true, Duration::from_secs(35)));
+        });
+    }
+    next_round(&node).await;
+    expect_quiet(&mut client).await;
+    for source in &sources {
+        assert_eq!(source.with(|s| s.delayed_lists), 1);
+        source.with(|s| s.history_delay = None);
+        mem_list(source, 7, std::slice::from_ref(&payment));
+    }
+    // The removal read empty mempool pages. The next poll sees the
+    // payment again before either chain page has returned.
+    next_round(&node).await;
+    let removal = tokio::time::timeout(Duration::from_secs(6), client.line()).await;
+    for _ in 0..3 {
+        next_round(&node).await;
+    }
+    if let Ok(note) = removal {
+        assert_eq!(note.unwrap()["params"], json!([wire_hash(7), null]));
+        expect_payment(&mut client, &payment).await;
+    }
+    let balance = client
+        .call(&format!("{SH_METHOD}.get_balance"), json!([wire_hash(7)]))
+        .await;
+    assert_eq!(balance["result"]["unconfirmed"], 700);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_history_is_invalidated_before_a_new_subscription() {
+    let blocks = build_chain(1, 1);
+    let (node, sources, mut client) = history_setup(&blocks).await;
+    let subscribe = format!("{SH_METHOD}.subscribe");
+    let first = client.call(&subscribe, json!([wire_hash(8)])).await;
+    assert_eq!(first.get("result"), Some(&Value::Null));
+    let empty = client
+        .call(&format!("{SH_METHOD}.get_history"), json!([wire_hash(7)]))
+        .await;
+    assert_eq!(empty["result"], json!([]));
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    for source in &sources {
+        mem_list(source, 7, std::slice::from_ref(&payment));
+    }
+    next_round(&node).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let baseline = client.call(&subscribe, json!([wire_hash(7)])).await;
+    for _ in 0..3 {
+        next_round(&node).await;
+    }
+    assert_eq!(baseline["result"], payment_status(&payment));
+    expect_quiet(&mut client).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_wallets_history_lookup_notifies_the_subscriber() {
+    let (node, sources, mut client, payment) = empty_subscription().await;
+    sources[0].with(|s| s.mempool_ids = Some(Err(SourceError::Transport("offline".into()))));
+    next_round(&node).await;
+    sources[0].with(|s| s.mempool_ids = None);
+    // The failed poll did not renew the baseline. A second wallet
+    // discovers the payment before the next successful poll.
+    tokio::time::advance(MEMPOOL_POLL + Duration::from_secs(1)).await;
+    for source in &sources {
+        mem_list(source, 7, std::slice::from_ref(&payment));
+    }
+    let mut other = Client::connect(node.clone());
+    let history = other
+        .call(&format!("{SH_METHOD}.get_history"), json!([wire_hash(7)]))
+        .await;
+    assert_eq!(
+        history["result"][0]["tx_hash"],
+        payment.compute_txid().to_string()
+    );
+    let looked_up = tokio::time::Instant::now();
+    expect_payment(&mut client, &payment).await;
+    assert!(looked_up.elapsed() <= Duration::from_secs(2));
+    for source in &sources {
+        source.with(|s| assert_eq!(s.list_order.as_deref(), Some([script_hash(7)].as_slice())));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_push_recovers_from_another_history_lookup() {
+    let (node, sources, mut client, payment) = empty_subscription().await;
+    for source in &sources {
+        mem_list(source, 7, std::slice::from_ref(&payment));
+    }
+    sources[0].with(|s| {
+        s.mempool_lists.insert(
+            script_hash(7),
+            Err(SourceError::Transport("offline".into())),
+        )
+    });
+    next_round(&node).await;
+    expect_quiet(&mut client).await;
+    sources[0].with(|s| assert_eq!(s.list_order.as_deref(), Some([script_hash(7)].as_slice())));
+    mem_list(&sources[0], 7, std::slice::from_ref(&payment));
+    let direct = node.scripthash_history(script_hash(7)).await.unwrap();
+    assert_eq!(direct.status(), Some(payment_status(&payment)));
+    for _ in 0..4 {
+        next_round(&node).await;
+    }
+    expect_payment(&mut client, &payment).await;
+    expect_quiet(&mut client).await;
+    for source in &sources {
+        source.with(|s| {
+            assert_eq!(
+                s.list_order.as_deref(),
+                Some([script_hash(7); 2].as_slice())
+            )
+        });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_refresh_after_another_wallets_lookup_retries_between_blocks() {
+    let blocks = build_chain(1, 1);
+    let (node, sources, mut other) = history_setup(&blocks).await;
+    let payment = spend(&blocks[1].txdata[0], 0, 700, 7);
+    let sh = script_hash(7);
+    let fail_list = || {
+        sources[0].with(|s| {
+            s.mempool_lists
+                .insert(sh, Err(SourceError::Transport("offline".into())));
+        });
+    };
+    let assert_looks = |expected: &[[u8; 32]]| {
+        for source in &sources {
+            source.with(|s| assert_eq!(s.list_order.as_deref(), Some(expected)));
+        }
+    };
+
+    // Drive the subscriber through the first failed push, then pause its
+    // connection between ticks so it cannot race the other wallet's reply.
+    let (client, server) = tokio::io::duplex(4096);
+    let mut client = Client(BufReader::new(client));
+    let mut connection = Box::pin(serve_connection(
+        node.clone(),
+        Ipv4Addr::LOCALHOST.into(),
+        server,
+    ));
+    tokio::select! {
+        result = &mut connection => panic!("connection ended: {result:?}"),
+        () = async {
+            let reply = client
+                .call(&format!("{SH_METHOD}.subscribe"), json!([wire_hash(7)]))
+                .await;
+            assert_eq!(reply.get("result"), Some(&Value::Null));
+            for source in &sources {
+                source.with(|s| s.list_order = Some(vec![]));
+                mem_list(source, 7, std::slice::from_ref(&payment));
+            }
+            fail_list();
+            next_round(&node).await;
+            expect_quiet(&mut client).await;
+        } => {}
+    }
+    assert_looks(&[sh]);
+
+    // The direct lookup publishes the payment and clears the round's retry.
+    mem_list(&sources[0], 7, std::slice::from_ref(&payment));
+    let history = other
+        .call(&format!("{SH_METHOD}.get_history"), json!([wire_hash(7)]))
+        .await;
+    assert_eq!(
+        history["result"][0]["tx_hash"],
+        payment.compute_txid().to_string()
+    );
+    assert_looks(&[sh; 2]);
+
+    // Expire that answer before the subscriber consumes the new revision.
+    // Only the address list fails. Both global lists keep the same payment.
+    fail_list();
+    tokio::time::advance(2 * MEMPOOL_POLL + Duration::from_secs(1)).await;
+    tokio::spawn(connection);
+    expect_quiet(&mut client).await;
+    assert_looks(&[sh; 3]);
+    mem_list(&sources[0], 7, std::slice::from_ref(&payment));
+
+    for _ in 0..2 {
+        next_round(&node).await;
+        expect_quiet(&mut client).await;
+        assert_looks(&[sh; 3]);
+    }
+    next_round(&node).await;
+    expect_payment(&mut client, &payment).await;
+    for _ in 0..3 {
+        next_round(&node).await;
+    }
+    expect_quiet(&mut client).await;
+    assert_looks(&[sh; 4]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_notifications_arrive_in_order_one_at_a_time() {
+    let blocks = build_chain(2, 1);
+    let (node, sources, mut client) = history_setup(&blocks).await;
+    let method = format!("{SH_METHOD}.subscribe");
+    let payments = [
+        (7, spend(&blocks[1].txdata[0], 0, 700, 7)),
+        (8, spend(&blocks[2].txdata[0], 0, 800, 8)),
+    ];
+    for (tag, _) in &payments {
+        assert_eq!(
+            client
+                .call(&method, json!([wire_hash(*tag)]))
+                .await
+                .get("result"),
+            Some(&Value::Null)
+        );
+    }
+    // A chain page holds each refresh for this long. Parallel refreshes
+    // would deliver both notifications together after just one delay.
+    let delay = Duration::from_secs(3);
+    for source in &sources {
+        for (tag, tx) in &payments {
+            mem_list(source, *tag, std::slice::from_ref(tx));
+        }
+        source.with(|s| s.history_delay = Some((true, delay)));
+    }
+    let timer = tokio::spawn(mempool_timer(node));
+    tokio::task::yield_now().await;
+    tokio::time::advance(MEMPOOL_POLL).await;
+    let first = client.line().await.unwrap();
+    let received = tokio::time::Instant::now();
+    let second = client.line().await.unwrap();
+    assert!(received.elapsed() >= delay);
+    timer.abort();
+    for source in &sources {
+        assert_eq!(source.with(|s| s.mempool_txids_calls), 1);
+    }
+    for ((tag, tx), note) in payments.into_iter().zip([first, second]) {
+        let sh = wire_hash(tag);
+        let reply = client
+            .call(&format!("{SH_METHOD}.get_history"), json!([sh]))
+            .await;
+        let rows = reply["result"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["tx_hash"], tx.compute_txid().to_string());
+        assert_eq!(rows[0]["height"], 0);
+        let data = format!(
+            "{}:{}:",
+            rows[0]["tx_hash"].as_str().unwrap(),
+            rows[0]["height"]
+        );
+        let status = sha256::Hash::hash(data.as_bytes()).to_string();
+        assert_eq!(
+            note,
+            json!({"jsonrpc":"2.0","method":method,"params":[sh,status]})
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

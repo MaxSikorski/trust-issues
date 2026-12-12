@@ -311,8 +311,56 @@ pub struct Settings {
     pub jitter: fn() -> f64,
 }
 
+const MINUTES_PER_DAY: usize = 24 * 60;
+
+/// Requests handed to one source since startup, newest minute first.
+/// After a backward clock step, the next request moves the newest minute
+/// back without clearing any buckets. If the clock jumps forward again,
+/// earlier calls look older by the size of the step. The windows age from
+/// the corrected time and recover within 24 hours. The total stays exact.
+struct RequestCounts {
+    total: u64,
+    newest_minute: u64,
+    buckets: [u32; MINUTES_PER_DAY],
+}
+
+impl RequestCounts {
+    fn elapsed_minutes(&self, now: u64) -> usize {
+        (now / 60)
+            .saturating_sub(self.newest_minute)
+            .min(MINUTES_PER_DAY as u64) as usize
+    }
+
+    fn record(&mut self, now: u64) {
+        let elapsed = self.elapsed_minutes(now);
+        if elapsed > 0 {
+            self.buckets.rotate_right(elapsed);
+            self.buckets[..elapsed].fill(0);
+        }
+        self.newest_minute = now / 60;
+        self.buckets[0] = self.buckets[0].saturating_add(1);
+        self.total = self.total.saturating_add(1);
+    }
+
+    fn totals(&self, now: u64) -> Value {
+        // Age the windows even when idle, without moving any buckets on a read.
+        let elapsed = self.elapsed_minutes(now);
+        let count = |minutes: usize| {
+            self.buckets[..minutes.saturating_sub(elapsed)]
+                .iter()
+                .fold(0u64, |sum, &n| sum.saturating_add(u64::from(n)))
+        };
+        json!({
+            "total": self.total,
+            "last_hour": count(60),
+            "last_24h": count(MINUTES_PER_DAY),
+        })
+    }
+}
+
 struct SourceState {
     bucket: TokenBucket,
+    requests: RequestCounts,
     /// Ordinary reservations still waiting to dispatch, including overdue tickets.
     booked: usize,
     cooling_until: Option<Instant>,
@@ -1510,6 +1558,11 @@ impl Node {
                 downloads: Default::default(),
                 state: Mutex::new(SourceState {
                     bucket: TokenBucket::new(settings.requests_per_sec, settings.burst, now_i),
+                    requests: RequestCounts {
+                        total: 0,
+                        newest_minute: 0,
+                        buckets: [0; MINUTES_PER_DAY],
+                    },
                     booked: 0,
                     cooling_until: None,
                     failures: 0,
@@ -2216,13 +2269,26 @@ impl Node {
         };
         // Alarms are set with no source lock held.
         self.clear_alarm(&format!("source-lagging:{name}"));
+        info!(
+            source = %crate::source::clean_text(self.sources[i].source.name()),
+            minutes, paused_until, "operator paused source"
+        );
         Ok(paused_until)
     }
 
     #[cfg(feature = "server")]
     pub(crate) fn resume_source(&self, name: &str) -> Result<(), RpcError> {
         let i = self.source_index(name)?;
-        lock(&self.sources[i].state).paused_until = 0;
+        let was_paused = {
+            let mut st = lock(&self.sources[i].state);
+            let paused = st.paused_until > self.now();
+            st.paused_until = 0;
+            paused
+        };
+        info!(
+            source = %crate::source::clean_text(self.sources[i].source.name()),
+            was_paused, "operator resumed source"
+        );
         Ok(())
     }
 
@@ -2320,10 +2386,17 @@ impl Node {
         f: impl FnOnce(Arc<dyn Source>) -> Fut,
     ) -> Result<T, SourceError> {
         let h = &self.sources[i];
-        if !lock(&h.state).allows_request(self.now(), kind) {
-            return Err(SourceError::Cooling);
-        }
         let isolated = session.is_some();
+        {
+            let mut st = lock(&h.state);
+            let now = self.now();
+            if !st.allows_request(now, kind) {
+                return Err(SourceError::Cooling);
+            }
+            // Count every request handed to the source, even if the caller
+            // drops the future in flight.
+            st.requests.record(now);
+        }
         let res = f(session.unwrap_or_else(|| h.source.clone())).await;
         self.mark_progress();
         let now = self.clock.now();
@@ -5709,11 +5782,16 @@ impl Node {
         }
         let (tip_hash, tip_height) = stamp;
         let script = &out.script_pubkey;
+        let hex = script.as_bytes().to_lower_hex_string();
+        let address = bitcoin::Address::from_script(script, self.settings.network).ok();
+        let (kind, desc) = describe_script(script, address.as_ref(), &hex);
         let mut spk = json!({
-            "hex": script.as_bytes().to_lower_hex_string(),
+            "hex": hex,
             "asm": script.to_asm_string(),
+            "type": kind,
+            "desc": desc,
         });
-        if let Ok(addr) = bitcoin::Address::from_script(script, self.settings.network) {
+        if let Some(addr) = address {
             spk["address"] = json!(addr.to_string());
         }
         Ok(Some(json!({
@@ -5724,7 +5802,162 @@ impl Node {
             "coinbase": tx.is_coinbase(),
         })))
     }
+}
 
+/// Core classifies a public key by its encoding. Descriptors require a
+/// real curve point and must also reproduce the original bytes exactly.
+fn pubkey_shape(bytes: &[u8]) -> bool {
+    matches!(
+        (bytes.len(), bytes.first().copied()),
+        (33, Some(2 | 3)) | (65, Some(4 | 6 | 7))
+    )
+}
+
+/// Recognize `m <keys> n CHECKMULTISIG` before attempting any key parsing.
+/// Only the counts must be minimal. A multi descriptor needs direct key pushes too.
+fn bare_multisig(script: &bitcoin::Script) -> Option<(usize, Vec<&[u8]>, bool)> {
+    use bitcoin::opcodes::all::OP_CHECKMULTISIG;
+    use bitcoin::script::Instruction;
+
+    const MAX_KEYS: usize = 20;
+    let count = |(i, instruction): (usize, Instruction<'_>)| {
+        let n = usize::try_from(instruction.script_num()?).ok()?;
+        match n {
+            1..=16 if instruction.opcode().is_some() => Some(n),
+            17..=MAX_KEYS if script.as_bytes()[i] == 1 => Some(n),
+            _ => None,
+        }
+    };
+
+    let mut instructions = script.instruction_indices();
+    let required = count(instructions.next()?.ok()?)?;
+    let mut keys = Vec::new();
+    let mut direct = true;
+    let declared = loop {
+        let (i, instruction) = instructions.next()?.ok()?;
+        if let Instruction::PushBytes(bytes) = instruction
+            && pubkey_shape(bytes.as_bytes())
+        {
+            direct &= usize::from(script.as_bytes()[i]) == bytes.len();
+            keys.push(bytes.as_bytes());
+        } else {
+            break count((i, instruction))?;
+        }
+    };
+    if declared != keys.len()
+        || required > declared
+        || instructions.next()?.ok()?.1.opcode() != Some(OP_CHECKMULTISIG)
+        || instructions.next().is_some()
+    {
+        return None;
+    }
+    Some((required, keys, direct))
+}
+
+/// Infer a descriptor without a wallet. `Address::from_script` already
+/// enforces the crate's witness program rules, including v0's two sizes.
+fn describe_script(
+    script: &bitcoin::Script,
+    address: Option<&bitcoin::Address>,
+    hex: &str,
+) -> (&'static str, String) {
+    use bitcoin::AddressType;
+
+    let (kind, descriptor) = if let Some(addr) = address {
+        let kind = match addr.address_type() {
+            Some(AddressType::P2pkh) => "pubkeyhash",
+            Some(AddressType::P2sh) => "scripthash",
+            Some(AddressType::P2wpkh) => "witness_v0_keyhash",
+            Some(AddressType::P2wsh) => "witness_v0_scripthash",
+            Some(AddressType::P2tr) => "witness_v1_taproot",
+            Some(AddressType::P2a) => "anchor",
+            _ => "witness_unknown",
+        };
+        // Other witness programs can be commitments even if their bytes
+        // happen to encode a point. Only taproot commits to an output key.
+        let body = addr
+            .witness_program()
+            .filter(|p| p.is_p2tr())
+            .and_then(|p| bitcoin::XOnlyPublicKey::from_slice(p.program().as_bytes()).ok())
+            .map_or_else(|| format!("addr({addr})"), |key| format!("rawtr({key})"));
+        (kind, Some(body))
+    } else if script.is_p2pk() && pubkey_shape(&script.as_bytes()[1..script.len() - 1]) {
+        (
+            "pubkey",
+            script.p2pk_public_key().map(|key| format!("pk({key})")),
+        )
+    } else if script.is_op_return() && script[1..].is_push_only() {
+        ("nulldata", None)
+    } else if let Some((required, keys, direct)) = bare_multisig(script) {
+        let body = direct.then_some(keys).and_then(|keys| {
+            let mut parsed = Vec::new();
+            for bytes in keys {
+                parsed.push(bitcoin::PublicKey::from_slice(bytes).ok()?.to_string());
+            }
+            Some(format!("multi({required},{})", parsed.join(",")))
+        });
+        ("multisig", body)
+    } else {
+        ("nonstandard", None)
+    };
+    let mut body = descriptor.unwrap_or_else(|| format!("raw({hex})"));
+    let checksum = descriptor_checksum(&body);
+    body.push('#');
+    body.push_str(&checksum);
+    (kind, body)
+}
+
+/// BIP 380. Feed the low five bits of each character's position, then
+/// one base-three group symbol for every three characters (or the tail).
+fn descriptor_checksum(body: &str) -> String {
+    const INPUT: &str = concat!(
+        "0123456789()[],'/*abcdefgh@:$%{}",
+        "IJKLMNOPQRSTUVWXYZ&+-.;<=>?!^_|~",
+        "ijklmnopqrstuvwxyzABCDEFGH`#\"\\ ",
+    );
+    const OUTPUT: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+    fn polymod(c: u64, symbol: u64) -> u64 {
+        const GENERATORS: [u64; 5] = [
+            0xf5dee51989,
+            0xa9fdca3312,
+            0x1bab10e32d,
+            0x3706b1677a,
+            0x644d626ffd,
+        ];
+        let high = c >> 35;
+        let mut next = ((c & 0x7ffffffff) << 5) ^ symbol;
+        for (i, generator) in GENERATORS.into_iter().enumerate() {
+            if high & (1 << i) != 0 {
+                next ^= generator;
+            }
+        }
+        next
+    }
+
+    let mut c = 1;
+    for group in body.as_bytes().chunks(3) {
+        let mut high = 0;
+        for &byte in group {
+            let Some(pos) = INPUT.find(char::from(byte)) else {
+                return String::new();
+            };
+            c = polymod(c, (pos & 31) as u64);
+            high = high * 3 + (pos >> 5) as u64;
+        }
+        c = polymod(c, high);
+    }
+    for _ in 0..8 {
+        c = polymod(c, 0);
+    }
+    c ^= 1;
+    (0..8)
+        .rev()
+        .map(|i| char::from(OUTPUT[((c >> (5 * i)) & 31) as usize]))
+        .collect()
+}
+
+impl Node {
     /// bitcoind's `testmempoolaccept`, for one transaction, from local checks:
     /// it decodes, isn't a coinbase, and none of its inputs is spent by another
     /// transaction proven confirmed on our best chain. LND needs this to answer
@@ -7191,6 +7424,7 @@ impl Node {
                     "last_ok_secs_ago": st.last_ok.map(|t| now.saturating_sub(t)),
                     "last_error": st.last_error,
                     "cooling": st.cooling_until.is_some_and(|u| Instant::now() < u),
+                    "requests": st.requests.totals(now),
                 })
             })
             .collect();
@@ -7398,6 +7632,22 @@ pub fn header_hex(h: &Header) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn descriptor_checksums_match_the_published_vectors() {
+        // BIP 380.
+        assert_eq!(descriptor_checksum("raw(deadbeef)"), "89f8spxm");
+        assert_ne!(descriptor_checksum("raw(deedbeef)"), "89f8spxm");
+        assert!(descriptor_checksum("raw(Ü)").is_empty());
+
+        // Bitcoin Core's deriveaddresses help in src/rpc/output_script.cpp.
+        let wpkh = "wpkh([d34db33f/84h/0h/0h]xpub6DJ2dNUysrn5Vt36jH2KLBT2i1auw1tTSSomg8PhqNiUtx8QX2SvC9nrHu81fT41fvDUnhMjEzQgXnQjKEu3oaqMSzhSrHMxyyoEAmUHQbY/0/*)";
+        assert_eq!(descriptor_checksum(wpkh), "cjjspncu");
+
+        // rust-miniscript's src/descriptor/checksum.rs, from Core's descriptor_tests.cpp.
+        let pkh = "pkh(tpubD6NzVbkrYhZ4XHndKkuB8FifXm8r5FQHwrN6oZuWCz13qb93rtgKvD4PQsqC4HP4yhV3tA2fqr2RbY5mNXfM7RxXUoeABoDtsFUq2zJq6YK/44'/1'/0'/0/*)";
+        assert_eq!(descriptor_checksum(pkh), "lasegmfs");
+    }
+
     #[test]
     fn historical_fee_summaries_cannot_evict_the_tip_window() {
         let blocks = crate::demo::fakes::build_chain(12, 1);

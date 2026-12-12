@@ -346,9 +346,16 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_body_confirmation_clears_our_broadcast_refusal_before_the_first_check | Fetching the block clears the transaction's decode warning before a follow-up or transaction lookup can clear it. |
 | serving_our_pending_broadcast_clears_its_transaction_refusal | Both plain and verbose lookups clear the warning when they serve our own verified broadcast. |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (205)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (216)
 | Test | Checks |
 |---|---|
+| status_counts_every_request_each_source_was_sent | Counts a poll while it is in flight. Compares all three counts per explorer with fake calls through startup, polling, block and output lookups, and broadcast. Repeated status reads leave counts unchanged. |
+| request_counts_roll_off_after_an_hour_and_a_day | After an idle hour only the new poll counts for that hour. After another idle day both windows are empty and the total matches the fake's calls. |
+| a_paused_source_counts_no_lookups_but_still_counts_broadcasts | Alice's counters stay fixed while Bob answers polls and a lookup. Alice's broadcast adds one request. |
+| a_request_refused_at_dispatch_by_a_pause_is_not_counted | Alice pauses while a fee lookup waits for a token. The token check sees the pause expire, then the clock steps back. The final pause check refuses the lookup and all three counts still match Alice's calls. |
+| wallet_and_failed_requests_are_counted_too | Transport errors, rate limits and isolated Electrum proof requests count once each. Attempts blocked locally by cooldown add nothing. |
+| request_counters_survive_a_clock_that_jumps | A poll a day back keeps recent calls together. Returning to the starting time ages them all out. Jumps ahead ten years and to the maximum clock value leave only the new calls in both windows. The total stays exact. |
+| request_windows_recover_after_the_clock_jumps_ahead_and_back | After a jump ten years ahead or to the maximum clock value, a poll at the corrected time counts immediately. The hour and day windows expire again and each total matches the fake's calls. |
 | pausing_sources_skips_polls_and_votes_without_weakening_agreement | One paused explorer gets zero calls while the other two follow a new block and agree on an old one. Pausing another drops synced and refuses an uncached old-block vote. Resume brings the first explorer back. |
 | a_paused_source_starts_a_fresh_lag_timer_after_resume_or_expiry | A paused explorer raises no lag warning while peers advance. Pausing clears an existing warning immediately, and both resume and expiry start a fresh 30-minute timer. |
 | a_source_pause_expires_at_the_minute_and_validates_duration | Rejects invalid durations, accepts 24 hours and resumes requests at exactly 60 seconds for a one-minute pause. A fresh node loading the saved state has no pause. |
@@ -489,6 +496,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | params_never_appear_on_status | Request params never reach `/status` |
 | an_oversize_batch_gets_one_error_and_nothing_is_processed_or_listed | A batch over 256 requests gets one -32600 error and nothing is run or listed; 256 still works |
 | unsupported_means_not_in_our_list_whatever_the_answer_was | A supported method receives local −26 when an explorer supplies −32601. Only the unknown method asked during warm-up appears on the list. |
+| the_log_says_when_an_operator_pauses_or_resumes_a_source | Each success logs the cleaned configured name with the pause duration and expiry or prior pause state. Invalid names and durations produce no operator log. |
 | the_log_names_the_method_but_never_the_params | Captured logs contain the method name and never the params |
 | a_full_unsupported_list_warns_once | Reaching 64 names logs one "list is full" warning; the list never grows past 64 |
 | an_unauthenticated_unknown_method_gets_401_and_is_not_listed | Over HTTP, no or wrong login gets 401 and the name isn't listed; a good login lists it |
@@ -541,6 +549,9 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | non_verbose_getrawtransaction_gives_bytes_without_a_block | Non-verbose `getrawtransaction` (LDK's default) gives our own broadcast's bytes with one or every explorer paused, and a tx below an unwalked checkpoint |
 | unconfirmed_and_unknown_count_only_from_explorers_at_our_tip | Two explorers stuck below the tx's block can't call it unconfirmed while the current one is paused (-1). Their "not found" for our tip block's coinbase gives -1, not -5, verbose or not, and so does a tx only a failing explorer knows |
 | explorers_left_on_the_losing_branch_cannot_call_a_tx_unconfirmed | Two explorers on the losing branch, whose block 6 holds the tx too, can't call it unconfirmed on ours (-1 while the winning explorer is paused) |
+| gettxout_names_the_script_type_and_descriptor_like_core | Ten mined outputs pin the type, checksummed descriptor, hex, assembly and address, including a v2 witness program and a pay-to-anchor output. The outer reply stays unchanged. |
+| commitments_are_never_read_as_keys | A v2 commitment shaped like a key and an invalid taproot point get address descriptors. Invalid or hybrid public keys and a multisig with an invalid point get raw descriptors. |
+| odd_scripts_get_a_type_and_never_break_gettxout | Checks witness boundaries, empty scripts, 10,000 bytes of mostly empty pushes and malformed data outputs. PUSHDATA1/2/4 keys give multisig with a raw descriptor. Nonminimal counts and 290 keys declared as 20 give nonstandard. A direct 1-of-17 gives a multi descriptor. |
 | an_unspent_vote_cast_before_the_explorer_saw_our_tip_does_not_count | Two explorers say "unspent" before seeing our tip's spend. Catching up during the lookup still gives `gettxout` null |
 | a_gettxout_that_straddles_a_new_block_answers_unsure | A new block spends the coin while `gettxout` waits. The call returns null without an error and a fresh lookup proves the spend |
 | a_not_found_cast_before_the_explorer_saw_our_tip_is_not_final | Two explorers say "not found" before seeing the tx in our tip. Even if both catch up before the last reply, plain and verbose `getrawtransaction` give -1 |
@@ -676,9 +687,10 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | failed_lists_come_on_top_of_the_rounds_steps_once_an_hour | One source without lists and one whose list is from another chain: the round takes its 64 steps of one header each, and the two lists that proved nothing come on top (66 requests); the next round sends exactly 64 |
 | saved_headers_spliced_in_partway_through_a_list_end_it_quietly | A node walks down to 16, restarts much later at a fresh checkpoint (444), and its lists reach the saved headers partway through one (153 to 144, linking below 151): the rest of that list is dropped quietly, the saved headers 150 to 16 come in without a request, and two more lists reach the floor in the same round (32 lists, no single headers, every header the real one); saved again and restored, the 443 walked headers come back unchanged |
 
-## src/node.rs: unit tests (5, plus 1 in the browser build)
+## src/node.rs: unit tests (6, plus 1 in the browser build)
 | Test | Checks |
 |---|---|
+| descriptor_checksums_match_the_published_vectors | Checks BIP 380's `raw`, Bitcoin Core's `wpkh` and rust-miniscript's `pkh` examples, an altered payload and a character outside the descriptor alphabet. |
 | historical_fee_summaries_cannot_evict_the_tip_window | Filling the 4,096-entry cache with historical summaries preserves all twelve current best-chain entries at the same capacity. |
 | a_body_confirms_a_batch_and_retires_replacements_with_linear_decodes | One body confirms 32 of our broadcasts and retires a replaced original and its child. The remaining watches are decoded at most 34 times in all, and the next recheck asks and sends nothing. |
 | hybrid_checks_eligibility_in_configured_order | Bob reports an already-confirmed transaction before Alice accepts. Disqualifying Alice between the two eligibility checks gives the same success with and without the server opt-in. |
@@ -1001,4 +1013,4 @@ The request counts start after the node follows the new tip and the fixture warm
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 864 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 876 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

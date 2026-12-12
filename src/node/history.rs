@@ -349,6 +349,23 @@ impl Default for Script {
 }
 
 impl Script {
+    fn retry_due(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|at| now >= at)
+    }
+
+    fn next_second_look(&self) -> Option<Instant> {
+        self.last_second_look
+            .map(|last| last + SECOND_LOOK_INTERVALS * MEMPOOL_POLL)
+    }
+
+    fn queue_look(&mut self, changes: &mut u64, now: Instant, first: bool) {
+        if !first {
+            self.last_second_look = Some(now);
+        }
+        self.retry_at = Some(now + SECOND_LOOK_INTERVALS * MEMPOOL_POLL);
+        self.revise(changes, true);
+    }
+
     // An old answer can become unusable before the next look is due.
     fn revise(&mut self, changes: &mut u64, notify: bool) {
         *changes += 1;
@@ -465,8 +482,9 @@ impl Pool {
     }
 
     fn retain_voters(&mut self, node: &Node) {
+        let eligible = node.history_versions(self.tip);
         self.lists
-            .retain(|&i, list| node.history_vote_version(i, self.tip) == Some(list.version));
+            .retain(|&i, list| eligible[i] == Some(list.version));
     }
 
     fn include_recent_votes(&mut self, old: &Pool) {
@@ -528,6 +546,11 @@ struct Poll {
 enum PollFor {
     Tip { fast: usize },
     Timer,
+}
+
+enum NoPoll {
+    Backoff,
+    Incomplete,
 }
 
 #[derive(Default)]
@@ -1379,11 +1402,25 @@ impl Checker<'_> {
         }
         let mut sources = self.node.rotated();
         let mut unchecked = false;
-        while let Some((i, reply)) = self
-            .spare
-            .call_next(&mut sources, |s| source_merkle(s, id))
-            .await?
-        {
+        while !sources.is_empty() {
+            // Wait for a voter's token, but let a cooling voter fall back
+            // with the non-voters. A reply can change who votes next.
+            let (mut preferred, mut fallback): (Vec<_>, Vec<_>) =
+                sources.iter().copied().partition(|&i| {
+                    self.node.history_voter(i)
+                        && lock(&self.node.sources[i].state)
+                            .cooling_until
+                            .is_none_or(|until| until <= Instant::now())
+                });
+            let proof = |s| source_merkle(s, id);
+            let mut next = self.spare.call_next(&mut preferred, proof).await?;
+            if next.is_none() {
+                next = self.spare.call_next(&mut fallback, proof).await?;
+            }
+            let Some((i, reply)) = next else {
+                break;
+            };
+            sources.retain(|&j| j != i);
             match reply {
                 Ok(proof) => {
                     let claim = claims
@@ -2045,6 +2082,25 @@ impl Cache {
         self.pool = Some(pool);
     }
 
+    // After an incomplete timer poll, retry due scripts with their own
+    // lists. Back-off is bounded, but oversized lists may never shrink.
+    // Leave the previous pool and every cached answer alone.
+    fn retry_refreshes(&mut self, now: Instant) -> Vec<ScriptHash> {
+        let mut changed = Vec::new();
+        for (&sh, script) in &mut self.scripts {
+            if script.subscriptions > 0
+                && script.lookup.available_permits() > 0
+                && script.retry_due(now)
+                && script.next_second_look().is_none_or(|at| now >= at)
+            {
+                script.queue_look(&mut self.changes, now, false);
+                changed.push(sh);
+            }
+        }
+        changed.sort_unstable();
+        changed
+    }
+
     // The timer can invalidate a full answer, never create a pending entry.
     // Compare hits as well as ids: a new subscription or coin can turn an
     // already checked negative into a match.
@@ -2091,7 +2147,6 @@ impl Cache {
         }
 
         let mut changed = Vec::new();
-        let second_look = SECOND_LOOK_INTERVALS * MEMPOOL_POLL;
         for (&sh, script) in &mut self.scripts {
             let looking = script.lookup.available_permits() == 0;
             let stale = looking && moved.contains(&sh);
@@ -2112,18 +2167,14 @@ impl Cache {
             // Recompute unresolved matches even after a successful empty
             // lookup. Only a proven entry or a lost quorum clears one.
             let unresolved = unresolved.contains(&sh);
-            let retry = script.retry_at.is_some_and(|at| pool.at >= at);
-            let due = script.last_second_look.map(|last| last + second_look);
+            let retry = script.retry_due(pool.at);
+            let due = script.next_second_look();
             let first = arrivals.contains(&sh);
             let needs_look = unresolved || missing || departures.contains(&sh) || retry;
             let repeat = (stale || (!looking && needs_look)) && due.is_none_or(|at| pool.at >= at);
             if first || repeat {
-                if !first {
-                    script.last_second_look = Some(pool.at);
-                }
                 self.map.remove(&sh);
-                script.retry_at = Some(pool.at + second_look);
-                script.revise(&mut self.changes, true);
+                script.queue_look(&mut self.changes, pool.at, first);
                 changed.push(sh);
                 continue;
             }
@@ -2381,23 +2432,16 @@ impl Node {
     }
 
     pub(super) fn history_voter(&self, i: usize) -> bool {
-        let tip = self.read_chain().tip_hash();
-        self.history_voter_at(i, tip)
-    }
-
-    fn history_voter_at(&self, i: usize, tip: BlockHash) -> bool {
-        self.history_vote_version(i, tip).is_some()
-    }
-
-    fn history_vote_version(&self, i: usize, tip: BlockHash) -> Option<u64> {
-        let now = self.now();
-        let st = lock(&self.sources[i].state);
-        (st.usable(now) && st.follows_us && st.traced_tip == Some(tip)).then_some(st.tip_version)
+        self.vote_state(i, self.tip_stamp()).0
     }
 
     fn history_versions(&self, tip: BlockHash) -> Vec<Option<u64>> {
+        let height = self.read_chain().height_of(&tip);
         (0..self.sources.len())
-            .map(|i| self.history_vote_version(i, tip))
+            .map(|i| {
+                let (eligible, version) = self.vote_state(i, (tip, height?));
+                eligible.then_some(version)
+            })
             .collect()
     }
 
@@ -2483,21 +2527,31 @@ impl Node {
         if !self.has_subscriptions() || self.read_chain().tip_hash() != tip {
             return None;
         }
-        let Poll {
-            mut pool,
-            transactions,
-            ..
-        } = self
+        let poll = match self
             .poll_history_pool(&spare, tip, PollFor::Timer, deadline)
-            .await?;
-        if Instant::now() >= deadline || self.read_chain().tip_hash() != tip {
+            .await
+        {
+            Err(NoPoll::Backoff) => return None,
+            Ok(poll) if Instant::now() < deadline => Some(poll),
+            _ => None,
+        };
+        if self.read_chain().tip_hash() != tip {
             return None;
         }
         let mut cache = lock(&self.history_cache);
-        if !cache.classify(&mut pool, transactions) || Instant::now() >= deadline {
-            return None;
+        if let Some(Poll {
+            mut pool,
+            transactions,
+            ..
+        }) = poll
+            && cache.classify(&mut pool, transactions)
+            && Instant::now() < deadline
+        {
+            return Some(cache.publish_round(pool));
         }
-        Some(cache.publish_round(pool))
+        // Only backlog back-off pauses these retries. Each skip halves
+        // the backlog, but a broken or oversized list can last forever.
+        Some(cache.retry_refreshes(Instant::now()))
     }
 
     async fn pool_lists(
@@ -2575,7 +2629,7 @@ impl Node {
         tip: BlockHash,
         kind: PollFor,
         deadline: Instant,
-    ) -> Option<Poll> {
+    ) -> Result<Poll, NoPoll> {
         let sources = spare.history_sources();
         let mut remaining = match kind {
             PollFor::Tip { fast } => {
@@ -2601,7 +2655,7 @@ impl Node {
         {
             let mut cache = lock(&self.history_cache);
             if !timer && cache.polled == Some(tip) {
-                return None;
+                return Err(NoPoll::Incomplete);
             }
             // The first caller reserves the interval, including on timeout
             // or cancellation. Without subscriptions only the original
@@ -2611,12 +2665,12 @@ impl Node {
                 .is_some_and(|last| last.elapsed() < MEMPOOL_POLL)
             {
                 if timer {
-                    return None;
+                    return Err(NoPoll::Incomplete);
                 }
                 if cache.scripts.values().any(|s| s.subscriptions > 0)
                     && let Some(poll) = cache.reuse_poll(tip, &eligible)
                 {
-                    return Some(poll);
+                    return Ok(poll);
                 }
             }
             let backlog = if timer {
@@ -2624,12 +2678,12 @@ impl Node {
             } else {
                 &mut cache.backlog
             };
-            if *backlog > BACKLOG_TIPS * remaining {
+            if remaining == 0 || *backlog > BACKLOG_TIPS * remaining {
                 *backlog /= 2;
-                return None;
+                return Err(NoPoll::Backoff);
             }
-            if remaining == 0 || sources.len() < MIN_AGREEING {
-                return None;
+            if sources.len() < MIN_AGREEING {
+                return Err(NoPoll::Incomplete);
             }
             // Cancellation may retry the local walk, never the requests.
             if !timer {
@@ -2639,7 +2693,8 @@ impl Node {
         }
         let mut pool = self
             .pool_lists(spare, sources, tip, at, timer, deadline)
-            .await?;
+            .await
+            .ok_or(NoPoll::Incomplete)?;
         // At least one nomination must be current. When both explorers
         // drop an id the wallet gets a second look on this very round.
         let candidates: BTreeSet<_> = pool
@@ -2672,7 +2727,7 @@ impl Node {
             }
         }
         if bytes > HISTORY_BYTES || transactions.len() + fetch.len() > MAX_POOL_IDS {
-            return None;
+            return Err(NoPoll::Incomplete);
         }
         let cached = transactions.len();
         let needed = fetch.len();
@@ -2688,7 +2743,7 @@ impl Node {
                     || pool.current_voters().count() < MIN_AGREEING
                     || !pool.vouched(&id)
                 {
-                    return None;
+                    return Err(NoPoll::Incomplete);
                 }
                 let read = spare.call_next(&mut sources, |s| source_raw_tx(s, id));
                 let Ok(Ok(Some((i, reply)))) = tokio::time::timeout_at(deadline, read).await else {
@@ -2697,7 +2752,7 @@ impl Node {
                         // backlog, but never publish an incomplete round.
                         break 'fetch;
                     }
-                    return None;
+                    return Err(NoPoll::Incomplete);
                 };
                 remaining -= 1;
                 if let Ok(raw) = reply
@@ -2713,7 +2768,7 @@ impl Node {
             }
             bytes += tx.total_size();
             if bytes > HISTORY_BYTES {
-                return None;
+                return Err(NoPoll::Incomplete);
             }
             transactions.push((id, tx));
         }
@@ -2722,7 +2777,7 @@ impl Node {
             || transactions.iter().any(|(id, _)| !pool.vouched(id))
             || self.read_chain().tip_hash() != tip
         {
-            return None;
+            return Err(NoPoll::Incomplete);
         }
         let outstanding = needed - (transactions.len() - cached);
         if timer {
@@ -2734,7 +2789,10 @@ impl Node {
         } else if outstanding > 0 {
             lock(&self.history_cache).backlog = outstanding;
         }
-        (outstanding == 0).then_some(Poll {
+        if outstanding > 0 {
+            return Err(NoPoll::Incomplete);
+        }
+        Ok(Poll {
             pool,
             transactions,
             reused: false,
@@ -2749,6 +2807,25 @@ impl Node {
             .rev()
             .filter_map(|h| Some((h, chain.hash_at(h)?)))
             .collect()
+    }
+
+    async fn history_spare(
+        &self,
+        until: Instant,
+        requester: Option<ScriptHash>,
+    ) -> Result<Spare<'_>, RpcError> {
+        Spare::for_history(self, until).await.inspect_err(|error| {
+            // Retry a refused lookup as soon as a round has enough voters.
+            // A full lookup can clear the mark and another wallet's scan
+            // can advance it without answering this script.
+            if *error == need_explorers()
+                && let Some(sh) = requester
+                && let Some(script) = lock(&self.history_cache).scripts.get_mut(&sh)
+                && script.subscriptions > 0
+            {
+                script.retry_at = Some(Instant::now());
+            }
+        })
     }
 
     /// One admitted walk per tip across all wallets. The caller's connection
@@ -2843,7 +2920,7 @@ impl Node {
             };
             sample
         };
-        let spare = Spare::for_history(self, until).await?;
+        let spare = self.history_spare(until, requester).await?;
         let cache = self.history_cache.clone();
         let (mut starts, found) = tokio::task::spawn_blocking(move || {
             let found = scan_blocks(&cache, &starts, blocks);
@@ -2866,6 +2943,7 @@ impl Node {
                 deadline,
             )
             .await
+            .ok()
             .filter(|_| Instant::now() < deadline);
         if let Some(Poll {
             transactions,
@@ -2947,16 +3025,22 @@ impl Node {
         sh: ScriptHash,
         tip: BlockHash,
     ) -> Result<Option<(History, u64)>, RpcError> {
-        let eligible: Vec<_> = (0..self.sources.len())
-            .map(|i| self.history_voter_at(i, tip))
+        let eligible: Vec<_> = self
+            .history_versions(tip)
+            .iter()
+            .map(Option::is_some)
             .collect();
         let hit = {
             let mut cache = lock(&self.history_cache);
             cache.hit(sh, tip, &eligible)?.map(|history| {
                 // A block scan may have supplied a new baseline locally.
-                let script = cache.scripts.get_mut(&sh).expect("pinned script");
+                let Cache {
+                    scripts, changes, ..
+                } = &mut *cache;
+                let script = scripts.get_mut(&sh).expect("pinned script");
                 if script.status != history.0.status {
                     script.status = history.status();
+                    script.revise(changes, true);
                 }
                 script.retry_at = None;
                 (history, script.revision)
@@ -3003,7 +3087,7 @@ impl Node {
             let script = cache.scripts.get_mut(&sh).expect("pinned script");
             (script.scanned_to.take(), script.revision)
         };
-        let spare = Spare::for_history(self, until).await?;
+        let spare = self.history_spare(until, Some(sh)).await?;
         let lists = listings(self, &spare, sh).await?;
         let mut voters: HashSet<_> = lists
             .iter()

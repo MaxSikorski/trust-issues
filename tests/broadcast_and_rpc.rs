@@ -2094,24 +2094,10 @@ async fn a_body_off_the_best_chain_confirms_nothing_and_sends_nothing() {
     assert_eq!(pair.posts(), [1, 1]);
 }
 
-async fn check_mined_witness(items: &[[u8; 1]]) {
+fn mined_with_witness_in_four(tx: &bitcoin::Transaction) -> Vec<bitcoin::Block> {
     use bitcoin::hashes::Hash;
 
-    let mut pair = RelayPair::new().await;
-    pair.tx.input[0].witness.push([1]);
-    let mut mined = pair.tx.clone();
-    mined.input[0].witness = bitcoin::Witness::from_slice(items);
-    let txid = pair.tx.compute_txid();
-    assert_eq!(mined.compute_txid(), txid);
-    let ours = pair.tx.compute_wtxid();
-    let theirs = mined.compute_wtxid();
-    let changed = pair.tx != mined;
-    assert_eq!(ours != theirs, changed);
-
-    let sink = LogSink::default();
-    let _guard = sink.capture();
-    pair.send().await;
-    let mut blocks = mined_in_four(&mined);
+    let mut blocks = mined_in_four(tx);
     let block = &mut blocks[4];
     // The fake miner only sets the txid merkle root. Commit to the mined
     // witness too, then redo the coinbase's merkle root and proof of work.
@@ -2130,7 +2116,26 @@ async fn check_mined_witness(items: &[[u8; 1]]) {
         block.header.nonce += 1;
     }
     assert!(block.check_witness_commitment());
-    let hash = block.block_hash();
+    blocks
+}
+
+async fn check_mined_witness(items: &[[u8; 1]]) {
+    let mut pair = RelayPair::new().await;
+    pair.tx.input[0].witness.push([1]);
+    let mut mined = pair.tx.clone();
+    mined.input[0].witness = bitcoin::Witness::from_slice(items);
+    let txid = pair.tx.compute_txid();
+    assert_eq!(mined.compute_txid(), txid);
+    let ours = pair.tx.compute_wtxid();
+    let theirs = mined.compute_wtxid();
+    let changed = pair.tx != mined;
+    assert_eq!(ours != theirs, changed);
+
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    pair.send().await;
+    let blocks = mined_with_witness_in_four(&mined);
+    let hash = blocks[4].block_hash();
     pair.poll_chain(&blocks).await;
     pair.node.get_block(hash).await.unwrap();
     assert!(pair.node.our_mempool().is_empty());
@@ -2177,6 +2182,48 @@ async fn a_mined_copy_with_a_stripped_witness_still_confirms_and_is_logged() {
 #[tokio::test(start_paused = true)]
 async fn an_exact_mined_copy_logs_no_witness_warning() {
     check_mined_witness(&[[1]]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_reorg_our_watch_holds_the_copy_that_was_mined() {
+    // Pins today's behaviour: after a reorg the watch keeps, re-sends and reads back
+    // the copy a block proved, not the bytes first sent. Restoring the first bytes
+    // is a follow-up in the watch.
+    let mut pair = RelayPair::new().await;
+    pair.tx.input[0].witness.push([1]);
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    let mut mined = pair.tx.clone();
+    mined.input[0].witness = bitcoin::Witness::from_slice(&[[2]]);
+    assert_eq!(mined.compute_txid(), txid);
+    assert_ne!(mined.compute_wtxid(), pair.tx.compute_wtxid());
+
+    let blocks = mined_with_witness_in_four(&mined);
+    let hash = blocks[4].block_hash();
+    let sink = LogSink::default();
+    let _guard = sink.capture();
+    pair.poll_chain(&blocks).await;
+    pair.node.get_block(hash).await.unwrap();
+    pair.assert_watched_in_four(hash).await;
+    assert!(sink.text().contains("different witness"));
+
+    pair.poll_chain(&fork(&blocks, 3, 2, 2)).await;
+    // Changing the fake chains leaves the original broadcast in both mempools.
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| assert!(s.mempool[&txid] == pair.tx));
+    }
+    let mined_hex = tx_hex(&mined);
+    let (_, raw) = rpc(&pair.node, "getrawtransaction", json!([txid.to_string()])).await;
+    assert!(raw["result"] == mined_hex);
+    let (_, entry) = rpc(&pair.node, "getmempoolentry", json!([txid.to_string()])).await;
+    assert_eq!(entry["result"]["wtxid"], mined.compute_wtxid().to_string());
+    assert_eq!(pair.posts(), [1, 1]);
+
+    pair.node.recheck_broadcasts().await;
+    assert_eq!(pair.posts(), [2, 2]);
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| assert!(s.received[1] == mined_hex));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -3644,6 +3691,89 @@ async fn mempool_entry_keeps_our_broadcast_time_and_height() {
     assert_eq!(
         rpc(&node, "getmempoolentry", params).await.1["error"]["code"],
         -5
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_for_our_broadcast_uses_our_witness_not_the_explorers() {
+    let mut pair = RelayPair::new().await;
+    pair.tx.input[0].witness.push([1]);
+    pair.send().await;
+    let first_sent = pair.node.now();
+    pair.clock.advance(600);
+    pair.poll_chain(&build_chain(4, 1)).await;
+
+    let txid = pair.tx.compute_txid();
+    let mut padded = pair.tx.clone();
+    padded.input[0].witness.push([2; 32]);
+    assert_eq!(padded.compute_txid(), txid);
+    assert_ne!(padded.compute_wtxid(), pair.tx.compute_wtxid());
+    assert_ne!(padded.vsize(), pair.tx.vsize());
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.raw_tx_lie.insert(txid, padded.clone()));
+    }
+    let reads = || pair.a.with(|s| s.raw_tx_calls) + pair.b.with(|s| s.raw_tx_calls);
+    let before = reads();
+    let (_, response) = rpc(&pair.node, "getmempoolentry", json!([txid.to_string()])).await;
+    let entry = &response["result"];
+    assert_eq!(entry["wtxid"], pair.tx.compute_wtxid().to_string());
+    assert_eq!(entry["weight"], pair.tx.weight().to_wu());
+    assert_eq!(entry["vsize"], pair.tx.vsize());
+    assert_eq!(entry["ancestorsize"], pair.tx.vsize());
+    assert_eq!(entry["descendantsize"], pair.tx.vsize());
+    assert_eq!(entry["time"], first_sent);
+    assert_eq!(entry["height"], 3);
+    assert_eq!(reads(), before + 2, "one sighting and one parent lookup");
+    let status = pair.node.status();
+    assert_eq!(status["sources"][0]["bad"], false);
+    assert_eq!(status["sources"][1]["bad"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_entry_for_our_broadcast_still_needs_an_explorer_sighting() {
+    let pair = RelayPair::new().await;
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.mempool.remove(&txid));
+    }
+    let (_, response) = rpc(&pair.node, "getmempoolentry", json!([txid.to_string()])).await;
+    assert_eq!(response["error"]["code"], -5);
+    for source in [&pair.a, &pair.b] {
+        assert_eq!(source.with(|s| s.raw_tx_calls), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn getrawtransaction_answers_our_pending_broadcast_from_our_own_bytes() {
+    let mut pair = RelayPair::new().await;
+    pair.tx.input[0].witness.push([2]);
+    pair.send().await;
+    let txid = pair.tx.compute_txid();
+    let mut swapped = pair.tx.clone();
+    swapped.input[0].witness = bitcoin::Witness::from_slice(&[[3]]);
+    assert_eq!(swapped.compute_txid(), txid);
+    assert_ne!(swapped.compute_wtxid(), pair.tx.compute_wtxid());
+    for source in [&pair.a, &pair.b] {
+        source.with(|s| s.raw_tx_lie.insert(txid, swapped.clone()));
+    }
+
+    let expected = tx_hex(&pair.tx);
+    let (_, plain) = rpc(&pair.node, "getrawtransaction", json!([txid.to_string()])).await;
+    assert!(plain["result"] == expected);
+    for source in [&pair.a, &pair.b] {
+        assert_eq!(source.with(|s| s.raw_tx_calls), 0);
+    }
+    let (_, verbose) = rpc(
+        &pair.node,
+        "getrawtransaction",
+        json!([txid.to_string(), true]),
+    )
+    .await;
+    assert!(verbose["result"]["hex"] == expected);
+    assert_eq!(
+        verbose["result"]["hash"],
+        pair.tx.compute_wtxid().to_string()
     );
 }
 

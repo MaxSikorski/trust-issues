@@ -1,16 +1,28 @@
 //! Explorer admission for Electrum. Each wallet operation gets one permit and
 //! shares one spare-token deadline across its reads, proofs and fallbacks.
 use super::*;
+use bitcoin::Wtxid;
+use std::borrow::Cow;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
 const LOOKUP_WAIT: Duration = Duration::from_secs(10);
 const RELAY_WAIT: Duration = Duration::from_secs(30);
-/// Once raw bytes are in hand, how long each remaining source may take to
-/// answer a status request before the next one is asked.
+/// After an unconfirmed answer, how long to wait for each remaining source
+/// while none has claimed confirmation.
 const STATUS_STEP: Duration = Duration::from_secs(3);
 
 pub(crate) fn busy() -> RpcError {
     RpcError::new(RPC_MISC_ERROR, "explorers are busy, try again shortly")
+}
+
+fn tx_lookup_failed() -> RpcError {
+    RpcError::new(RPC_MISC_ERROR, "Transaction lookup failed; try again")
+}
+
+enum RawTx {
+    Found(Transaction),
+    OtherWitness,
+    NoCopy { agreed: bool },
 }
 
 /// Where a wallet transaction is, as far as we know.
@@ -218,15 +230,33 @@ impl<'a> Spare<'a> {
         Ok(None)
     }
 
-    // Count explicit misses among answering sources. Unavailable circuits
-    // abstain, while an answer containing invalid bytes prevents unanimity.
     pub(super) async fn fetch_raw_tx(
         &self,
         txid: Txid,
     ) -> Result<(Option<Transaction>, bool), RpcError> {
+        let raw = self
+            .fetch_raw_tx_matching(txid, &OurWitnesses::default())
+            .await?;
+        Ok(match raw {
+            RawTx::Found(tx) => (Some(tx), false),
+            RawTx::OtherWitness => (None, false),
+            RawTx::NoCopy { agreed } => (None, agreed),
+        })
+    }
+
+    // Count explicit misses among answering sources. Unavailable circuits
+    // abstain, while an answer containing invalid bytes prevents unanimity.
+    // A different witness proves a sighting for the RPC watch. For an
+    // Electrum relay alone, keep looking without blaming the source.
+    async fn fetch_raw_tx_matching(
+        &self,
+        txid: Txid,
+        ours: &OurWitnesses,
+    ) -> Result<RawTx, RpcError> {
         let mut sources = self.node.rotated();
         let mut not_found = Vec::new();
         let mut unanimous = true;
+        let mut different_witness = false;
         let mut lookup =
             (!self.address_lookup).then(|| CopyLookup::new(self.node, DataId::Tx(txid)));
         loop {
@@ -244,7 +274,10 @@ impl<'a> Spare<'a> {
             match answer {
                 Ok(raw) => {
                     if let Some(tx) = self.node.check_tx_copy(i, txid, &raw, lookup.as_mut()) {
-                        return Ok((Some(tx), false));
+                        if let Some(tx) = ours.read_back(Cow::Owned(tx)) {
+                            return Ok(RawTx::Found(tx));
+                        }
+                        different_witness = true;
                     }
                     unanimous = false;
                 }
@@ -260,25 +293,57 @@ impl<'a> Spare<'a> {
                 Err(_) => unanimous = false,
             }
         }
+        if different_witness {
+            return Ok(RawTx::OtherWitness);
+        }
         let now = self.node.now();
         not_found.retain(|&i| !self.node.paused(i, now));
         if !self.address_lookup && self.node.unreadable_warning(DataId::Tx(txid)) {
             unanimous = false;
         }
-        Ok((None, unanimous && not_found.len() >= MIN_AGREEING))
+        Ok(RawTx::NoCopy {
+            agreed: unanimous && not_found.len() >= MIN_AGREEING,
+        })
     }
 
     async fn raw_tx(&self, txid: Txid) -> Result<Transaction, RpcError> {
-        self.fetch_raw_tx(txid).await?.0.ok_or_else(|| {
-            if !self.address_lookup && self.node.unreadable_warning(DataId::Tx(txid)) {
-                RpcError::new(
+        self.raw_tx_with_witness(txid, &OurWitnesses::default())
+            .await?
+            .ok_or_else(tx_lookup_failed)
+    }
+
+    // With only a different witness and no RPC watch, leave the lookup
+    // open for a proven block to supply the transaction.
+    async fn raw_tx_with_witness(
+        &self,
+        txid: Txid,
+        ours: &OurWitnesses,
+    ) -> Result<Option<Transaction>, RpcError> {
+        let lookup = self.fetch_raw_tx_matching(txid, ours);
+        let result = if ours.is_empty() {
+            lookup.await?
+        } else {
+            // Waiting for a spare token can expire at the same time as the timer.
+            match tokio::time::timeout_at(self.until, lookup).await {
+                Ok(result) if Instant::now() < self.until => result?,
+                _ => return Err(tx_lookup_failed()),
+            }
+        };
+        match result {
+            RawTx::Found(tx) => Ok(Some(tx)),
+            RawTx::OtherWitness => Ok(None),
+            _ if !self.address_lookup && self.node.unreadable_warning(DataId::Tx(txid)) => {
+                Err(RpcError::new(
                     RPC_MISC_ERROR,
                     "We cannot decode this transaction. Please try again",
-                )
-            } else {
-                RpcError::new(RPC_NOT_FOUND, "No such mempool or blockchain transaction")
+                ))
             }
-        })
+            RawTx::NoCopy { agreed: false } if !ours.is_empty() => Err(tx_lookup_failed()),
+            RawTx::NoCopy { .. } => Err(RpcError::new(
+                RPC_NOT_FOUND,
+                "No such mempool or blockchain transaction",
+            )),
+        }
     }
 
     /// Check the same branch and transaction-leaf rules as verified_confirmation.
@@ -524,8 +589,69 @@ impl<'a> Spare<'a> {
 }
 
 pub(super) struct Relay {
-    witness: bitcoin::Wtxid,
+    witness: Wtxid,
     answer: watch::Receiver<Option<(Instant, Result<Txid, RpcError>)>>,
+}
+
+// Bound the memory a busy relay client can occupy after its requests finish.
+const MAX_RELAYED_TXIDS: usize = 1_024;
+// Keep the first witnesses so later relays cannot displace the wallet's own.
+const MAX_WITNESSES_PER_TXID: usize = 4;
+
+#[derive(Default)]
+pub(super) struct RelayedWitnesses {
+    by_txid: HashMap<Txid, Vec<Wtxid>>,
+    order: VecDeque<Txid>,
+}
+
+impl RelayedWitnesses {
+    fn record(&mut self, txid: Txid, witness: Wtxid) {
+        if let Some(known) = self.by_txid.get_mut(&txid) {
+            if known.len() < MAX_WITNESSES_PER_TXID && !known.contains(&witness) {
+                known.push(witness);
+            }
+            return;
+        }
+        if self.order.len() == MAX_RELAYED_TXIDS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.by_txid.remove(&oldest);
+        }
+        self.order.push_back(txid);
+        self.by_txid.insert(txid, vec![witness]);
+    }
+
+    fn get(&self, txid: Txid) -> &[Wtxid] {
+        self.by_txid.get(&txid).map_or(&[][..], Vec::as_slice)
+    }
+}
+
+#[derive(Default)]
+struct OurWitnesses {
+    relayed: Vec<Wtxid>,
+    watched: Option<Transaction>,
+}
+
+impl OurWitnesses {
+    fn is_empty(&self) -> bool {
+        self.relayed.is_empty() && self.watched.is_none()
+    }
+
+    // A matching wtxid pins every byte of the sighted copy. Only the RPC
+    // watch can supply a replacement when the witness differs.
+    fn read_back(&self, seen: Cow<'_, Transaction>) -> Option<Transaction> {
+        if self.is_empty() {
+            return Some(seen.into_owned());
+        }
+        let wtxid = seen.compute_wtxid();
+        if self.relayed.contains(&wtxid)
+            || self.watched.as_ref().map(Transaction::compute_wtxid) == Some(wtxid)
+        {
+            Some(seen.into_owned())
+        } else {
+            self.watched.clone()
+        }
+    }
 }
 
 impl Node {
@@ -629,30 +755,49 @@ impl Node {
         {
             return Ok((tx, TxPosition::Mined(hash, height)));
         }
-        if let Some(history::WalletTransaction::Pending(tx)) = cached {
-            return Ok(((*tx).clone(), TxPosition::Unconfirmed));
+        // Even an RPC broadcast needs a sighting in the cache or at an explorer.
+        let ours = OurWitnesses {
+            watched: match self.pending_tx(txid) {
+                Some((tx, None)) => Some(tx),
+                _ => None,
+            },
+            relayed: lock(&self.relayed_witnesses).get(txid).to_vec(),
+        };
+        let local = match &cached {
+            Some(history::WalletTransaction::Pending(tx) | history::WalletTransaction::Raw(tx)) => {
+                ours.read_back(Cow::Borrowed(tx))
+            }
+            _ => None,
+        };
+        if matches!(cached, Some(history::WalletTransaction::Pending(_)))
+            && let Some(tx) = local
+        {
+            return Ok((tx, TxPosition::Unconfirmed));
         }
         let spare = Spare::for_transaction(self)?;
-        let tx = match cached {
-            Some(history::WalletTransaction::Raw(tx)) => (*tx).clone(),
-            _ => spare.raw_tx(txid).await?,
+        let tx = match local {
+            Some(tx) => Some(tx),
+            None => spare.raw_tx_with_witness(txid, &ours).await?,
         };
         let mut sources = self.rotated();
         let mut claimed_confirmed = false;
         let mut saw_unconfirmed = false;
         loop {
             let next = spare.call_next(&mut sources, |s| source_tx_status(s, txid));
-            let reply = if saw_unconfirmed && !claimed_confirmed {
-                // Raw bytes are already a possible answer. A slow remaining
-                // source gets only the time left from the original lookup.
-                // Each remaining source gets at most STATUS_STEP, so one slow
-                // explorer can't use up the time a faster one needs.
-                let step = spare.until.min(Instant::now() + STATUS_STEP);
-                match tokio::time::timeout_at(step, next).await {
-                    Ok(Ok(reply)) => reply,
-                    Ok(Err(_)) => break,
-                    Err(_) if Instant::now() >= spare.until => break,
-                    Err(_) => continue,
+            let short_step = saw_unconfirmed && !claimed_confirmed;
+            let reply = if short_step || !ours.is_empty() {
+                let until = if short_step {
+                    // Leave time for a faster source to prove a confirmation.
+                    spare.until.min(Instant::now() + STATUS_STEP)
+                } else {
+                    spare.until
+                };
+                match tokio::time::timeout_at(until, next).await {
+                    // With a copy in hand, only short follow-ups tolerate a busy reply.
+                    Ok(Err(e)) if !short_step && tx.is_some() => return Err(e),
+                    Ok(Ok(reply)) if tx.is_some() || Instant::now() < spare.until => reply,
+                    Err(_) if Instant::now() < spare.until => continue,
+                    _ => break,
                 }
             } else {
                 next.await?
@@ -681,6 +826,7 @@ impl Node {
         {
             return Ok((tx, TxPosition::Mined(hash, height)));
         }
+        let tx = tx.ok_or_else(tx_lookup_failed)?;
         if claimed_confirmed {
             Err(RpcError::new(
                 RPC_MISC_ERROR,
@@ -965,7 +1111,8 @@ impl Node {
         Ok(header)
     }
 
-    /// A relay belongs to its clients. Only the short-lived outcome is shared.
+    /// Keep only the wtxid of an accepted relay for read-back after the
+    /// short-lived shared outcome expires.
     pub async fn relay_for_electrum(self: &Arc<Self>, hex: &str) -> Result<Txid, RpcError> {
         self.relay_for_electrum_until(hex, None).await
     }
@@ -1022,7 +1169,9 @@ impl Node {
                         _permit: permit,
                     };
                     let result = spare.relay(txid, &hex).await;
-                    if matches!(&result, Err(e) if e.message == busy().message) {
+                    if result.is_ok() {
+                        lock(&node.relayed_witnesses).record(txid, witness);
+                    } else if matches!(&result, Err(e) if e.message == busy().message) {
                         // Nothing was posted: let the next try start fresh.
                         lock(&node.electrum_relays).remove(&txid);
                     }
@@ -1039,5 +1188,42 @@ impl Node {
             .expect("relay finished")
             .1
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RelayedWitnesses;
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Txid, Wtxid};
+
+    #[test]
+    fn relayed_witnesses_are_bounded() {
+        let id = |n: u32| {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&n.to_le_bytes());
+            Txid::from_byte_array(bytes)
+        };
+        let witness = |n| Wtxid::from_byte_array([n; 32]);
+        let mut relayed = RelayedWitnesses::default();
+        for n in 0..1024 {
+            relayed.record(id(n), witness(1));
+        }
+        relayed.record(id(0), witness(1));
+        assert_eq!(relayed.get(id(0)), &[witness(1)]);
+        relayed.record(id(1024), witness(1));
+        assert!(relayed.get(id(0)).is_empty());
+        assert_eq!(relayed.get(id(1)), &[witness(1)]);
+
+        for n in [2, 1, 3, 4] {
+            relayed.record(id(1024), witness(n));
+        }
+        let first_four = [1, 2, 3, 4].map(witness);
+        assert_eq!(relayed.get(id(1024)), &first_four);
+        relayed.record(id(1024), witness(5));
+        assert_eq!(relayed.get(id(1024)), &first_four);
+        relayed.record(id(1024), witness(2));
+        assert_eq!(relayed.get(id(1024)), &first_four);
+        assert_eq!(relayed.get(id(1)), &[witness(1)]);
     }
 }

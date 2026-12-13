@@ -347,7 +347,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_body_confirmation_clears_our_broadcast_refusal_before_the_first_check | Fetching the block clears the transaction's decode warning before a follow-up or transaction lookup can clear it. |
 | serving_our_pending_broadcast_clears_its_transaction_refusal | Both plain and verbose lookups clear the warning when they serve our own verified broadcast. |
 
-## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (222)
+## broadcast_and_rpc.rs: broadcasts and the bitcoind RPC (226)
 | Test | Checks |
 |---|---|
 | status_counts_every_request_each_source_was_sent | Counts a poll while it is in flight. Compares all three counts per explorer with fake calls through startup, polling, block and output lookups, and broadcast. Repeated status reads leave counts unchanged. |
@@ -366,6 +366,9 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | two_paused_confirmed_rejections_return_already_in_chain | Two paused explorers report a transaction already in chain. All three receive the POST, and RPC returns error −27 despite the active explorer's rejection. |
 | mempool_entry_uses_verified_bytes_and_prevout_values | One explorer supplies the entry. Transaction size, weight and replaceability come from the decoded transaction, and the fee comes from a txid-checked parent. First-seen time and height survive a later tip. |
 | mempool_entry_keeps_our_broadcast_time_and_height | The entry uses the original broadcast watch time and height and lists the watched parent. Dropping the transaction from both explorers makes the next lookup return −5. |
+| mempool_entry_for_our_broadcast_uses_our_witness_not_the_explorers | Both explorers pad the witness. The entry keeps our wtxid, weight, vsize, ancestor and descendant sizes, broadcast time and height. One sighting and one parent lookup suffice. Neither source is marked bad. |
+| mempool_entry_for_our_broadcast_still_needs_an_explorer_sighting | Both explorers forget our broadcast and report it unconfirmed. One raw lookup per source finds no copy and the RPC returns −5. |
+| getrawtransaction_answers_our_pending_broadcast_from_our_own_bytes | Both explorers swap a witness byte. Plain and verbose reads return our original bytes, the verbose hash matches our wtxid and the plain read makes zero raw requests. |
 | mempool_entry_requires_more_than_an_unconfirmed_status | A 404 and an unknown status of unconfirmed yield −5. Only the latter triggers a raw transaction lookup. |
 | mempool_entry_refuses_a_proven_confirmation_despite_a_stale_sighting | A best-chain Merkle proof takes precedence over another explorer still listing the transaction as unconfirmed. |
 | mempool_entry_refuses_mismatched_transaction_bytes | A transaction whose bytes hash to another txid is refused with −5. |
@@ -435,6 +438,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | the_block_bytes_replace_ours_when_the_witness_differs | A changed witness confirms the same txid. RPC and saved state keep the mined bytes. One warning names both wtxids without exposing transaction hex. |
 | a_mined_copy_with_a_stripped_witness_still_confirms_and_is_logged | A mined copy with no witness replaces our witnessed copy, logs both wtxids once and causes no alarm or resend. |
 | an_exact_mined_copy_logs_no_witness_warning | Mining the exact witnessed transaction confirms it without a witness warning. |
+| after_a_reorg_our_watch_holds_the_copy_that_was_mined | Pins today's behaviour for a follow-up in the watch. After a reorg, getrawtransaction, getmempoolentry and the re-send use the mined witness even when both explorers still hold the original bytes. |
 | a_disconnected_proof_keeps_our_witness_for_the_resend | A delayed block with a stripped witness arrives after a reorg. The watch keeps our witness, logs no mismatch and resends immediately. |
 | the_not_seen_alarm_is_unaffected_by_block_checks | Empty blocks leave the five-minute alarm on schedule. The confirming body clears both the not-seen and forgotten alarms. |
 | a_body_confirmation_retires_our_replaced_broadcast | Mining our replacement stops follow-up on the original, including resends and alarms. |
@@ -921,12 +925,35 @@ The request counts start after the node follows the new tip and the fixture warm
 | a_round_that_fails_shows_nothing_and_breaks_nothing | Transport failure, a 60-second rate limit and a stalled source leave status unchanged. The 20-second deadline cuts two slow reads off after one completion. Recovery takes just one more dispatch. |
 | an_unchanged_script_costs_nothing_between_blocks | Fifty irrelevant transactions across ten rounds cost 50 byte reads and no script requests, even with a history read after every poll. |
 
-## electrum_limits.rs: Electrum request size and time limits (12)
+## electrum_limits.rs: Electrum request size and time limits (35)
 
 | Test | Checks |
 |---|---|
 | a_synthetic_witness_v2_output_transaction_near_the_standard_weight_limit_is_broadcast_and_read_back | A synthetic transaction just under 400,000 weight units has a witness-v2 output and 5,777-byte witness items. It is not a valid spend. Both honest explorers receive it and the read-back matches byte for byte. |
-| an_explorer_can_swap_the_witness_of_an_unconfirmed_read_back | Records a known limit. An explorer can change one witness byte, keeping the txid but changing the wtxid, and the node returns the altered transaction. |
+| a_swapped_witness_is_never_served_for_our_unconfirmed_read_back | Two genuine misses give −5. When both explorers change one witness byte, plain and verbose reads ask for a retry and neither source is marked bad. Both reads return the exact bytes once the original copy reappears. |
+| our_bytes_are_not_served_without_a_sighting | Both explorers accept the relay and forget it. Two genuine misses give −5. Two transport failures give a retry error. Neither reply includes a result. |
+| a_relayed_transaction_mined_with_another_witness_is_read_from_the_proven_block | Without a prior history lookup, both reads return the mined witness. The verbose reply names the block and reports one confirmation. Neither source is marked bad. |
+| a_relayed_transaction_mined_with_another_witness_is_not_answered_from_our_side_while_status_is_down | Both explorers supply the mined witness but cannot report the transaction's status. Plain and verbose reads ask for a retry without returning the relayed bytes. The proven block's copy would also be correct. |
+| a_slow_second_explorer_cannot_hold_our_read_back_past_the_lookup_deadline | The first explorer supplies a different witness after nine seconds. A 30-second fallback must still yield a retry error within ten seconds of the request. |
+| the_first_status_request_also_fits_in_the_lookup_deadline | Both explorers take six seconds per request. After fetching the matching copy, the plain read returns it within ten seconds even if the first status request is still pending. |
+| a_read_without_a_sighting_times_out_within_ten_seconds | Both explorers take 30 seconds to supply a copy. The wallet gets a retry error with no result within ten seconds. |
+| a_relayed_transaction_is_not_called_missing_when_no_explorer_could_answer | Two transport failures warrant a retry for our relay. A stranger's transaction still gets −5, as does our relay once both explorers report genuine misses. |
+| one_miss_beside_a_failure_does_not_call_our_relay_missing | One explorer reports a miss. If the other has a transport failure or sends the wrong txid, our relay gets a retry error. A stranger's transaction still gets −5 with the transport failure. |
+| an_explorer_that_already_held_another_witness_makes_our_unconfirmed_read_back_fail | Known limit. A successful relay cannot tell us which witness the explorers kept. Both already held another copy, so plain and verbose reads ask for a retry immediately and again after 60 seconds. |
+| another_clients_relay_of_a_different_witness_is_not_served | Both explorers keep witness W1 when a second client relays W2. The first client's plain and verbose reads ask for a retry without marking either source bad. The txid alone cannot tell us which witness is right. |
+| a_relay_one_explorer_refused_is_never_served_from_our_side | One explorer keeps W1 and accepts W2. The other rejects W2. The relay returns the txid, but when both show W1, plain and verbose reads ask for a retry without returning W2. |
+| an_honest_copy_is_taken_after_a_swapped_one | The explorers trade places. Both reads return the bytes we relayed, with three raw requests in all and neither source marked bad. |
+| a_cached_wallet_copy_with_a_swapped_witness_is_not_served | Raw request counts show that history fetched the swapped copy and the successful read fetched the original bytes again. Reads ask for a retry while only the swapped copy is available. |
+| a_cached_wallet_copy_with_the_witness_we_relayed_is_served_without_asking_again | History fetches our bytes. After both explorers drop the transaction, the wallet gets the exact cached copy with no further raw request. |
+| either_witness_we_relayed_for_a_txid_is_accepted | A corrected witness is relayed after 31 seconds. Both relayed copies read back byte for byte. Stripping the witness makes the lookup fail. |
+| a_later_relay_cannot_push_out_the_first_witness | Two clients relay five distinct witnesses for one txid, 31 seconds apart. The first still reads back exactly in both forms. The fifth prompts a retry and the second still reads back exactly. |
+| a_refused_relay_does_not_make_its_witness_ours | A busy reply, two explicit refusals and a relay deadline reached before either POST all leave only the first witness eligible for read-back. |
+| a_different_witness_from_an_explorer_that_is_behind_still_counts_as_a_sighting | Two explorers at the tip miss. The lagging explorer's copy reads back before our relay and prompts a retry after we relay another witness. No source is marked bad. |
+| a_relay_accepted_after_its_batch_deadline_is_still_remembered | Both explorers accept the bytes after the batch times out. Only the accepted witness reads back, and a retry shares the success without another POST. |
+| a_strangers_unconfirmed_transaction_is_still_served_as_the_explorer_sent_it | The witness of someone else's unconfirmed transaction cannot be proven. The wallet receives the explorer's bytes unchanged. |
+| an_rpc_broadcast_reads_back_over_electrum_from_our_own_bytes | Both explorers change the witness of an RPC broadcast. Plain and verbose Electrum reads each make one raw request across the two sources and return the original RPC bytes. |
+| an_rpc_broadcast_no_explorer_shows_is_not_answered_from_our_bytes | Both explorers forget an RPC broadcast and report unknown txids as unconfirmed or missing. In either case, two misses give −5 and two transport failures prompt a retry. Plain and verbose reads return the original bytes once the explorers show the transaction. |
+| an_electrum_relay_of_a_corrected_witness_is_read_back_beside_an_rpc_broadcast | After an RPC broadcast, Electrum relays a corrected witness that both explorers show. Plain and verbose Electrum reads return the correction. RPC getrawtransaction still returns the original. |
 | a_line_of_many_tiny_values_is_refused_before_parsing | A ping with 149,000 tiny objects fits the byte limit but gets one -32600 complexity error. The next ping succeeds on the same connection. |
 | a_line_at_the_value_limit_is_still_answered | A ping at 8,192 structural bytes succeeds. One more scalar or an enclosing batch exceeds the limit. Punctuation in strings is ignored and a refusal leaves the idle deadline unchanged. |
 | a_raw_value_string_cannot_hide_an_over_limit_array | A ping with 8,193 scalars hidden in a string under an escaped private RawValue key gets a -32700 parse error. |
@@ -961,6 +988,12 @@ The request counts start after the node follows the new tip and the fixture warm
 | the_value_limit_ignores_structure_inside_escaped_strings | Skips punctuation after an escaped quote and counts structure after a string ending in an escaped backslash. |
 | a_full_line_never_reserves_more_than_the_cap | Reading a full line in 8,191-byte chunks plus a final 128 bytes keeps capacity at or below 1 MiB. |
 | large_frame_storage_is_released_before_the_next_read | Recycling a maximum-size frame leaves at most 64 KiB of buffer capacity |
+
+## src/node/electrum.rs: unit tests (1)
+
+| Test | Checks |
+|---|---|
+| relayed_witnesses_are_bounded | The 1,025th txid evicts the oldest txid. Each txid keeps its first four distinct wtxids in order. A fifth wtxid or a repeat leaves them unchanged. |
 
 ## src/node/history.rs: unit tests (34)
 
@@ -1033,4 +1066,4 @@ The request counts start after the node follows the new tip and the fixture warm
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 896 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 924 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

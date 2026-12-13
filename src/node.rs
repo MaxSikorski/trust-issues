@@ -1071,6 +1071,8 @@ pub struct Node {
     electrum_slots: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "server")]
     electrum_relays: Mutex<HashMap<Txid, electrum::Relay>>,
+    #[cfg(feature = "server")]
+    relayed_witnesses: Mutex<electrum::RelayedWitnesses>,
     settings: Settings,
     clock: Arc<dyn Clock>,
     sources: Vec<Handle>,
@@ -1617,6 +1619,8 @@ impl Node {
             electrum_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             #[cfg(feature = "server")]
             electrum_relays: Default::default(),
+            #[cfg(feature = "server")]
+            relayed_witnesses: Default::default(),
             chain: RwLock::new(HeaderChain::new(settings.network, 0, genesis)),
             settings,
             clock,
@@ -5507,20 +5511,26 @@ impl Node {
             }
         }
         for i in awaiting_body.into_iter().chain(unconfirmed) {
-            let tx = if awaiting_body == Some(i) {
-                // Until the proven block is available, the watch still
-                // lists this broadcast with the witness we sent.
-                let Some((tx, None)) = self.pending_tx(txid) else {
-                    return Err(missing());
-                };
-                tx
+            let explorer_copy = if awaiting_body == Some(i) {
+                // The proof already establishes a sighting.
+                None
             } else {
-                // Esplora can report unknown txids as unconfirmed. As in the
-                // broadcast watcher, a single sighting needs matching raw bytes.
+                // Esplora can report unknown txids as unconfirmed. Require
+                // a txid-checked sighting even when we hold our own bytes.
                 let Some(tx) = self.verified_source_tx(i, txid).await else {
                     continue;
                 };
-                tx
+                (!ours).then_some(tx)
+            };
+            let tx = match explorer_copy {
+                Some(tx) => tx,
+                None => {
+                    // The watch may have disappeared or confirmed during the fetch.
+                    let Some((tx, None)) = self.pending_tx(txid) else {
+                        return Err(missing());
+                    };
+                    tx
+                }
             };
             if tx.is_coinbase() {
                 return Err(missing());
@@ -5556,8 +5566,8 @@ impl Node {
                 .filter(|&id| pending.get(id).is_some_and(|p| p.confirmation.is_none()))
                 .map(Txid::to_string)
                 .collect();
-            // Size and weight include the witness. For explorer copies the
-            // txid alone cannot prove those bytes.
+            // Size and weight include the witness we sent for our broadcasts.
+            // For other people's transactions the txid cannot prove the witness.
             // NBitcoin's RPCClient.GetMempoolEntryAsync requires wtxid and
             // ancestor/descendant totals. Those totals cover this tx alone:
             // we don't have the explorer's mempool graph or priority deltas.

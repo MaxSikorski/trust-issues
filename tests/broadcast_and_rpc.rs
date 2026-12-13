@@ -8036,7 +8036,7 @@ fn slow_chain(n: u32) -> Vec<bitcoin::Block> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn electrum_history_still_counts_an_explorer_with_no_height_of_its_own_at_our_tip() {
+async fn electrum_history_waits_for_an_explorer_with_no_height_of_its_own_at_our_tip() {
     use std::net::Ipv4Addr;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use trust_issues::electrum::serve_connection;
@@ -8128,9 +8128,14 @@ async fn electrum_history_still_counts_an_explorer_with_no_height_of_its_own_at_
         serde_json::from_str::<Value>(&line).unwrap()
     };
     let empty = json!({"jsonrpc": "2.0", "id": 1, "result": []});
-    // Pin today's behaviour. history_vote_version still counts B without
-    // a height. When it shares at_tip's rule, expect need_explorers here.
-    assert_eq!(get_history().await, empty);
+    // B has no height of its own for our tip, so history has one voter
+    // and refuses, as getrawtransaction did above.
+    let refused = get_history().await;
+    assert_eq!(refused["error"]["code"], 1);
+    assert_eq!(
+        refused["error"]["message"],
+        "not enough explorers answered for this address yet"
+    );
 
     node.tick().await;
     assert_eq!(node.status()["sources"][1]["tip_height"], 160);
@@ -8141,7 +8146,7 @@ async fn electrum_history_still_counts_an_explorer_with_no_height_of_its_own_at_
         "No such mempool or blockchain transaction"
     );
 
-    // Expire the first answer so the same script needs fresh votes.
+    // B has its height now, so the same script gets two voters.
     let sessions = b.with(|s| s.history_isolations);
     tokio::time::advance(Duration::from_secs(60)).await;
     assert_eq!(get_history().await, empty);

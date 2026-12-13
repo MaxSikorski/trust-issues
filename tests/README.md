@@ -575,7 +575,7 @@ Real standard-signet blocks in `tests/fixtures/` (read once from a local node: 3
 | a_not_found_is_not_final_when_our_own_tip_moves_during_the_lookup | Two explorers stay at block 5 while a third moves our tip to 6. Plain and verbose `getrawtransaction` give -1 for an unknown tx in every source order tested |
 | a_poll_that_changes_nothing_keeps_the_unspent_votes | Both explorers show the same tip again during the funding lookup. `gettxout` returns the unspent output with four confirmations |
 | a_voter_that_stops_following_us_and_returns_on_the_same_tip_does_not_count | One voter reports a tip with no header and returns to our unchanged tip. That `gettxout` gives null and the next call returns the output |
-| electrum_history_still_counts_an_explorer_with_no_height_of_its_own_at_our_tip | Pins today's behaviour until history follows the same rule as `getrawtransaction`. History counts an explorer with no height for our tip and returns `[]` both times. For an unknown transaction, `getrawtransaction` changes from -1 to -5 after the explorer's next poll |
+| electrum_history_waits_for_an_explorer_with_no_height_of_its_own_at_our_tip | One explorer has no height of its own for our tip. Electrum history is refused with error 1, "not enough explorers answered for this address yet", and `getrawtransaction` gives -1 for an unknown transaction. After that explorer's next poll, history returns `[]` and `getrawtransaction` gives -5 |
 
 ## big_limits.rs: large witnesses, blocks and RPC bodies (23)
 
@@ -868,7 +868,7 @@ Fake explorers list blocks like Esplora's `/blocks/{height}` (`bulk_page`), or h
 | a_bluewallet_balance_batch_over_slow_explorers_gets_every_balance | Explorers take 600 ms a request. BlueWallet's 200-address balance batch gets "Batch limit exceeded", and the same requests sent one at a time (as BlueWallet does next) all get a balance, where the batch used to end in "busy" after 120 s. |
 | a_bluewallet_verbose_batch_never_leaves_an_item_without_a_fallback | No explorer will give a transaction's status. A BlueWallet verbose batch never gets an item error BlueWallet can't recover from: it gets "Batch limit exceeded", the confirmed transaction then comes one at a time with 4 confirmations, and the unknown one is an error BlueWallet's unbatched path leaves out. |
 
-## open_wallet.rs: shared block scans and mempool lists (50)
+## open_wallet.rs: shared block scans and mempool lists (67)
 
 The request counts start after the node follows the new tip and the fixture warms the verified regtest block cache.
 
@@ -899,6 +899,23 @@ The request counts start after the node follows the new tip and the fixture warm
 | an_oversized_or_broken_id_list_falls_back_to_the_old_path | Invalid lists cost no byte reads. For 51 vouched IDs with no bytes, each explorer is tried once for the first ID. Both cases require four full lookups. |
 | a_script_baselined_at_an_older_tip_is_rescanned_from_its_own_mark | A quiet script takes the sole sample. Two paid scripts with different baseline heights recover their earlier credits and a shared payment locally. Both histories match fresh lookups. |
 | a_cached_mempool_id_is_rechecked_for_a_new_script_without_refetching_it | A previously unrelated transaction pays a newly watched script. Two address lists are still required, and only its parent needs another byte request. |
+| history_waits_for_an_explorer_that_has_not_shown_our_tip_at_its_height | With only one height for tip 160, history returns error 1 before opening a session with B. After B's next poll the same request shows the confirmed payment. |
+| a_third_explorer_without_a_height_neither_blocks_nor_votes | Delaying A's chain page lets B and C finish first. B lacks a height, so their pending payment stays hidden and A and C establish the confirmed history. |
+| a_heightless_explorers_complete_list_cannot_replace_a_failed_chain_page | A's chain page fails. B and C give complete lists, but B lacks a height, so history returns error 1 asking for more explorers. |
+| a_slow_heightless_explorer_cannot_hold_up_a_confirmed_payment_proof | The miner's credit at 154 is outside the six cached blocks. A supplies the bytes and C supplies the proof within 60 seconds despite B's 120-second delay. |
+| a_proof_waits_for_a_voters_token_before_asking_a_slow_non_voter | A spends its spare token on bytes and C spends its token on a chain page. A voter supplies the proof for height 154 within 60 seconds and B gets no proof request. |
+| pinned_a_heightless_explorers_not_found_still_feeds_the_negative_claim_cache | Only A lists a payment and its byte read fails. The two misses from B and C still suppress all three byte reads on the next lookup even though B lacks a height. Both lookups fail. |
+| the_timer_polls_an_explorer_only_once_it_has_a_height_for_our_tip | With a live subscription at 160, only A and C get an ID request. After B learns the height, the next round asks all three once. |
+| a_new_block_seen_by_both_explorers_in_one_round_keeps_history_answering | Both explorers follow a new block in one poll. The subscribed script's history immediately returns the same pending payment and fee. |
+| a_tip_refresh_that_ends_busy_waits_three_rounds_before_its_retry | Both explorers vote, but B's rate limit holds up the scan past its 60-second deadline. The old scan mark survives and the third timer round delivers the payment. |
+| a_subscriber_hears_of_a_tip_payment_once_the_second_explorer_shows_the_tip | A payment pending at 158 confirms at 160. The client may hear about header 159 before 160 but gets no script change until B catches up. One timer round then delivers the confirmed status. |
+| the_first_poll_after_quorum_returns_wakes_an_empty_subscription | A script empty at 158 first receives a payment in block 160. After B shows the height, one timer round delivers the confirmed status without another block. |
+| another_wallets_local_history_hit_notifies_a_refused_subscriber | Two empty subscriptions miss their tip refresh. A second wallet's local hit delivers the confirmed status without address requests or a timer round. The next poll retries only the sample. |
+| a_failed_mempool_id_poll_still_retries_a_refused_tip_refresh | B's ID endpoint returns not found for four rounds after it catches up. The first round delivers the confirmed status and the next three cost no more address requests. |
+| a_failed_address_retry_waits_three_rounds_even_when_id_polls_fail | A pending payment confirms while B lacks a height. With ID polls failing, the first address retry fails too. The next two rounds stay quiet and the fourth delivers the confirmation. |
+| a_retry_refused_again_before_any_request_still_waits_three_rounds | Pausing B after the first wake prevents any address request. B returns before round 2, but the next two failed ID polls stay quiet and round 4 delivers the confirmation. |
+| the_timer_backlog_back_off_also_pauses_refused_refresh_retries | A backlog of 2,980 IDs skips five rounds without ID or address requests. The first poll after the pause wakes the refused subscription and delivers the confirmation. |
+| an_oversized_id_list_does_not_pause_a_refused_refresh_retry | A list of 4,000 IDs costs no byte reads. The same round wakes the refused subscription and the client receives the confirmation. |
 | a_payment_listed_by_two_explorers_shows_within_one_poll | One poll finds a 700-sat receipt. Two ID lists, payment bytes and a full lookup including the parent cost 14 requests in total. |
 | a_payment_listed_by_one_explorer_is_not_shown | A lone nomination costs no byte reads. A second nomination triggers the lookup on the next round. |
 | a_list_counts_for_two_intervals_and_no_longer | One current nomination and one up to 60 seconds old can trigger a fetch. One millisecond later they cannot. A new tip or loss of voter status discards the vote. Showing the payment still needs two current script lists. |
@@ -1066,4 +1083,4 @@ The request counts start after the node follows the new tip and the fixture warm
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 924 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 941 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

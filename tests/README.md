@@ -14,6 +14,7 @@ Run the wallet setup checks separately from Cargo.
 - `scripts/electrum-onion.sh --self-test` uses fake Docker to check the hostname file requested, the printed onion and port, and failure on an empty, malformed or unreadable hostname. It needs no running stack.
 - `scripts/zeus-qr.sh --self-test` checks binary-to-base64url encoding, valid and invalid hostnames and tokens, the pairing URI, failed and empty reads, and refusal when stdout is redirected. All inputs are synthetic. It requires neither Docker nor the QR package.
 - `scripts/bluewallet-setup.sh --self-test` uses jq and a disposable private directory. Fake Docker, curl and QR commands exercise argument handling, file permissions, secret generation, terminal and overwrite refusals, certificate names, signet and port checks, account recovery, exact QR input for both devices, and invoice output. It needs no Docker daemon, network or wallet.
+- `scripts/signet-watch.sh --self-test` runs the signet recorder against two made-up nodes on this machine with a hand-set clock (41 cases, about 10 seconds). It must catch a wrong hash, a missing block, other bytes under the same hash, a fork only Trust Issues showed, a reorg during the comparison, and a node that says it's synced on an old block. Unanswered, malformed and endless answers, a machine that slept and a full disk must each become a gap that is never filled in. It also checks the tip delays, the report after Ctrl-C, that the files are private and hold no login, and that a mainnet node, an outside address or a folder inside a repository is refused. It needs only uv.
 
 ## demo.rs: the liar demo (3)
 | Test | Checks |
@@ -607,7 +608,7 @@ These generated regtest spends test which bytes are passed on. The fakes do not 
 | an_oversized_body_without_a_login_gets_401_not_413 | The router returns 401 without polling the oversized body. |
 | a_batch_of_two_big_broadcasts_fits_and_three_do_not | Two distinct spends are passed on and return two txids. The three-spend batch exceeds the byte limit and gets 413 before any broadcast. |
 
-## saved_state.rs: restarts (25)
+## saved_state.rs: restarts (27)
 A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so the node walks back to 10.
 
 | Test | Checks |
@@ -637,6 +638,8 @@ A 30-block regtest chain with a retarget every 16 blocks, checkpoint at 20, so t
 | restored_follow_work_fetches_each_recent_body_once_before_wallet_reads | Restoring the tip and warming its five predecessors costs six raw-block requests in total. A second poll and the first wallet lookup use the cached bodies. |
 | fresh_follow_work_warms_six_bodies_across_the_checkpoint | Starting with a checkpoint and no walked headers, the worker follows verified parent hashes to warm all six bodies. A wallet lookup finds all six coinbase payments. |
 | a_retired_broadcast_survives_a_restart_and_comes_back_after_a_reorg | A broadcast retired for a conflict mined at 31 is saved. After a restart it's proven retired again with no alarm, and once a longer branch drops the conflict it's back in our mempool and re-sent. |
+| closing_the_terminal_window_saves_the_state_before_the_exit | The real program on regtest, with its output closed the way a closed window closes it, gets SIGHUP: it exits cleanly and writes the state file that the test had deleted |
+| under_nohup_a_closed_window_changes_nothing | Started with `nohup`, it ignores SIGHUP and keeps running. SIGTERM then stops it and saves. |
 
 ## src/main.rs: the program itself (13)
 | Test | Checks |
@@ -1083,4 +1086,4 @@ The request counts start after the node follows the new tip and the fixture warm
 |---|---|
 | a_raw_value_nesting_bomb_on_the_electrum_port_is_refused | A server.ping between 512 KiB and 1 MiB with RUSTSEC-2026-0650 nesting hidden in "$serde_json::private::RawValue" strings gets the -32700 parse error with a null ID. A new connection still gets server.version. |
 
-**Total: 941 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).
+**Total: 943 tests** (`cargo test --locked`), plus 1 in the browser build (`cargo test --locked --lib --no-default-features`).

@@ -923,3 +923,109 @@ async fn a_retired_broadcast_survives_a_restart_and_comes_back_after_a_reorg() {
     assert_eq!(again.our_mempool(), vec![(txid, tx_hex(&tx).len() / 2)]);
     assert!(a.with(|st| st.mempool.contains_key(&txid)), "re-sent");
 }
+
+/// The real program on regtest, its saved state already written once and then
+/// deleted, so that only the save on the way out can bring the file back.
+/// Nothing listens on its two sources' ports: from genesis it needs neither.
+#[cfg(all(unix, feature = "server"))]
+struct Running {
+    child: std::process::Child,
+    dir: std::path::PathBuf,
+}
+
+#[cfg(all(unix, feature = "server"))]
+impl Running {
+    fn start(name: &str, mut program: std::process::Command) -> Self {
+        let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("saved_state_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let child = program
+            .env_clear()
+            .args(["--network", "regtest", "--rpc-bind", "127.0.0.1:0"])
+            .args(["--sources", "a=http://127.0.0.1:1,b=http://127.0.0.1:2"])
+            .args(["--checkpoint", &format!("0:{}", genesis().block_hash())])
+            .arg("--data-dir")
+            .arg(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut running = Self { child, dir };
+        running.wait_until("the first periodic save", |r| r.state().exists());
+        std::fs::remove_file(running.state()).unwrap();
+        running
+    }
+
+    fn state(&self) -> std::path::PathBuf {
+        self.dir.join("state.bin")
+    }
+
+    fn signal(&self, name: &str) {
+        let pid = self.child.id().to_string();
+        let sent = std::process::Command::new("kill")
+            .args([name, &pid])
+            .status();
+        assert!(sent.unwrap().success());
+    }
+
+    fn wait_until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+        let start = std::time::Instant::now();
+        while !done(self) {
+            assert!(start.elapsed().as_secs() < 60, "gave up waiting for {what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Wait for the exit: a clean one, with a state file that reads back.
+    fn stopped_and_saved(mut self) {
+        self.wait_until("the exit", |r| r.child.try_wait().unwrap().is_some());
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "{status}");
+        let saved = std::fs::read(self.state()).expect("saved on the way out");
+        assert_eq!(state::decode(&saved).unwrap().base, genesis().header);
+    }
+}
+
+#[cfg(all(unix, feature = "server"))]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(all(unix, feature = "server"))]
+#[test]
+fn closing_the_terminal_window_saves_the_state_before_the_exit() {
+    use std::os::unix::process::CommandExt;
+    let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_trust-issues"));
+    // These tests may themselves run under nohup, which a child inherits.
+    // SAFETY: signal() may be called between fork and exec.
+    unsafe {
+        program.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut running = Running::start("window", program);
+    // The window takes the program's output with it: log lines fail from here.
+    drop((running.child.stdout.take(), running.child.stderr.take()));
+    running.signal("-HUP");
+    running.stopped_and_saved();
+}
+
+#[cfg(all(unix, feature = "server"))]
+#[test]
+fn under_nohup_a_closed_window_changes_nothing() {
+    let mut program = std::process::Command::new("/usr/bin/nohup");
+    program.arg(env!("CARGO_BIN_EXE_trust-issues"));
+    let mut running = Running::start("nohup", program);
+    running.signal("-HUP");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(running.child.try_wait().unwrap().is_none(), "still running");
+    assert!(!running.state().exists(), "and not on its way out");
+    running.signal("-TERM");
+    running.stopped_and_saved();
+}

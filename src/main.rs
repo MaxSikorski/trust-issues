@@ -314,25 +314,26 @@ async fn health_check(bind: std::net::SocketAddr, require_synced: bool) -> ! {
     }
 }
 
-/// Wait for Ctrl-C, SIGTERM (systemd and Docker), or an authenticated RPC stop.
+/// Wait for Ctrl-C, SIGTERM (systemd and Docker), SIGHUP (the Terminal window
+/// closed), or an authenticated RPC stop.
 async fn shutdown_signal(node: &Node) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
     #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
+    let (term, hangup) = {
+        use tokio::signal::unix::SignalKind;
+        (
+            unix_signal(SignalKind::terminate(), true),
+            unix_signal(SignalKind::hangup(), !hangup_ignored()),
+        )
     };
     #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
+    let (term, hangup) = (std::future::pending::<()>(), std::future::pending::<()>());
     tokio::select! {
         _ = ctrl_c => {},
         _ = term => {},
+        _ = hangup => {},
         _ = node.wait_for_shutdown() => {},
     }
     // Before STOPPING=1, so the start-up wait has ended (and sends nothing
@@ -340,6 +341,29 @@ async fn shutdown_signal(node: &Node) {
     node.request_shutdown();
     systemd::stopping();
     info!("shutting down");
+}
+
+/// Wait for one signal, or for ever when we don't (or can't) listen for it.
+#[cfg(unix)]
+async fn unix_signal(kind: tokio::signal::unix::SignalKind, listen: bool) {
+    if listen && let Ok(mut s) = tokio::signal::unix::signal(kind) {
+        s.recv().await;
+    } else {
+        std::future::pending().await
+    }
+}
+
+/// `nohup` starts a program with SIGHUP ignored so that it outlives its window.
+/// Listening for the signal would quietly undo that.
+#[cfg(unix)]
+fn hangup_ignored() -> bool {
+    // SAFETY: all zeroes is a valid sigaction, and with no new action given
+    // this only reads the current one into it.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now) == 0
+            && now.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 fn status_line(node: &Node) -> String {
@@ -656,6 +680,9 @@ fn read_state(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        // A failed log write would otherwise be reported with eprintln!, which
+        // panics once the Terminal window (and stderr with it) has closed.
+        .log_internal_errors(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
